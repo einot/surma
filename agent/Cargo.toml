@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/surma-ruleset"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98.1"
+license = "LicenseRef-Proprietary"
+publish = false
+
+# Every dependency is pinned to an exact version ("=x.y.z") with default
+# features off. Cargo.lock records the checksum of each crate. Build with
+# --locked so that the lock file is never silently changed.
+[workspace.dependencies]
+sha2 = { version = "=0.11.0", default-features = false }
+ed25519-dalek = { version = "=3.0.0", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+
+[profile.release]
+panic = "abort"

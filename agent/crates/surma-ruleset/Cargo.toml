@@ -1,0 +1,15 @@
+[package]
+name = "surma-ruleset"
+version = "0.1.0"
+description = "Canonical Surma ruleset format: validation and signature verification"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha2.workspace = true
+ed25519-dalek.workspace = true
+
+[lints]
+workspace = true

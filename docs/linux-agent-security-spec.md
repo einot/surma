@@ -829,16 +829,64 @@ In the kernel:
 
 A rule with several port ranges is sent as several records. The controller does the expansion, and every record counts against `MAX_RULES`.
 
+### Encoding values
+
+```
+family            IPV4 = 4, IPV6 = 6
+enforcement_mode  ENFORCE = 1, AUDIT = 2
+layer             PLATFORM = 1, TENANT = 2, TEAM = 3
+direction         INBOUND = 1, OUTBOUND = 2
+action            ACCEPT = 1, DROP = 2, REJECT = 3, LOG_DROP = 4
+protocol          IANA numbers: ANY = 0, ICMP = 1, TCP = 6, UDP = 17,
+                  ICMPV6 = 58, SCTP = 132
+match kind        ANY = 0, PREFIX = 1, SET = 2
+```
+
+Every other value is invalid. An unused field is all zero: a Match of kind ANY is 21 zero bytes, and the `prefix` of a SET match is 18 zero bytes.
+
+Port ranges: `0..=65535` means any port. Protocols without ports (ANY, ICMP, ICMPv6) SHALL use exactly `0..=65535` in both ranges.
+
+ICMP types: type `t` is bit `t % 8`, least significant bit first, of byte `t / 8`.
+
+### Canonical order
+
+Every valid ruleset has exactly one encoding:
+
+* `set_id` values are `0, 1, 2, ...` in declaration order, and set names are unique.
+* Elements are grouped by `set_id` in ascending order. Within a set, they are sorted by first address, ascending, and no element may overlap or duplicate the one before it. Adjacent prefixes are allowed.
+* Rule `index` values are `0, 1, 2, ...`, and rules are grouped by layer in layer order.
+* `host_id` is not all zero, and `generation` is at least 1.
+
+### Limits
+
+The helper's compiled-in limits are `MAX_SETS = 1024`, `MAX_SET_ELEMENTS = 65536` and `MAX_RULES = 4096`. These values are provisional until they are measured against the heartbeat timeout (§41).
+
+### Validation
+
 Semantic validation SHALL reject:
 
 * unknown enum values;
 * non-zero bytes in fields that the record's `kind` or `protocol` does not use (for example `prefix` when `kind` is SET, or `icmp_types` on TCP);
 * names or labels outside their character sets, or not NUL-padded;
-* `src` and `dst` of different families (unless one is ANY), including through the family of a referenced set;
-* port ranges on protocols without ports, and ICMP types on protocols other than ICMP and ICMPv6;
-* references to undeclared sets.
+* `src` and `dst` of different families (unless one is ANY), including through the family of a referenced set, and ICMP with IPv6 or ICMPv6 with IPv4;
+* port ranges other than `0..=65535` on protocols without ports, reversed port ranges, and ICMP types on protocols other than ICMP and ICMPv6;
+* references to undeclared sets;
+* anything that breaks the canonical order above.
 
-The controller, written in Go, produces these records (ARCHITECTURE.md §9.3). Both implementations are tested against shared test vectors (§44).
+Each rejection has a stable code (for example `element_overlap`), and the checks are made in a fixed order: header fields, total length, then each record in wire order. Both implementations SHALL report the same code for the same input.
+
+### Implementations and test vectors
+
+The controller, written in Go, produces these records (ARCHITECTURE.md §9.3). The implementations are:
+
+```
+internal/ruleset/                     Go: encoder, decoder, signing
+agent/crates/surma-ruleset/           Rust: record-by-record validator,
+                                      signature verification
+testdata/ruleset/vectors.txt          shared test vectors
+```
+
+The Go tests generate the vectors, including one invalid vector for each rejection code and signature failures. Both implementations must reach the expected decode and verify result for every vector. The Go tests also check the encoder against a byte layout written out by hand, and the Rust tests check the decoded fields of the same ruleset independently.
 
 The set of fields is deliberately closed. There is no generic match or expression field, and there is no FORWARD direction because Surma does not manage the forward hook (ARCHITECTURE.md §13.4).
 

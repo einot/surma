@@ -1,0 +1,15 @@
+# Code generation uses only plugins pinned in tools/go.mod (checksums in
+# tools/go.sum). No remote plugins. Run from the repository root:
+#
+#   go tool -modfile=tools/go.mod buf generate
+version: v2
+clean: true
+plugins:
+  - local: ["go", "tool", "-modfile=tools/go.mod", "protoc-gen-go"]
+    out: gen/go
+    opt: paths=source_relative
+  - local: ["go", "tool", "-modfile=tools/go.mod", "protoc-gen-go-grpc"]
+    out: gen/go
+    opt: paths=source_relative
+inputs:
+  - directory: proto

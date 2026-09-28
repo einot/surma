@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package surma.agent.v1;
+
+option go_package = "github.com/einot/surma/gen/go/surma/agent/v1;agentv1";
+
+// EnrollmentService runs on the controller's enrollment port, which accepts
+// TLS connections without a client certificate (ARCHITECTURE.md §9.1, §10.2).
+// It is the only RPC an agent can call before it has a certificate.
+service EnrollmentService {
+  // Enroll exchanges a single-use bootstrap token and a CSR for a client
+  // certificate. The controller never sees the agent's private key.
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+}
+
+message EnrollRequest {
+  // Single-use, time-limited token provisioned out of band.
+  string bootstrap_token = 1;
+  // PKCS#10 certificate signing request, DER. Only its public key is used.
+  bytes csr = 2;
+  // Identity claims. The controller matches them against the inventory and
+  // never uses them for policy (ARCHITECTURE.md §8.4).
+  string hostname = 3;
+  string fqdn = 4;
+  // Addresses the agent sees on its interfaces: 4 or 16 bytes each.
+  // Informational only.
+  repeated bytes reported_addresses = 5;
+  string os_info = 6;
+  string kernel_version = 7;
+  string nftables_version = 8;
+  string agent_version = 9;
+}
+
+message EnrollResponse {
+  // Host UUID, 16 bytes. Also the certificate's CN and URI SAN.
+  bytes host_id = 1;
+  // Client certificate, DER.
+  bytes certificate = 2;
+  // Issuing CA first, DER. The agent validates the chain against its pinned
+  // root before storing it.
+  repeated bytes ca_chain = 3;
+}

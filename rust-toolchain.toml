@@ -1,0 +1,7 @@
+# Exact Rust toolchain for the agent. rustup installs this version
+# automatically and verifies each component's SHA-256 against the release
+# manifest. Change it only as a reviewed update.
+[toolchain]
+channel = "1.98.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
