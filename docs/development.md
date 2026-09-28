@@ -64,6 +64,34 @@ Fuzz the Go ruleset decoder:
 go test ./internal/ruleset -run '^$' -fuzz FuzzDecode -fuzztime 5m
 ```
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull
+request, in two jobs:
+
+- **Go:** module checksums and tidiness (both modules), formatting, vet, tests
+  with the race detector (including the ruleset test vectors), 60 seconds of
+  fuzzing, `buf lint`, a check that the generated code is up to date, and
+  `govulncheck`.
+- **Rust:** formatting, clippy with warnings as errors, tests (including the
+  shared vectors), and `cargo-deny` (RustSec advisories, licenses, duplicate
+  versions, crates.io only; policy in `agent/deny.toml`).
+
+Supply-chain rules for the workflow:
+
+- The only action is `actions/checkout`, pinned to a full commit SHA.
+- Toolchains are the pinned versions above, installed and checksum-verified
+  by `GOTOOLCHAIN` and rustup; there is no `setup-go` or third-party Rust
+  action.
+- `cargo-deny` is the released binary at a fixed version, checked against a
+  SHA-256 recorded in the workflow.
+- No caches, no secrets, no default permissions, and checkout does not keep
+  credentials.
+
+`.github/dependabot.yml` proposes weekly updates for actions, Go modules and
+crates, skipping releases younger than seven days. Its pull requests are
+reviewed like any other change and never merged automatically.
+
 ## Rust toolchain installation
 
 rustup was installed from the version-pinned archive

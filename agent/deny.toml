@@ -1,0 +1,36 @@
+# cargo-deny policy for the Rust agent. CI runs `cargo deny --locked check`.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# The agent only ships for Linux; check the dependency graph it builds.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# Any RustSec advisory, including unmaintained and unsound crates and yanked
+# versions, fails the check. Exceptions need an entry here with a reason.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Only permissive licenses that are compatible with proprietary distribution.
+allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "Unicode-3.0"]
+confidence-threshold = 0.93
+
+[licenses.private]
+# Surma's own crates are proprietary and never published.
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+# Only crates.io. No git dependencies and no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
