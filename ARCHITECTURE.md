@@ -1,0 +1,3936 @@
+# Surma
+
+## Centralized Microsegmentation and Distributed Firewall Platform
+
+## Architecture Document
+
+    Status:         DRAFT
+    Author:         [TBD]
+    Date:           2026-09-28
+    Repository:     [TBD]
+    Revision:       1.2
+
+    Revision 1.2 applies the findings of an architecture review
+    and six follow-up decisions. Section 0 summarizes the
+    decisions and the changes in each revision.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
+## Table of Contents
+
+     0.  Decisions and Changes
+     1.  Introduction
+     2.  Goals and Non-Goals
+     3.  Terminology
+     4.  Policy Hierarchy
+     5.  Object Model
+     6.  Enforcement Points and Path Enforcement
+     7.  System Components
+     8.  Agent Specification
+     9.  Agent-Controller Protocol
+    10.  Controller Certificate Authority
+    11.  Policy Compiler
+    12.  Network Device Deployment
+    13.  nftables Reference Implementation
+    14.  JunOS Reference Implementation
+    15.  TCAM and Hardware Resource Constraints
+    16.  Deployment Safety and Ordering
+    17.  Topology Service (External Dependency)
+    18.  Virtual Machine Considerations
+    19.  Netbox Integration
+    20.  Data Model
+    21.  API Specification
+    22.  Security Considerations
+    23.  Milestones and Implementation Plan
+    24.  File System Layout
+    25.  Configuration Reference
+    26.  Future / Optional Features
+    27.  Open Questions
+    28.  References
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
+## 0. Decisions and Changes
+
+### 0.1 Decisions
+
+    Area                    Decision
+    ─────────────────────────────────────────────────────────
+    Controller language     Go.
+    Agent language          Rust (Linux). Windows agent is a
+                            later phase; design TBD
+                            (Section 26.2).
+    Supported platforms     Linux 5.15+ (or distribution
+                            kernels with the required
+                            backports, e.g. RHEL 9) and
+                            systemd 249+.
+    Agent privileges        Never root. One systemd unit, two
+                            processes: Network Agent (no
+                            capabilities) and Firewall Helper
+                            (CAP_NET_ADMIN only).
+    Agent service           Type=notify: ready only once the
+                            host is protected. Watchdog.
+                            Never stops restarting.
+    Connection model        Agents initiate the connection;
+                            the controller streams updates
+                            and commands over it.
+    Protocol                gRPC + Protocol Buffers over mTLS.
+                            Enrollment on a separate port.
+    Host ruleset delivery   Canonical fixed-format records
+                            with a generation number, signed
+                            by the controller and verified by
+                            the Firewall Helper. Never
+                            nftables text; rules are not
+                            encoded as protobuf messages.
+    Forward compatibility   Rulesets carry required feature
+                            bits. Agents reject what they
+                            cannot apply exactly.
+    Host nftables layout    One table (inet surma), one base
+                            chain per hook, one regular chain
+                            per layer reached by jump. The
+                            Platform layer is evaluated
+                            before established connections
+                            are accepted.
+    New hosts               Start in audit mode: the default
+                            deny logs instead of dropping for
+                            a configurable period.
+    Helper netlink library  nftnl-rs (over libnftnl and
+                            libmnl) behind a typed interface.
+    Agent enrollment        Key pair generated on the host;
+                            CSR sent to the controller.
+                            Private keys never leave the host.
+    Agent certificates      30-day lifetime, renewed
+                            automatically; the previous
+                            certificate is revoked.
+    Failure behaviour       Fail-static: keep enforcing the
+                            last committed ruleset, including
+                            across reboots. The helper also
+                            restores its table from memory if
+                            another tool deletes it. Failsafe
+                            timer off by default.
+    Helper/agent failure    Shared fate: if either process
+                            dies or misses heartbeats, both
+                            exit and systemd restarts the
+                            unit.
+    IP versions             Dual-stack from Milestone 1a.
+    Switch enforcement      Physical hosts only. VMs deferred
+                            (Section 18).
+    Controller fan-out      PostgreSQL LISTEN/NOTIFY as a
+                            wake-up only; the work itself is
+                            kept in tables (Section 7.7).
+    CLI access              Through the REST API from
+                            Milestone 1a; never directly to
+                            the database.
+
+The Linux agent's security requirements are specified in
+docs/linux-agent-security-spec.md. Where this document and the
+spec overlap, the spec governs the agent implementation.
+
+### 0.2 Changes from Revision 1.0
+
+    1. Layer evaluation (Sections 4, 13). Revision 1.0 put
+       each layer in its own nftables table. In nftables an
+       accept verdict only ends the base chain it occurs in;
+       later base chains on the same hook still see the
+       packet, and only drop is final. The default-deny table
+       therefore dropped everything the upper layers
+       accepted, and a team drop could override a platform
+       accept. Layers are now regular chains jumped to from a
+       single base chain, where accept is final.
+    2. Agent (Section 8). Runs non-root as two processes and
+       applies typed rulesets through netlink, instead of
+       running as root and applying nftables script text
+       with nft -f.
+    3. Enrollment (Section 10). CSR-based; the controller no
+       longer generates or transmits private keys. Shorter
+       certificate lifetime; renewal reconnects instead of
+       hot-swapping. Host identity is checked against the
+       inventory, not taken from the agent.
+    4. Reboots (Section 8.4). The last snapshot is saved
+       locally and restored before the network comes up, so
+       fail-static also holds across reboots.
+    5. Stateless enforcement points (Section 6.7). Router and
+       switch filters cannot track connections. The compiler
+       generates explicit reverse rules, and the document no
+       longer claims they enforce the same policy as the
+       host.
+    6. Selective enforcement (Section 15.2). Layers can only
+       be excluded bottom-up, and a device with excluded
+       layers ends in pass instead of the per-host default
+       deny. Previously it would block traffic the host
+       allows.
+    7. Switch filters (Section 14.1). Use family
+       ethernet-switching, omit the host's own address so
+       filters can be shared, and use IP Source Guard for
+       anti-spoofing. Physical hosts only.
+    8. Container coexistence (Section 13.4). Surma no longer
+       manages the forward hook by default, and the failsafe
+       no longer flushes the whole ruleset.
+    9. Drift detection (Section 8.4). Uses the nftables
+       ruleset generation ID and a semantic comparison
+       instead of hashing nft list output.
+   10. Controller compromise gets its own threat model
+       (Section 22.4).
+   11. Milestone 1 split into 1a and 1b (Section 23).
+   12. HTTPS long-polling fallback and message bus removed.
+
+### 0.3 Changes in Revision 1.2
+
+    1. Rulesets are signed by the controller and verified by
+       the Firewall Helper before commit (Sections 9.3, 10.6).
+    2. Rulesets are canonical fixed-format records instead of
+       protobuf messages, and carry required feature bits.
+       Older agents reject rules they cannot apply exactly,
+       instead of silently dropping unknown match conditions
+       (Section 9.3).
+    3. The Platform layer is evaluated before established
+       connections are accepted, so emergency blocks cut
+       existing connections. Replies from the controller are
+       exempt (Sections 4.2, 8.3).
+    4. Audit mode for newly enrolled hosts (Section 4.4).
+    5. The agent's systemd unit reports ready only once the
+       host is protected (Type=notify), has a watchdog, and
+       never stops restarting (spec §4).
+    6. The helper restores its table from memory when another
+       tool deletes or changes it, without the controller
+       (Sections 8.4, 13.4).
+    7. The table marker is a rule comment that includes a
+       helper schema version, not a table comment
+       (Section 13.1).
+    8. Enrollment runs on its own port, certificate key usages
+       are mandatory, renewal revokes the previous
+       certificate, and re-enrollment is defined (Section 10).
+    9. Generations only increase; a rollback uses a new
+       generation (Sections 8.4, 11.2, 16.5).
+   10. The fixed preamble admits MLD and DHCPv4 client replies
+       (Section 4.2).
+   11. Kernel sets and rules carry names, labels and counters
+       (Section 13.1).
+   12. Controller fan-out is a wake-up signal plus job tables
+       (Section 7.7).
+   13. Milestone 1a gains a minimal authenticated API, a test
+       harness and packaging. arm64 and rule-by-rule drift
+       comparison move to 1b (Section 23).
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
+## 1. Introduction
+
+Surma is a centralized microsegmentation and distributed firewall
+platform. It manages per-host firewall policies across Linux
+servers — physical and virtual — and enforces those policies not
+only on the hosts themselves but also on network infrastructure
+devices in the forwarding path: routers and switches.
+
+The name comes from Finnish mythology. Surma is the guardian beast
+at the gates of Tuonela, the realm of the dead. Its purpose is to
+guard the boundary and prevent unauthorized crossing.
+
+The host policy is the authoritative source. Network device rules
+are derived from it. This provides defense-in-depth: if the host
+agent is compromised, the switch still blocks; if the switch is
+bypassed, the router still blocks; if both fail, the host agent
+still blocks.
+
+The platform supports a three-tier policy hierarchy — platform,
+tenant, and team — enabling safe delegation of firewall
+management without loss of administrative control.
+
+### 1.1 Key Design Principles
+
+    1. HOST-CENTRIC POLICY
+       Policy is always defined from the host's perspective.
+       Network device rules are compiled from host policy,
+       never authored independently.
+
+    2. DEFENSE-IN-DEPTH
+       The same logical policy is enforced at multiple
+       independent points in the forwarding path. No single
+       compromised component defeats enforcement. Network
+       devices are stateless, so they enforce an
+       approximation of the host policy (Section 6.7); the
+       host remains the most precise enforcement point.
+
+    3. ZERO AGENT ATTACK SURFACE
+       Agents never listen on any port. All connections are
+       initiated outbound from the agent to the controller.
+       A managed host exposes zero additional attack surface
+       from the Surma agent.
+
+    4. SAFE DELEGATION
+       Teams manage their own firewall rules without the
+       ability to override or interfere with platform or
+       tenant policies. Higher layers cannot be weakened
+       by lower layers.
+
+    5. INCREMENTAL VALUE
+       Each implementation milestone delivers independent
+       operational value. Host-only enforcement is useful
+       on day one. Network enforcement adds layers over
+       time.
+
+
+## 2. Goals and Non-Goals
+
+### 2.1 Goals
+
+    G1  Centrally manage per-host firewall policies across all
+        managed Linux servers, with a single source of truth
+        for policy state.
+
+    G2  Enforce host policies at multiple points in the
+        forwarding path: the host itself, the upstream router,
+        and the access switch.
+
+    G3  Support a three-tier policy hierarchy: Platform, Tenant,
+        Team.
+
+    G4  Allow safe delegation: teams manage their own rules
+        without being able to override or interfere with
+        platform or tenant policies.
+
+    G5  Integrate with Netbox for host inventory, tenant/team
+        membership, and IP addressing.
+
+    G6  Integrate with a topology service for live physical
+        topology resolution, including VM mobility tracking.
+
+    G7  Provide reusable, centrally-managed address and service
+        objects that flow downstream from higher privilege
+        layers to lower ones.
+
+    G8  Maintain a full audit trail for all policy changes.
+
+    G9  Apply every host ruleset change atomically, with no
+        disruption to unchanged layers during updates.
+
+    G10 Enable drift detection and compliance reporting.
+
+    G11 Prevent IP spoofing at the switch level as a built-in,
+        non-optional security control for physical hosts.
+
+    G12 Provide zero additional attack surface on managed hosts.
+
+### 2.2 Non-Goals
+
+    NG1 Hypervisor-level enforcement (Proxmox firewall, VMware
+        NSX). Out of scope for initial implementation. May be
+        added as an optional backend in the future.
+
+    NG2 Windows host support. Future phase.
+
+    NG3 Layer 7 / application-aware filtering.
+
+    NG4 IDS/IPS functionality.
+
+    NG5 East-west traffic flow visualization (future phase).
+
+    NG6 Managing standalone perimeter firewalls that are not in
+        the forwarding path of managed hosts.
+
+    NG7 Switch-level (EP2) enforcement for virtual machines.
+        Deferred; see Section 18.
+
+
+## 3. Terminology
+
+    Term                Definition
+    ────────────────────────────────────────────────────────
+    Host                A managed endpoint: physical Linux
+                        server or Linux VM. Receives and
+                        enforces policy via the Surma agent.
+
+    Enforcement Point   A device in the forwarding path where
+    (EP)                policy is enforced. EP0 = host,
+                        EP1 = router, EP2 = switch.
+
+    Enforcement Chain   The ordered list of enforcement points
+                        from a host outward to the network.
+
+    Policy              An ordered list of firewall rules,
+                        scoped to a layer and a target set
+                        of hosts.
+
+    Layer               One tier in the policy hierarchy:
+                        L0 = platform, L1 = tenant, L2 = team,
+                        L3 = default deny.
+
+    Object              A reusable named entity referenced in
+                        rules: address object, address group,
+                        service object, or service group.
+
+    Downstream Object   An object defined at a higher layer
+                        (platform or tenant) that lower layers
+                        can reference but not modify.
+
+    Compilation         The process of translating abstract
+                        policy into device-specific output
+                        (signed host rulesets, JunOS filters).
+
+    Drift               A state where the running configuration
+                        on a device differs from the compiled
+                        policy.
+
+    TCAM                Ternary Content-Addressable Memory.
+                        Hardware in switches and routers used
+                        to store and evaluate ACL entries at
+                        line rate.
+
+    Topology Service    An external service that maintains a
+                        live view of which host is connected
+                        to which switch port, including VM
+                        mobility tracking.
+
+
+## 4. Policy Hierarchy
+
+### 4.1 Layer Model
+
+    ┌──────────────────────────────────────────────────────┐
+    │  Layer 0: Platform Policy         evaluated 1st      │
+    │  Owner: Platform Administrators                      │
+    │  Scope: All managed hosts                            │
+    │                                                      │
+    │  Examples:                                           │
+    │    - SSH access from management networks             │
+    │    - SSH access from Ansible runners                 │
+    │    - Zabbix/monitoring agent ports                   │
+    │    - Emergency block rules                           │
+    │    - Baseline hardening (bogon deny)                 │
+    ├──────────────────────────────────────────────────────┤
+    │  Layer 1: Tenant Policy           evaluated 2nd      │
+    │  Owner: Tenant Administrators                        │
+    │  Scope: All hosts within a tenant                    │
+    │                                                      │
+    │  Examples:                                           │
+    │    - Tenant-wide NFS/CIFS access                     │
+    │    - Shared database tier rules                      │
+    │    - Inter-tenant isolation rules                    │
+    │    - Tenant-mandated logging policies                │
+    ├──────────────────────────────────────────────────────┤
+    │  Layer 2: Team Policy             evaluated 3rd      │
+    │  Owner: Team members                                 │
+    │  Scope: Hosts assigned to the team                   │
+    │                                                      │
+    │  Examples:                                           │
+    │    - Open 8443/tcp to load balancers                 │
+    │    - Allow API gateway access on 443/tcp             │
+    │    - Prometheus scrape port 9090/tcp                 │
+    │    - Application-specific ports                      │
+    ├──────────────────────────────────────────────────────┤
+    │  Layer 3: Default Deny            evaluated last     │
+    │  Owner: System (immutable)                           │
+    │  Scope: All managed hosts                            │
+    │                                                      │
+    │  Rules (fixed in the agent, not sent by controller): │
+    │    - icmp/icmpv6 essential types accept              │
+    │    - log (rate limited) and drop                     │
+    └──────────────────────────────────────────────────────┘
+
+### 4.2 Evaluation Order
+
+All Surma rules on a host live in one nftables table, inet
+surma. Each hook (input, output) has one base chain. The layers
+are regular chains that the base chain jumps to in order:
+
+    Packet arrives at host (input hook)
+        │
+        ▼
+    Preamble, part 1 (fixed in the Firewall Helper)
+        │ ct state invalid → drop
+        │ loopback → accept
+        │ replies from the controller to the agent → accept
+        │ ICMPv6 neighbour discovery and MLD → accept
+        │ DHCPv4 and DHCPv6 client replies → accept
+        ▼
+    jump platform_in (Layer 0)
+        │ match → accept / reject / drop (final)
+        │ no match → return
+        ▼
+    Preamble, part 2
+        │ ct state established,related → accept
+        ▼
+    jump tenant_in (Layer 1)
+        │ match → accept / reject / drop (final)
+        │ no match → return
+        ▼
+    jump team_in (Layer 2)
+        │ match → accept / reject / drop (final)
+        │ no match → return
+        ▼
+    Default deny (Layer 3, fixed in the Firewall Helper)
+        │ essential icmp → accept
+        │ everything else → log (rate limited), drop
+
+The output hook has the same structure. Its first part holds the
+agent's self-preservation rule (Section 8.3), and its Layer 3
+default is accept (see Open Question 1).
+
+Why one base chain: nftables runs every base chain registered on
+a hook, in priority order. An accept verdict ends only the base
+chain it occurs in; the packet then continues into the next base
+chain on the same hook. Only drop (and reject) is final across
+base chains. With one table per layer, the default-deny chain
+would drop everything the upper layers accepted, and a lower
+layer's drop would override a higher layer's accept.
+
+Within a single base chain, an accept or drop inside a chain
+reached by jump ends evaluation for the whole base chain, and a
+chain with no matching rule returns to the next rule of the
+caller. That gives the intended top-down, first-match layers.
+
+Why the Platform layer comes before established connections:
+Layer 0 carries emergency blocks, which must also cut
+connections that already exist. Tenant and Team rules come after
+the established-connection accept, so they apply to new
+connections only; existing connections continue until they
+close. The helper MAY delete the matching conntrack entries when
+a ruleset removes Tenant or Team access.
+
+Consequences:
+
+    - A higher layer's verdict can never be overridden by a
+      lower layer (principle 4).
+    - Every packet, including established traffic, is checked
+      against the Platform layer. Platform rules use sets, so
+      this costs a few lookups per packet.
+    - A Platform drop also drops replies to connections the
+      host itself opened towards the blocked addresses. That is
+      what an emergency block should do, but authors of broad
+      Platform drop rules must be aware of it.
+    - The fixed preamble keeps IPv6 and DHCP working, and the
+      controller connection alive, whatever Layer 0 contains.
+    - Other tables on the host (Docker, Kubernetes, libvirt,
+      firewalld) have their own base chains. Their drops still
+      apply to traffic Surma accepts, and Surma's accepts
+      cannot override them. Surma can be made more
+      restrictive by another table, never bypassed by one.
+      See Section 13.4.
+
+### 4.3 Rule Actions
+
+Each layer supports four rule actions:
+
+    ACCEPT    — Explicitly allow matching traffic. Terminal.
+    DROP      — Silently discard. Terminal.
+    REJECT    — Discard and answer with ICMP unreachable or a
+                TCP reset. Terminal. Clients fail fast instead
+                of timing out; preferred for internal traffic.
+    LOG+DROP  — Log (rate limited) and discard. Used for
+                audit/alerting.
+
+Rules within a layer are evaluated top-to-bottom and the first
+match wins. If no rule in a layer matches, evaluation returns to
+the base chain and continues with the next layer. Only Layer 3
+ends in an unconditional drop.
+
+### 4.4 Enforcement Modes
+
+    ENFORCE   Rules apply as written.
+
+    AUDIT     The Layer 3 default deny logs
+              "SURMA-WOULD-DROP" (rate limited) and accepts,
+              instead of dropping. Explicit rules in every
+              layer, the preamble and the self-preservation
+              rules apply as usual.
+
+Every newly enrolled host starts in AUDIT for audit_period
+(default 24 hours) and then switches to ENFORCE automatically,
+with a new generation. Platform admins can end or extend the
+period for a host, and can put an enforcing host back into
+AUDIT; every change is audit-logged.
+
+Why: without it, the first ruleset on a new host is an instant
+default deny. If the platform policy does not yet cover the
+host's real management path (a different jump host, an
+out-of-band network, an admin's workstation), enrollment locks
+the administrators out. The audit logs show which traffic would
+have been dropped, so policy can be fixed before enforcement.
+
+Only the implicit default deny changes. Explicit DROP and REJECT
+rules are enforced in both modes, so emergency blocks work on
+hosts that are still in audit mode.
+
+The mode is part of the signed ruleset header (Section 9.3), so
+the agent cannot change it. A host in AUDIT is effectively
+accept-all with logging; a compromised controller could achieve
+the same with an accept-all rule, so the mode adds no capability.
+
+## 5. Object Model
+
+### 5.1 Core Entities
+
+    Platform
+        The top-level organizational scope.
+        Owns Layer 0 policies and platform-scoped objects.
+
+    Tenant
+        An organizational unit (faculty, department, project).
+        Maps to Netbox Tenant.
+        Owns Layer 1 policies and tenant-scoped objects.
+
+    Team
+        A group of users within a tenant who manage hosts.
+        Maps to Netbox TenantGroup or a custom field.
+        Owns Layer 2 policies.
+
+    Host
+        A managed endpoint (physical Linux server or VM).
+        Belongs to exactly one Tenant and one Team.
+        Maps to a Netbox Device or VirtualMachine.
+        Receives compiled policies from all layers.
+
+    HostGroup
+        A logical grouping of hosts, used as a rule target.
+        Examples: "web-servers", "database-tier", "ceph-osds".
+        Can be statically defined or dynamically populated
+        via Netbox tags, roles, or custom fields.
+
+### 5.2 Policy Objects
+
+    AddressObject
+        A named IPv4 or IPv6 address or prefix.
+        Examples:
+            mgmt_net          = 10.46.10.0/24
+            zabbix_primary    = 10.46.10.50/32
+
+    AddressGroup
+        A named set of AddressObjects or other AddressGroups.
+        Examples:
+            zabbix_servers    = { zabbix_primary, zabbix_secondary }
+            load_balancers    = { 10.46.20.10, 10.46.20.11 }
+            api_gateways      = { 10.46.30.0/28 }
+
+    ServiceObject
+        A named protocol/port or port range.
+        Examples:
+            ssh               = tcp/22
+            zabbix_agent      = tcp/10050
+            https             = tcp/443
+            high_ports        = tcp/8000-8999
+
+    ServiceGroup
+        A named set of ServiceObjects.
+        Examples:
+            web_services      = { http, https }
+            monitoring_ports  = { zabbix_agent, prometheus_scrape }
+
+    Policy
+        An ordered list of rules, scoped to a layer and a
+        target (all hosts, a tenant's hosts, a team's hosts,
+        a specific host, or a host group).
+
+    Rule
+        A single policy entry:
+            - Source:      AddressObject | AddressGroup | HostGroup
+            - Destination: AddressObject | AddressGroup | HostGroup
+            - Service:     ServiceObject | ServiceGroup
+            - Action:      accept | drop | reject | log+drop
+            - Direction:   inbound | outbound
+            - Comment:     Human-readable description
+            - Enabled:     Boolean
+
+### 5.3 Object Ownership and Delegation
+
+Objects are scoped to the layer that creates them:
+
+    Platform objects  — Visible and referenceable by all layers.
+    Tenant objects    — Visible to the owning tenant's teams.
+    Team objects      — Visible only to the owning team.
+
+Teams can REFERENCE platform and tenant objects in their rules
+but CANNOT modify or delete them. This is the downstream model:
+
+    Platform Admin creates:
+        AddressGroup "load_balancers" = { 10.46.20.10, 10.46.20.11 }
+        AddressGroup "api_gateways"  = { 10.46.30.1, 10.46.30.2 }
+
+    Team references in their rule:
+        ACCEPT  src=@load_balancers  dst=self  svc=tcp/8443
+
+When the platform admin updates the load balancer addresses,
+all team rules referencing that object automatically receive
+the updated addresses on next compilation.
+
+
+## 6. Enforcement Points and Path Enforcement
+
+### 6.1 Enforcement Chain
+
+For any managed host, the system identifies a chain of
+enforcement points from the host outward:
+
+    ┌────────────┐     ┌────────────┐     ┌────────────┐
+    │    HOST    │────►│   SWITCH   │────►│   ROUTER   │──► network
+    │  (agent)   │     │ (port ACL) │     │  (filter)  │
+    │  nftables  │     │            │     │            │
+    └────────────┘     └────────────┘     └────────────┘
+      Enforcement       Enforcement       Enforcement
+      Point 0           Point 2           Point 1
+
+    EP0: Host agent (nftables)      — Milestone 1
+    EP1: Router interface filter    — Milestone 3
+    EP2: Switch port ACL            — Milestone 4
+
+The policy is ALWAYS expressed from the perspective of the host.
+The compiler translates direction and addressing relative to
+each enforcement point.
+
+### 6.2 Direction Translation
+
+    Host perspective       Switch port         Router interface
+    ─────────────────────────────────────────────────────────────
+    INBOUND (to host)      egress filter       egress filter
+                           (out toward host)   (out toward subnet)
+    OUTBOUND (from host)   ingress filter      ingress filter
+                           (in from host)      (in from subnet)
+
+### 6.3 Rule Filtering Per Enforcement Point
+
+**Router (EP1):**
+
+    - The router interface faces an entire subnet, not a
+      single host. Multiple managed hosts may share it.
+    - The router enforces the UNION of all host policies on
+      that subnet, aggregated and deduplicated.
+    - Intra-subnet rules are excluded (that traffic does not
+      traverse the router).
+    - The router focuses on inter-subnet and external traffic.
+    - Router enforcement is UNAFFECTED by VM migration —
+      VMs keep their IP and subnet when they move.
+    - Router filters are stateless (Section 6.7).
+
+**Switch (EP2):**
+
+    - Physical hosts only. Virtual machines are not enforced
+      at the switch (Section 18).
+    - Enforces the inbound rules for the host on that access
+      port.
+    - The port faces a single host, so the filter does not
+      match the host's own address as destination. Omitting
+      it lets hosts with identical policies share one filter
+      (Section 15.2).
+    - Rules referencing hosts on the SAME switch are
+      meaningful (intra-switch traffic crosses the port ACL).
+    - Switch ACLs have TCAM limits. The compiler MUST track
+      ACL entry count and refuse deployments over budget.
+    - Switch filters are stateless (Section 6.7).
+
+### 6.4 Aggregation at the Router
+
+    Given router interface facing subnet 10.46.40.0/24:
+        app-01  (10.46.40.10) — allows tcp/8443 from @load_balancers
+        app-02  (10.46.40.11) — allows tcp/8443 from @load_balancers
+        db-01   (10.46.40.20) — allows tcp/5432 from app-*
+
+    Aggregated egress filter (toward subnet):
+        permit tcp src @load_balancers dst .10 port 8443
+        permit tcp src @load_balancers dst .11 port 8443
+        deny ip any 10.46.40.10/32   (managed host)
+        deny ip any 10.46.40.11/32   (managed host)
+        deny ip any 10.46.40.20/32   (managed host)
+        permit ip any any            (unmanaged hosts pass)
+
+### 6.5 Mixed Subnets (Managed and Unmanaged Hosts)
+
+    CRITICAL RULE: Surma generates per-host /32 deny rules,
+    NEVER a blanket subnet deny, unless ALL hosts on the
+    subnet are managed and explicitly opted in.
+
+    Subnet 10.46.40.0/24:
+        10.46.40.10  managed (app-01)    → deny rule generated
+        10.46.40.11  managed (app-02)    → deny rule generated
+        10.46.40.50  UNMANAGED           → NO deny rule
+        10.46.40.51  UNMANAGED           → NO deny rule
+
+    This ensures Surma never accidentally blocks devices it
+    does not manage.
+
+### 6.6 Anti-Spoofing
+
+Switch enforcement (EP2) provides per-host anti-spoofing that
+host-only enforcement cannot: a compromised host can disable its
+own nftables, but not its switch port.
+
+The preferred mechanism is the switch's native source address
+validation rather than filter terms. On Juniper EX this is IP
+Source Guard, with static IP-MAC bindings that Surma generates
+from Netbox (or DHCP snooping bindings where hosts use DHCP). It
+is enforced in hardware, does not add a per-host term to every
+filter, and keeps port filters shareable. Support varies by
+model and for IPv6; device profiles record it (Section 15.3).
+Where it is unsupported, the compiler falls back to a per-port
+ingress filter that permits only the host's addresses.
+
+    The host's addresses always come from Netbox/IPAM, never
+    from anything the agent reports (Section 10.2).
+
+Anti-spoofing is a Layer 0 concern, always generated for managed
+physical hosts at the switch level, and cannot be disabled by
+tenant or team admins.
+
+The router (EP1) performs a weaker, subnet-level check: packets
+arriving from a subnet must carry a source address inside that
+subnet, with an exception for DHCP (Section 14.2). This stops a
+host from spoofing addresses outside its subnet but not its
+neighbours' addresses. Per-host anti-spoofing requires switch
+enforcement (Milestone 4).
+
+Where the router supports it, unicast reverse-path forwarding
+(uRPF) performs this check natively from the routing table and
+is preferred over a filter term. It also handles interfaces
+with several subnets or downstream routers.
+
+### 6.7 Stateless Enforcement Points
+
+The host tracks connections (conntrack). Router and switch
+filters do not: they judge every packet on its own. The compiler
+must handle three consequences:
+
+    1. REPLIES TO HOST-INITIATED CONNECTIONS
+       The host accepts replies because the connection is
+       established. A stateless filter toward the host sees an
+       unsolicited packet, for example a DNS reply from
+       resolver:53 to host:ephemeral. Without an explicit rule
+       it hits the per-host deny, and DNS, NTP and every other
+       outbound UDP flow break the moment EP1 or EP2 is
+       deployed. For outbound rules the compiler generates
+       reverse rules on network devices:
+
+           host outbound   udp dport 53 to @resolvers
+           reverse rule    udp sport 53 from @resolvers
+                           to host dport 1024-65535
+
+       ICMP errors (unreachable, packet-too-big,
+       time-exceeded) toward managed hosts are always
+       permitted so path MTU discovery keeps working.
+
+    2. TCP REPLIES
+       TCP replies are matched with tcp-established, which
+       checks the ACK/RST flags, not a real connection. Anyone
+       can craft packets that pass it. The host still drops
+       them (conntrack), so this is weaker enforcement, not a
+       hole.
+
+    3. PERMISSIVE OUTBOUND DEFAULT
+       Host outbound traffic is allowed by default (Layer 3
+       output accept). Reverse rules for "anything outbound"
+       would mean "anything back", which defeats inbound
+       filtering. Without explicit outbound policy, the
+       compiler generates reverse rules only for TCP
+       (tcp-established) and a platform-defined list of UDP
+       services (DNS, NTP by default). Outbound UDP to other
+       services does not work through network enforcement
+       points and must be listed explicitly. See Open
+       Question 1.
+
+Network enforcement points therefore enforce a stateless
+approximation of the host policy. They are equivalent to the
+host for new inbound connections, more permissive for reply
+traffic, and restricted for outbound UDP. The host remains the
+authoritative and most precise enforcement point.
+
+## 7. System Components
+
+### 7.1 Overview
+
+    ┌──────────────────────────────────────────────────────────┐
+    │                     Control Plane                         │
+    │                                                          │
+    │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐   │
+    │  │   REST API   │  │   Policy     │  │   Netbox     │   │
+    │  │   Server     │  │   Compiler   │  │   Sync       │   │
+    │  │              │  │              │  │   Service    │   │
+    │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘   │
+    │         │                 │                  │            │
+    │  ┌──────▼─────────────────▼──────────────────▼───────┐   │
+    │  │              PostgreSQL Database                   │   │
+    │  │  (policies, objects, hosts, audit log)             │   │
+    │  └──────┬────────────────────────────────────────────┘   │
+    │         │                                                │
+    │  ┌──────▼───────────────────────────────────┐            │
+    │  │   Fan-out: Postgres LISTEN/NOTIFY        │            │
+    │  │   - policy change events                 │            │
+    │  │   - agent state updates                  │            │
+    │  │   - topology change events (from ext.)   │            │
+    │  └──────┬───────────────────────────────────┘            │
+    └─────────┼────────────────────────────────────────────────┘
+              │
+              │  gRPC / mTLS              NETCONF / SSH
+              │  (agent-initiated)        (controller-initiated)
+              │
+    ┌─────────▼──────────────────┐    ┌───────────────────────┐
+    │       Data Plane           │    │  Network Devices      │
+    │                            │    │                       │
+    │  ┌────────┐ ┌────────┐    │    │  ┌────────┐           │
+    │  │ Agent  │ │ Agent  │ .. │    │  │ Switch │           │
+    │  │host-01 │ │host-02 │    │    │  └────────┘           │
+    │  └────────┘ └────────┘    │    │  ┌────────┐           │
+    │                            │    │  │ Router │           │
+    │  Agents connect OUT to     │    │  └────────┘           │
+    │  controller. Never accept  │    │                       │
+    │  inbound connections.      │    │  Controller connects  │
+    │                            │    │  TO devices via       │
+    └────────────────────────────┘    │  NETCONF/SSH.         │
+                                      └───────────────────────┘
+
+    External Dependencies:
+    ┌────────────────────┐  ┌────────────────────┐
+    │  Topology Service  │  │  Netbox            │
+    │  (separate project)│  │  (DCIM / IPAM)     │
+    └────────────────────┘  └────────────────────┘
+
+### 7.2 API Server
+
+    Language:       Go
+    Contract:       .proto files shared with the Rust agents
+    Auth:           OIDC / LDAP group mapping for UI/API users
+    Agent auth:     mTLS client certificates (controller CA)
+    RBAC:           Platform Admin, Tenant Admin, Team Member,
+                    Auditor
+    Transport:      HTTPS (REST for humans/UI)
+                    gRPC (for agents, agent-initiated)
+
+### 7.3 Policy Compiler
+
+    See Section 11.
+
+### 7.4 Agent
+
+    See Sections 8 and 9, and docs/linux-agent-security-spec.md.
+
+### 7.5 Network Device Deployer
+
+    See Section 12.
+
+### 7.6 Netbox Sync Service
+
+    See Section 19.
+
+### 7.7 Controller Fan-out and Scaling
+
+    - PostgreSQL LISTEN/NOTIFY is only a wake-up signal.
+      Notifications are not durable (a listener that is
+      reconnecting misses them), payloads are limited to
+      8000 bytes, and one slow listener fills the queue for
+      all. The work itself is recorded in tables, and every
+      instance also runs a periodic reconciler:
+        * hosts whose desired_generation differs from
+          applied_generation;
+        * compile_jobs, claimed with SELECT ... FOR UPDATE
+          SKIP LOCKED, so each job runs once, on one
+          instance.
+    - Only the instance that holds a host's stream pushes to
+      that host.
+    - Heartbeats are kept in memory and written to the
+      database in batches every few seconds. They never go
+      through NOTIFY.
+    - Stream keepalive and message size limits: Section 9.1.
+    - High availability: Open Question 15.
+
+## 8. Agent Specification
+
+### 8.1 Overview
+
+    Language:       Rust
+    Platforms:      linux/amd64 (Milestone 1a),
+                    linux/arm64 (Milestone 1b)
+    Privileges:     Never root. One systemd unit, two
+                    processes:
+                      Network Agent   — no capabilities;
+                                        talks to the controller
+                      Firewall Helper — CAP_NET_ADMIN only;
+                                        talks to nftables
+    Service:        Type=notify, watchdog, always restarted
+    Network:        Outbound connections ONLY.
+                    Never listens on any port.
+    Specification:  docs/linux-agent-security-spec.md
+
+The Network Agent handles all controller traffic. The Firewall
+Helper treats everything from the Network Agent as untrusted: it
+accepts only fixed-format, bounded IPC messages, verifies the
+controller's signature on every ruleset, applies rulesets through
+netlink, never executes programs, and touches no nftables table
+other than inet surma. The spec defines the capability, seccomp,
+Landlock and systemd requirements.
+
+### 8.2 Responsibilities
+
+    Network Agent:
+    - Enroll with the controller using a bootstrap token and a
+      locally generated key (Section 10.2).
+    - Maintain a persistent outbound mTLS gRPC stream.
+    - Receive signed rulesets, check them, and pass their
+      records to the helper unchanged.
+    - Save the last committed ruleset for restore at boot.
+    - Poll the helper's status and report the applied
+      generation, errors, drift and restores.
+    - Renew its certificate before expiry.
+
+    Firewall Helper:
+    - Validate every IPC message independently.
+    - Verify each ruleset's signature, host ID, generation and
+      required features before committing it.
+    - Apply each ruleset as one atomic netlink batch that
+      replaces table inet surma.
+    - Build the fixed preamble, self-preservation rules and
+      default deny (Sections 4.2, 8.3).
+    - Tell systemd the service is ready only once the host is
+      protected (spec §4).
+    - Watch nftables change events and restore its table from
+      memory if another tool deletes or changes it.
+
+### 8.3 Agent Self-Preservation
+
+The agent must always be able to reach the controller. The helper
+builds the rules that guarantee this into the fixed first part of
+both base chains, before any layer is evaluated, including the
+Platform layer:
+
+    chain output {
+        ...
+        oif lo accept
+        meta skuid "firewall-agent" ip daddr { 10.46.10.5, 10.46.10.6 } tcp dport { 9443, 9444 } accept
+        meta skuid "firewall-agent" ip6 daddr { 2001:db8:46:10::5 } tcp dport { 9443, 9444 } accept
+        jump platform_out
+        ...
+    }
+
+    chain input {
+        ...
+        ct state established ip saddr { 10.46.10.5, 10.46.10.6 } tcp sport { 9443, 9444 } accept
+        ct state established ip6 saddr { 2001:db8:46:10::5 } tcp sport { 9443, 9444 } accept
+        jump platform_in
+        ...
+    }
+
+Properties:
+
+    - No policy can override these rules, because they come
+      before every layer in the same base chains. (A drop in
+      another table on the host still can; Section 4.2.)
+    - The output rules match only the agent's own user, so they
+      do not open the controller to other processes on the
+      host. The input rules match only replies on connections
+      the host opened.
+    - Controller addresses and ports come from the local agent
+      configuration, read by the bootstrap before the processes
+      split (spec §9), never from the controller stream. A
+      compromised controller cannot redirect the exemption.
+    - The same addresses feed the unit's IPAddressAllow= list
+      (spec §39).
+
+### 8.4 Lifecycle
+
+    1. ENROLLMENT (first start)
+       Reads the bootstrap token from /etc/surma/bootstrap-token
+       (provisioned by Ansible or placed manually, readable
+       only by the agent user).
+       Generates an ECDSA P-256 key pair in /var/lib/surma/.
+       The private key never leaves the host.
+       Connects to the controller's enrollment port (TLS, no
+       client certificate yet; the server certificate is
+       validated against the pinned CA).
+       Sends an EnrollRequest: token, CSR, hostname, reported
+       addresses, OS, kernel and nftables versions.
+       The controller:
+           - validates the token (single-use, time-limited,
+             optionally restricted to a source range);
+           - matches the host against the inventory (Netbox,
+             or a record pre-created with surma-cli): the
+             hostname must exist, the token's tenant and team
+             must match the inventory record, and, by default,
+             the connection's source address must be one of
+             the host's addresses (disable where NAT sits
+             between hosts and the controller);
+           - issues a certificate for the CSR (Section 10);
+           - invalidates the token;
+           - sets the host to AUDIT mode (Section 4.4).
+       Agent-reported addresses are informational only. Policy
+       compilation, anti-spoofing and "self" always use
+       inventory addresses.
+       Re-enrolling an existing host (for example after a
+       re-install) is allowed with a valid token. It revokes all
+       earlier certificates of the host and resets its applied
+       generation, and is audit-logged.
+
+    2. STARTUP (every start)
+       Before connecting, the agent asks the helper for its
+       status. If table inet surma is missing (the host
+       rebooted) or was built by an older helper version, the
+       agent sends the saved ruleset from
+       /var/lib/surma/ruleset.bin, and the helper verifies and
+       applies it.
+       The helper tells systemd the service is ready only once
+       the host is protected: the table was already present,
+       the restore committed, or the agent reported that there
+       is nothing to restore. The unit is ordered before
+       network-pre.target, so network configuration waits for
+       this, for at most 30 seconds (spec §4).
+
+    3. CONNECT
+       Agent opens the mTLS gRPC stream (the agent is the TCP
+       client). The controller validates the certificate
+       against its CA and its certificate table (Section 10.4).
+       Agent sends AgentStatus with the active generation, the
+       record format version and the supported feature bits.
+       If the controller's desired generation is higher, it
+       streams a ruleset.
+
+    4. APPLY
+       Agent receives a PolicySnapshot: the canonical ruleset
+       and its signature (Section 9.3). The agent checks the
+       header (host ID, generation greater than the active
+       one, format version, required features) and passes the
+       records to the helper without re-encoding them. The
+       helper verifies everything again, including the
+       signature, and commits the ruleset as one netlink
+       batch (spec §19, §42).
+       On success: the agent saves the ruleset and signature
+       to /var/lib/surma/ruleset.bin (temporary file, fsync,
+       rename) and reports the applied generation.
+       On rejection: the agent reports the error; the previous
+       ruleset stays active. Invalid input never makes the
+       agent exit.
+
+    5. HEARTBEAT
+       gRPC keepalives detect dead connections within seconds.
+       Every 60 seconds (configurable) the agent sends a
+       Heartbeat with its active generation. The controller
+       marks the host unreachable after 3 missed heartbeats.
+
+    6. DRIFT AND SELF-HEALING
+       The helper subscribes to nftables change events and
+       receives one after every ruleset change on the host. If
+       table inet surma has been deleted or changed, for
+       example by a restart of the distribution's
+       nftables.service (which flushes the whole ruleset), the
+       helper re-applies its committed ruleset from memory at
+       once, without waiting for the controller.
+       The agent polls the helper's status every 30 seconds
+       and reports drift, restores and base chains of other
+       tables on Surma's hooks to the controller.
+       Milestone 1a compares table presence, the marker and
+       object counts. Milestone 1b adds a rule-by-rule
+       comparison (spec §42).
+       Hashing the text of nft list ruleset is not used: its
+       output varies between nft versions and includes
+       counters, handles and dynamic set elements.
+
+    7. RECONNECTION
+       Exponential backoff with jitter, from 1 second up to 60
+       seconds. The backoff resets when the agent sees a link
+       or route change, so an agent that started before the
+       network was up (or before the clock was synchronized)
+       connects promptly once it is. During disconnection the
+       last committed ruleset stays in effect.
+
+    8. CERTIFICATE RENEWAL
+       Certificates are valid for 30 days. With 10 days left,
+       the agent generates a new key pair, sends a CSR on the
+       authenticated stream, receives the new certificate, and
+       reconnects with it. (TLS cannot replace a client
+       certificate on an open connection.) Once the new
+       certificate has completed a handshake, the controller
+       revokes the previous one.
+       If a certificate expires anyway (host offline for
+       weeks), the host must be re-enrolled with a new
+       bootstrap token (see Open Question 16).
+
+### 8.5 Failsafe
+
+    - Default: fail-static. If the controller is unreachable,
+      the host keeps enforcing the last committed ruleset
+      indefinitely. The rules stay in the kernel even if the
+      agent stops, and are restored from the saved ruleset
+      after a reboot.
+
+    - Optional: after failsafe_timeout without controller
+      contact (default 0 = disabled), the agent asks the
+      helper to enter the failsafe (FAILSAFE_ENTER, spec §19).
+      The helper replaces the layer chains in table inet surma
+      with a minimal policy:
+        * preamble and self-preservation (unchanged)
+        * allow SSH from the management network
+        * default deny (unchanged)
+      When the controller is reachable again, the helper
+      re-applies the committed ruleset (FAILSAFE_LEAVE).
+
+    - The failsafe policy comes from local configuration
+      installed with the agent (Section 25.3), read by the
+      bootstrap before the processes split. The controller
+      cannot change it.
+
+    - The failsafe touches only table inet surma. It never
+      flushes the host's whole ruleset, which would delete
+      Docker, Kubernetes and libvirt rules.
+
+    - Enabling it trades availability for containment: anyone
+      who can block the host's path to the controller for
+      failsafe_timeout can force the host into the failsafe
+      policy and cut its application traffic. Leave it
+      disabled unless that trade is wanted.
+
+### 8.6 Observability
+
+    - The agent has no listener, so there is nothing to
+      scrape. Its metrics are pushed in AgentStatus: applied
+      generation, restores from memory, drift, rejected
+      rulesets, IPC and stream errors, and connection-tracking
+      table usage.
+    - The controller exports Prometheus metrics: connected
+      agents, hosts pending a generation, compile latency,
+      heartbeat lag.
+    - Denied packets are logged to the kernel log with the
+      prefixes SURMA-DENIED, SURMA-WOULD-DROP and
+      SURMA-<layer>-<rule id>. In Milestone 1a, collecting them
+      is left to the host's own log pipeline (journald).
+    - Every managed host now tracks connections. If the
+      connection-tracking table fills up (nf_conntrack_max),
+      new connections are dropped. The agent reports its
+      usage, and deployment guidance sets nf_conntrack_max
+      for busy hosts.
+
+
+## 9. Agent-Controller Protocol
+
+### 9.1 Transport
+
+    Protocol:   gRPC over HTTP/2 with TLS
+    Direction:  Agent initiates ALL connections outbound.
+                Controller NEVER connects to agents.
+    Ports:      9443  agent stream, mTLS required
+                9444  enrollment, TLS without client
+                      certificate
+    Contract:   proto/surma/agent/v1/*.proto, shared by the
+                Go controller and the Rust agents.
+
+Enrollment has its own listener because Go's TLS client
+authentication setting applies to a whole listener. On a shared
+port, the listener would have to accept connections without a
+client certificate, and every stream RPC would have to check for
+a verified certificate itself, which is an easy check to forget.
+A separate port can also be rate-limited and firewalled
+independently, for example opened only to provisioning networks.
+
+Stream settings:
+
+    - The controller's keepalive enforcement policy allows
+      pings at the agent's keepalive interval. Otherwise the
+      server closes the connection (GOAWAY, "too_many_pings").
+    - Both sides set explicit maximum message sizes derived
+      from the helper's limits, instead of the 4 MiB default.
+    - Load balancers in front of the controller work at layer
+      4 only, so that no proxy idle timeout cuts the stream
+      (Open Question 15).
+
+There is no HTTPS long-polling fallback. gRPC runs over standard
+HTTP/2 and passes most proxies; a fallback would double the
+protocol surface to secure and test. It can be reconsidered if a
+real deployment needs it.
+
+### 9.2 Connection Model
+
+    Agent (TCP client)                Controller (TCP server)
+        │                                        │
+        │   TLS handshake ─────────────────────► │
+        │   (agent presents client certificate;  │
+        │    controller checks CA and its        │
+        │    certificate table)                  │
+        │   (agent validates controller cert     │
+        │    against pinned CA)                  │
+        │                                        │
+        │   AgentService.Connect stream opened   │
+        │                                        │
+        │   AgentStatus (active gen 41) ───────► │
+        │◄────────────── PolicySnapshot (gen 42) │
+        │   AgentStatus (applied gen 42) ──────► │
+        │                                        │
+        │   ... stream held open ...             │
+        │                                        │
+        │   (policy change triggers push)        │
+        │◄────────────── PolicySnapshot (gen 43) │
+        │   AgentStatus (applied gen 43) ──────► │
+        │                                        │
+        │   (periodic keepalive)                 │
+        │   Heartbeat ────────────────────────►  │
+        │◄──────────────────────── Heartbeat     │
+        │                                        │
+
+    The agent NEVER listens on any port.
+    The controller CANNOT reach the agent except by
+    responding on the agent-initiated stream.
+
+Rulesets are complete: every ruleset carries all layers for the
+host. A lost or reordered message can never leave a host with a
+mix of old and new layers, and the agent needs no merge logic.
+Rulesets are small (typically kilobytes); delta encoding can be
+added later if measurements justify it.
+
+### 9.3 Message Types
+
+    Enrollment (unary RPC on the enrollment port):
+
+    EnrollRequest (agent → controller):
+        bootstrap_token     string
+        csr                 bytes (PKCS#10, DER)
+        hostname            string
+        fqdn                string
+        reported_addresses  []bytes (informational only)
+        os_info             string
+        nftables_version    string
+
+    EnrollResponse (controller → agent):
+        host_id             string (UUID)
+        certificate         bytes (DER)
+        ca_chain            []bytes (DER)
+
+    Stream (bidirectional RPC on the stream port, mTLS):
+
+    PolicySnapshot (controller → agent):
+        ruleset             bytes   canonical ruleset (below)
+        signature           bytes   Ed25519, 64 bytes
+        compiled_at         timestamp
+
+    AgentStatus (agent → controller):
+        active_generation   uint64
+        table_state         PRESENT | ABSENT | SCHEMA_OUTDATED
+        protected           bool
+        enforcement_mode    ENFORCE | AUDIT
+        failsafe_active     bool
+        restore_count       uint32
+        drift               bool, with a bounded summary
+        foreign_base_chains uint32
+        format_version      uint32
+        supported_features  uint64
+        limits              max sets, set elements, rules
+        errors              []Error (bounded)
+        conntrack_usage     entries, maximum
+        agent_version       string
+        nftables_version    string
+        uptime              int64
+
+    Heartbeat (bidirectional):
+        timestamp           int64
+        active_generation   uint64
+
+    CertRenewalRequest (agent → controller):
+        csr                 bytes (PKCS#10, DER)
+
+    CertRenewalResponse (controller → agent):
+        certificate         bytes (DER)
+        ca_chain            []bytes (DER)
+
+The canonical ruleset. The ruleset is not a protobuf structure.
+It is the exact byte sequence the helper verifies and applies,
+defined in spec §19 and §20:
+
+    RulesetHeader   format version, required feature bits,
+                    host ID, generation, enforcement mode,
+                    signing key ID, record counts
+    SetDecl*        address sets, with names
+    SetElement*     one prefix each
+    RuleRecord*     ordered rules, with layer, direction,
+                    action, protocol, matches, ports, ICMP
+                    types, rule ID and label
+
+This is deliberate:
+
+    - The controller signs exactly the bytes the helper
+      verifies. Nothing is re-encoded between them.
+    - Protobuf decoders silently skip fields they do not know.
+      For firewall rules that is dangerous: a new match
+      condition (for example an interface) dropped by an older
+      agent turns a narrow rule into a broad one. Fixed-format
+      records have no such rule. New match conditions come
+      with a new format version or a required feature bit, and
+      an agent that does not implement it rejects the whole
+      ruleset and reports it (fail closed).
+    - The saved copy on disk uses the same bytes and signature.
+
+The controller never sends a ruleset that needs features the
+agent has not reported; it marks the host pending instead.
+Feature bits and record space are reserved for interface-scoped
+matches, TCP flags and conntrack marks (Open Question 17).
+
+The remaining protobuf messages follow one compatibility rule:
+fields may only be added if an agent that ignores them stays
+safe. Anything that changes enforcement goes in the ruleset.
+
+Stream messages carry no host_id. The controller takes the host's
+identity from the client certificate, never from message content.
+
+The preamble, the self-preservation rules and the default deny
+(Layer 3) are not part of the ruleset. They are fixed in the
+helper, so a compromised controller cannot remove them.
+
+
+## 10. Controller Certificate Authority
+
+### 10.1 Architecture
+
+    ┌──────────────────────────────────────────────┐
+    │              Controller CA                    │
+    │                                              │
+    │  Root CA (offline or HSM-backed, signs       │
+    │  the issuing CA only; pinned by agents)      │
+    │      │                                       │
+    │      └── Issuing CA (online, in controller)  │
+    │              │                               │
+    │              ├── Controller server cert       │
+    │              │   CN: surma.example.com        │
+    │              │   SAN: DNS + IP               │
+    │              │   EKU: serverAuth only        │
+    │              │                               │
+    │              └── Agent client certs           │
+    │                  Key: generated on the host  │
+    │                  CN: <host UUID>             │
+    │                  SAN: urn:uuid:<host UUID>   │
+    │                  No DNS or IP SAN            │
+    │                  EKU: clientAuth only        │
+    │                  Lifetime: 30 days           │
+    │                  Renewed at 10 days left     │
+    │                                              │
+    └──────────────────────────────────────────────┘
+
+Rules:
+
+    - Extended key usages are mandatory. One issuing CA signs
+      both server and agent certificates, and some TLS
+      libraries accept a certificate without an EKU for either
+      purpose. An agent certificate must never be usable as a
+      server certificate.
+    - Agent certificates carry no DNS name. The hostname is
+      kept in the database only. (X.509 also limits the CN to
+      64 characters, which long FQDNs exceed.)
+    - Serial numbers are 128-bit random values; the
+      certificate table is keyed on them.
+    - Agents verify the controller's hostname against the
+      server certificate's DNS SAN. The CN is ignored.
+
+### 10.2 Enrollment Flow
+
+    1. An admin creates a bootstrap token:
+       surma-cli token create --tenant research --team genomics
+       → single-use, time-limited (e.g. 24h); only its hash is
+         stored.
+
+    2. The token is provisioned to the host out of band
+       (Ansible or manual placement) in
+       /etc/surma/bootstrap-token.
+
+    3. The agent generates its key pair locally and connects
+       to the enrollment port (TLS only; the agent has no
+       certificate yet).
+
+    4. The controller validates:
+       - The token is valid, unexpired and unused.
+       - The hostname exists in the inventory (Netbox, or a
+         record pre-created with surma-cli before Netbox sync
+         exists).
+       - The token's tenant and team match the inventory
+         record. Otherwise enrollment is rejected.
+       - By default, the connection's source address is one
+         of the host's inventory addresses.
+       - (Optional) The source address is within an expected
+         range.
+
+    5. The controller signs the agent's CSR with the issuing
+       CA (Section 10.1). Only the public key in the CSR is
+       used; the controller never sees the private key.
+
+    6. The controller returns the certificate and CA chain,
+       marks the token used, and sets the host to AUDIT mode
+       (Section 4.4).
+
+    7. The agent stores them in /var/lib/surma/ and connects
+       to the stream port with mTLS.
+
+A leaked token alone therefore does not let an attacker enroll as
+an arbitrary host: the identity must match the inventory, and the
+addresses used for policy and anti-spoofing come from the
+inventory, not from the agent.
+
+### 10.3 Renewal
+
+    1. With 10 days of validity left, the agent generates a
+       new key pair.
+    2. It sends a CertRenewalRequest with the CSR on the
+       existing mTLS stream.
+    3. The controller checks that the host is active and
+       issues a new certificate (new serial, new expiry).
+    4. The agent writes the certificate and key to disk and
+       reconnects with them. TLS cannot swap a client
+       certificate on an open connection; a reconnect is
+       cheap.
+    5. After the first successful handshake with the new
+       certificate, the controller revokes the previous one.
+
+### 10.4 Revocation
+
+    1. An admin decommissions a host:
+       surma-cli host decommission <host_id>
+    2. The controller marks the host's certificates revoked
+       in agent_certificates.
+    3. The controller closes the host's active stream.
+    4. On every handshake, the controller looks up the
+       certificate serial in agent_certificates and rejects
+       revoked or unknown serials. The controller is the only
+       party that verifies agent certificates, so no CRL or
+       OCSP responder needs to be published.
+    5. The 30-day lifetime limits how long a stolen
+       certificate stays usable if the database check is ever
+       misconfigured or bypassed.
+
+### 10.5 Re-enrollment
+
+A host that is re-installed, or has lost its key, enrolls again
+with a new bootstrap token. The controller matches it to the
+existing host record, revokes all of the host's earlier
+certificates, resets its applied generation, sets it to AUDIT
+mode, and writes an audit log entry.
+
+### 10.6 Ruleset Signing Key
+
+    - An Ed25519 key pair held by the controller, in a KMS or
+      HSM where available, otherwise encrypted at rest. The
+      controller signs every host ruleset (spec §19).
+    - Public keys are installed on every host in
+      /etc/surma/ruleset-keys/ at provisioning time (root-owned,
+      read by the bootstrap). The key ID in the ruleset header
+      selects the key; up to two keys are active during a
+      rotation.
+    - Rotation: install the new public key on the fleet (for
+      example with Ansible), switch signing to it, then remove
+      the old key.
+    - It protects against a compromised Network Agent, tampering
+      with the saved ruleset on disk, and corruption in transit.
+      It does not protect against a compromised controller,
+      which holds the key (Section 22.4, Open Question 14).
+
+### 10.7 Implementation Options
+
+    Built-in:   Go crypto/x509. The controller IS the CA.
+                Simplest for a self-contained system.
+                Recommended for the initial implementation.
+
+    step-ca:    Smallstep CA. Lightweight, production-grade,
+                ACME support. Good if the CA needs to serve
+                other systems beyond Surma.
+
+    Vault PKI:  HashiCorp Vault PKI secrets engine. If Vault
+                is already deployed in the environment.
+
+
+## 11. Policy Compiler
+
+### 11.1 Architecture
+
+    ┌─────────────────────────────────────────────────┐
+    │              Policy Compiler                     │
+    │                                                  │
+    │  ┌──────────────────────────────────────────┐    │
+    │  │        Frontend (shared)                 │    │
+    │  │  - Resolve objects to IPs/ports          │    │
+    │  │  - Resolve host groups to IP sets        │    │
+    │  │  - Merge layers into unified rule list   │    │
+    │  │  - Resolve enforcement chain (topology)  │    │
+    │  └──────────────┬───────────────────────────┘    │
+    │                 │                                 │
+    │       ┌─────────┼──────────┐                     │
+    │       ▼         ▼          ▼                     │
+    │  ┌────────┐ ┌────────┐ ┌────────┐               │
+    │  │nftables│ │ JunOS  │ │ JunOS  │               │
+    │  │backend │ │switch  │ │router  │               │
+    │  │(host)  │ │backend │ │backend │               │
+    │  └────────┘ └────────┘ └────────┘               │
+    │                                                  │
+    │  Future backends:                                │
+    │  WFP (Windows), EOS (Arista), IOS-XR (Cisco)    │
+    │                                                  │
+    └─────────────────────────────────────────────────┘
+
+### 11.2 Compilation Flow
+
+    Input: host_id
+
+    Step 1: Resolve host identity
+        → tenant, team, IP addresses (from Netbox via the
+          Surma DB; never from what the agent reports)
+
+    Step 2: Gather policies
+        → L0 (platform-wide)
+        → L1 (filtered to this host's tenant)
+        → L2 (filtered to this host's team)
+
+    Step 3: Resolve all referenced objects
+        → AddressObjects/Groups → concrete IPs and prefixes
+        → ServiceObjects/Groups → concrete protocols and ports
+        → HostGroups → sets of IPs
+
+    Step 4: Resolve enforcement chain
+        → Query topology service for host's physical path
+        → Determine available enforcement points
+
+    Step 5: Compile for EP0 (host)
+        → host backend
+        → Merge overlapping and adjacent prefixes in each
+          address set (the kernel rejects overlapping
+          intervals in one set)
+        → Output: canonical ruleset (address sets and ordered
+          rules for L0-L2; Section 9.3), signed, with a new
+          generation. L3 is fixed in the agent and not
+          compiled.
+
+    Step 6: Compile for EP1 (router) — if available
+        → Gather ALL managed hosts behind this router interface
+        → Aggregate and deduplicate rules per host
+        → Exclude intra-subnet rules
+        → Generate reverse rules for stateless filtering
+          (Section 6.7)
+        → Identify router vendor/model (Netbox or config)
+        → Select backend (junos_router, future: ios_xr)
+        → Output: interface filter configuration
+        → Track TCAM/ACL entry count
+
+    Step 7: Compile for EP2 (switch) — if available
+        → Identify switch vendor/model
+        → Select backend (junos_switch, future: eos)
+        → Translate rules with direction inversion
+        → Resolve "self" to host's IP(s)
+        → Generate reverse rules (Section 6.7)
+        → Add anti-spoofing (IP Source Guard bindings, or
+          ingress terms where unsupported)
+        → Output: port filter (shared by policy hash) and
+          port binding
+        → Physical hosts only (Section 18)
+
+    Step 8: Allocate the host's next generation in the same
+            transaction (UPDATE hosts SET desired_generation =
+            desired_generation + 1 ... RETURNING), sign the
+            host ruleset, hash all outputs, and store them in
+            compiled_policies. Generations are never reused.
+
+### 11.3 Compilation Dependency Graph
+
+    Object change
+        │
+        ▼
+    Affected policies (by reference)
+        │
+        ▼
+    Affected hosts (by policy target)
+        │
+        ├──► EP0: per-host nftables          (1:1)
+        ├──► EP1: per-router-interface filter (N:1, aggregated)
+        └──► EP2: per-switch-port ACL        (1:1)
+
+The N:1 relationship at the router means a change to ANY host
+on a subnet triggers recompilation of the ENTIRE router
+interface filter for that subnet. The compiler tracks this:
+
+    router_interface_hosts
+        router_device_id    UUID
+        interface_name      VARCHAR
+        host_id             UUID
+        PRIMARY KEY (router_device_id, interface_name, host_id)
+
+### 11.4 Incremental Compilation
+
+When a host's team policy (L2) changes:
+
+    1. Recompile EP0 for that host (new ruleset
+       generation; the agent replaces its table atomically).
+    2. Recompile EP1 for the router interface (must
+       re-aggregate ALL hosts on that subnet).
+    3. Recompile EP2 for the switch port (full port ACL
+       replacement).
+    4. Deduplicate router recompilations (many hosts may
+       share the same router interface).
+
+When a platform object changes (e.g. @load_balancers updated):
+
+    1. Find all policies referencing the object.
+    2. Find all hosts affected by those policies.
+    3. Find all enforcement chains for those hosts.
+    4. Recompile EP0, EP1, EP2 for each affected host.
+    5. Deduplicate shared router interface recompilations.
+
+
+## 12. Network Device Deployment
+
+### 12.1 Architecture
+
+Network devices do not run agents. The controller pushes
+configuration directly via NETCONF or SSH.
+
+    ┌──────────────┐
+    │  Controller  │
+    │              │
+    │  ┌────────┐  │      NETCONF (TCP 830)     ┌──────────┐
+    │  │Network │  │───────────────────────────► │  Switch  │
+    │  │Device  │  │                             └──────────┘
+    │  │Deployer│  │      NETCONF (TCP 830)     ┌──────────┐
+    │  │        │  │───────────────────────────► │  Router  │
+    │  └────────┘  │                             └──────────┘
+    └──────────────┘
+
+### 12.2 Credential Management
+
+    - Device credentials stored in HashiCorp Vault or a
+      similar secrets manager. NOT in the Surma database.
+    - Controller retrieves credentials at deployment time.
+    - SSH keys preferred over passwords.
+    - NETCONF sessions use SSH transport (TCP 830).
+    - Every deployment session is logged in the audit_log
+      with full command input and output.
+
+### 12.3 Device State Tracking
+
+    network_device_state
+        device_id           UUID NOT NULL
+        interface_name      VARCHAR NOT NULL
+        filter_type         ENUM('port_acl','interface_filter')
+        applied_config      TEXT
+        applied_hash        VARCHAR(64)
+        applied_at          TIMESTAMP
+        commit_confirmed    BOOLEAN
+        confirmed_at        TIMESTAMP
+        PRIMARY KEY (device_id, interface_name, filter_type)
+
+
+## 13. nftables Reference Implementation
+
+This section shows the ruleset the Firewall Helper builds in the
+kernel from a PolicySnapshot. The controller never sends this
+text: the helper creates the equivalent objects through netlink.
+It is written in nft syntax for readability.
+
+### 13.1 Complete Per-Host Ruleset
+
+For host app-server-07 (tenant research-computing, team
+genomics-pipeline), generation 42, ENFORCE mode:
+
+    table inet surma {
+
+        # ========================================================
+        # Marker (spec §42). Nothing jumps to this chain.
+        # ========================================================
+        chain surma_meta {
+            counter comment "gen=42 schema=1 mode=enforce failsafe=0 digest=3f9a41c0"
+        }
+
+        # ========================================================
+        # Layer 0: Platform policy (from the ruleset)
+        # ========================================================
+        set p_mgmt_hosts_v4 {
+            type ipv4_addr; flags interval
+            elements = { 10.46.10.0/24 }
+        }
+        set p_mgmt_hosts_v6 {
+            type ipv6_addr; flags interval
+            elements = { 2001:db8:46:10::/64 }
+        }
+        set p_ansible_runners_v4 {
+            type ipv4_addr; flags interval
+            elements = { 10.46.10.21, 10.46.10.22 }
+        }
+        set p_zabbix_servers_v4 {
+            type ipv4_addr; flags interval
+            elements = { 10.46.10.50, 10.46.10.51 }
+        }
+
+        chain platform_in {
+            tcp dport 22 ip saddr @p_mgmt_hosts_v4 counter accept comment "mgmt-ssh 6f1c2a9e0b7d4e11"
+            tcp dport 22 ip6 saddr @p_mgmt_hosts_v6 counter accept comment "mgmt-ssh 6f1c2a9e0b7d4e11"
+            tcp dport 22 ip saddr @p_ansible_runners_v4 counter accept comment "ansible-ssh 1a0e77c3d2f94b60"
+            tcp dport 10050 ip saddr @p_zabbix_servers_v4 counter accept comment "zabbix-agent 90b4e2d15c3a7f08"
+        }
+        chain platform_out {
+            tcp dport 10051 ip daddr @p_zabbix_servers_v4 counter accept comment "zabbix-active 4c8d0f1e2a6b9357"
+        }
+
+        # ========================================================
+        # Layer 1: Tenant policy (research-computing)
+        # ========================================================
+        set t_rc_nfs_servers_v4 {
+            type ipv4_addr; flags interval
+            elements = { 10.46.40.10, 10.46.40.11 }
+        }
+
+        chain tenant_in {
+            meta l4proto { tcp, udp } th dport 2049 ip saddr @t_rc_nfs_servers_v4 counter accept comment "nfs b2e5a8c1f0d34967"
+        }
+        chain tenant_out {
+        }
+
+        # ========================================================
+        # Layer 2: Team policy (genomics-pipeline)
+        # Objects owned by higher layers are copied into the
+        # ruleset as sets; the team can reference but not
+        # change them.
+        # ========================================================
+        set m_load_balancers_v4 {
+            type ipv4_addr; flags interval
+            elements = { 10.46.20.10, 10.46.20.11 }
+        }
+        set m_api_gateways_v4 {
+            type ipv4_addr; flags interval
+            elements = { 10.46.30.1, 10.46.30.2 }
+        }
+        set m_monitoring_v4 {
+            type ipv4_addr; flags interval
+            elements = { 10.46.10.50, 10.46.10.51, 10.46.10.55 }
+        }
+
+        chain team_in {
+            tcp dport 8443 ip saddr @m_load_balancers_v4 counter accept comment "app-https-lb 0d9e3b7a61c24f85"
+            tcp dport 443 ip saddr @m_api_gateways_v4 counter accept comment "api-gw 7e21c4f9a0b3d6e8"
+            tcp dport 9090 ip saddr @m_monitoring_v4 counter accept comment "prometheus 3b6f8d2e1c0a9475"
+            tcp dport 5672 ip saddr 10.46.40.100 counter accept comment "rabbitmq c5a1e9d7b3f20864"
+        }
+        chain team_out {
+        }
+
+        # ========================================================
+        # Base chains: preamble, layer jumps, default deny.
+        # Fixed in the Firewall Helper; not part of the ruleset.
+        # ========================================================
+        chain input {
+            type filter hook input priority filter; policy drop;
+
+            # Preamble, part 1
+            ct state invalid drop
+            iif lo accept
+            ct state established ip saddr { 10.46.10.5, 10.46.10.6 } tcp sport { 9443, 9444 } accept
+            ct state established ip6 saddr { 2001:db8:46:10::5 } tcp sport { 9443, 9444 } accept
+            icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert,
+                          nd-router-solicit, nd-router-advert } ip6 hoplimit 255 accept
+            icmpv6 type { mld-listener-query, mld-listener-report,
+                          mld-listener-done, mld2-listener-report } ip6 saddr fe80::/10 accept
+            udp sport 67 udp dport 68 accept                         # DHCPv4 client
+            ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept   # DHCPv6 client
+
+            # Layer 0, before established connections (Section 4.2)
+            jump platform_in
+
+            # Preamble, part 2
+            ct state established,related accept
+
+            jump tenant_in
+            jump team_in
+
+            # Layer 3: default deny
+            icmp type { echo-request, destination-unreachable,
+                        time-exceeded, parameter-problem } accept
+            icmpv6 type { echo-request, destination-unreachable,
+                          packet-too-big, time-exceeded,
+                          parameter-problem } accept
+            limit rate 5/minute log prefix "SURMA-DENIED " drop
+            # anything not logged is dropped by the chain policy
+        }
+
+        chain output {
+            type filter hook output priority filter; policy accept;
+
+            oif lo accept
+
+            # Self-preservation (Section 8.3)
+            meta skuid "firewall-agent" ip daddr { 10.46.10.5, 10.46.10.6 } tcp dport { 9443, 9444 } accept
+            meta skuid "firewall-agent" ip6 daddr { 2001:db8:46:10::5 } tcp dport { 9443, 9444 } accept
+
+            jump platform_out
+            ct state established,related accept
+            jump tenant_out
+            jump team_out
+
+            # Layer 3: outbound permissive by default.
+            # Upper layers can add explicit output denies.
+        }
+
+        # No forward chain: see Section 13.4.
+    }
+
+Notes:
+
+    - Set names come from the ruleset. Each rule's comment holds
+      its label and rule ID, and each rule has a counter, so
+      nft list table inet surma shows which rule matched what.
+    - A LOG+DROP rule logs with the prefix
+      "SURMA-<layer>-<rule id> ", so every log line identifies
+      its rule.
+    - In AUDIT mode (Section 4.4), the input chain's policy is
+      accept and its last rule logs "SURMA-WOULD-DROP " instead
+      of "SURMA-DENIED ".
+    - The marker is a rule comment rather than a table comment:
+      rule comments work on every supported kernel, while
+      table comments need Linux 5.10 or later. The schema
+      field identifies the version of the fixed parts, so an
+      agent upgrade that changes them rebuilds the table.
+
+### 13.2 Atomic Update
+
+The helper applies each ruleset as a single netlink batch:
+
+    add table inet surma          (does nothing if it exists)
+    delete table inet surma
+    add table inet surma
+    add sets and elements, layer chains and rules, marker
+    add base chains (preamble, jumps, default deny)
+
+Deleting a table that does not exist fails the whole batch, so
+the batch always creates the table first; this is the same idiom
+nft -f uses. nftables commits a batch as one transaction: either
+the complete new ruleset is in place or the old one is untouched.
+No packet sees a partial ruleset, and there is no moment without
+the table. Rule counters restart at each update.
+
+The whole table is replaced even if only one layer changed. A
+typical ruleset has hundreds of rules, so this is cheap, and it
+keeps the helper simple. If profiling later shows a need, the
+helper can instead flush and refill only the changed layer's
+chains and sets, in the same kind of batch.
+
+Restores from memory (Section 8.4) use the same batch.
+
+### 13.3 Ownership Summary
+
+    Object                      Managed By
+    ──────────────────────────────────────────────────────────
+    table inet surma            Firewall Helper (the only table
+                                Surma touches)
+      input / output chains     Helper (fixed preamble,
+                                self-preservation, jumps,
+                                default deny)
+      surma_meta chain          Helper (marker)
+      platform_* chains         Signed ruleset, Layer 0
+      tenant_* chains           Signed ruleset, Layer 1
+      team_* chains             Signed ruleset, Layer 2
+      sets                      Signed ruleset (names chosen by
+                                the controller)
+    all other tables            Not touched by Surma
+
+### 13.4 Coexistence with Other Firewall Users
+
+Container runtimes (Docker, Podman, Kubernetes network plugins),
+libvirt, firewalld and the distribution's nftables.service create
+or manage their own tables.
+
+    - Surma touches only table inet surma. Other tables are
+      never modified, flushed or deleted, including by the
+      failsafe.
+    - The distribution's nftables.service (Debian, Ubuntu,
+      RHEL) loads /etc/nftables.conf, which normally begins
+      with flush ruleset, and it flushes the ruleset again when
+      stopped. Surma's unit is ordered after nftables.service,
+      so the flush at boot happens before Surma restores its
+      table. Any later flush (systemctl restart nftables, a
+      configuration-management run) deletes table inet surma;
+      the helper sees the change event and re-applies its
+      ruleset from memory (Section 8.4). Hosts should still move
+      their own rules out of /etc/nftables.conf and into Surma
+      policy.
+    - firewalld is not supported alongside Surma: running both
+      gives two independent default-deny policies. The package
+      declares a conflict, and the agent reports firewalld's
+      presence.
+    - Surma installs no forward chain by default. Container and
+      VM networking depend on forwarding, and a Surma forward
+      policy drop would break it. Hosts that do not route have
+      forwarding disabled in the kernel anyway. Opt-in forward
+      filtering per host can be added later.
+    - Traffic must be accepted by every table on a hook.
+      Surma's accept cannot override another table's drop,
+      and another table's accept cannot override Surma's
+      drop.
+    - Published container ports are a known gap. Docker
+      translates their destination address in prerouting, so
+      the traffic takes the forward path, not input, and
+      Surma's input policy does not apply to it (Open
+      Question 2).
+
+## 14. JunOS Reference Implementation
+
+### 14.1 Switch Port ACL (EX/QFX Series)
+
+For physical host app-01 (10.46.40.10) on access port ge-0/0/12.
+
+    - The filter is applied to a Layer 2 access port, so it
+      uses family ethernet-switching. family inet filters
+      apply only to routed interfaces.
+    - The port faces a single host, so the terms do not match
+      the host's own address. Every host with the same
+      compiled policy shares the filter, which is named after
+      the policy hash.
+    - There is no ingress filter while host outbound policy is
+      permissive. Source validation is done by IP Source
+      Guard (Section 6.6).
+    - Match-condition names differ between Juniper platforms
+      and software generations. The syntax below is
+      illustrative, and the compiler must validate it against
+      each device profile (Section 16.3). Devices that lack
+      the needed egress match conditions are not eligible for
+      EP2.
+    - The filter ends in pass-other, so IPv6 passes unless the
+      compiler generates IPv6 terms. If a device profile lacks
+      IPv6 filtering support, the compiler refuses EP2 for
+      dual-stack hosts on that device instead of producing an
+      IPv4-only filter.
+
+    /* ============================================
+     * Surma EP2: shared port filter
+     * Policy hash: a1b2c3d4 (hosts: app-01, app-02)
+     * Generated: 2026-09-27T09:30:00Z
+     * DO NOT EDIT MANUALLY
+     * ============================================ */
+
+    firewall {
+        family ethernet-switching {
+
+            /* Egress: traffic TO the host (host inbound) */
+            filter surma-a1b2c3d4-out {
+
+                /* Non-IP traffic the host needs */
+                term arp {
+                    from { ether-type arp; }
+                    then accept;
+                }
+
+                /* L0: Management SSH */
+                term platform-mgmt-ssh {
+                    from {
+                        ip-source-address { 10.46.10.0/24; }
+                        ip-protocol tcp;
+                        destination-port 22;
+                    }
+                    then accept;
+                }
+
+                /* L0: Zabbix agent */
+                term platform-zabbix {
+                    from {
+                        ip-source-address {
+                            10.46.10.50/32;
+                            10.46.10.51/32;
+                        }
+                        ip-protocol tcp;
+                        destination-port 10050;
+                    }
+                    then accept;
+                }
+
+                /* L2: App HTTPS from load balancers */
+                term team-https-lb {
+                    from {
+                        ip-source-address {
+                            10.46.20.10/32;
+                            10.46.20.11/32;
+                        }
+                        ip-protocol tcp;
+                        destination-port 8443;
+                    }
+                    then accept;
+                }
+
+                /* Reverse rules for host-initiated UDP
+                 * (Section 6.7) */
+                term dns-replies {
+                    from {
+                        ip-source-address { 10.46.10.53/32; }
+                        ip-protocol udp;
+                        source-port 53;
+                    }
+                    then accept;
+                }
+
+                /* Established TCP return traffic (flag-based;
+                 * Section 6.7) */
+                term established-return {
+                    from {
+                        ip-protocol tcp;
+                        tcp-established;
+                    }
+                    then accept;
+                }
+
+                /* ICMP */
+                term icmp-allow {
+                    from {
+                        ip-protocol icmp;
+                        icmp-type [ echo-request echo-reply
+                                    unreachable time-exceeded ];
+                    }
+                    then accept;
+                }
+
+                /* Default deny for IP traffic to this host.
+                 * IPv6 terms (including neighbour discovery)
+                 * follow the same pattern and are omitted. */
+                term deny-ip {
+                    from { ether-type ipv4; }
+                    then {
+                        discard;
+                        count surma-denied-a1b2c3d4;
+                    }
+                }
+
+                term pass-other {
+                    then accept;
+                }
+            }
+        }
+    }
+
+    interfaces {
+        ge-0/0/12 {
+            unit 0 {
+                family ethernet-switching {
+                    filter {
+                        output surma-a1b2c3d4-out;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Anti-spoofing: IP Source Guard with a static binding
+     * 10.46.40.10 / <app-01 MAC> on ge-0/0/12, configured under
+     * the VLAN's DHCP security settings (not shown). */
+
+### 14.2 Router Interface Filter (MX/SRX Series)
+
+For router interface ae0.40 facing subnet 10.46.40.0/24 with
+managed hosts app-01, app-02, db-01 and unmanaged hosts present.
+IPv6 uses a separate family inet6 filter with the same structure
+(not shown).
+
+    /* ============================================
+     * Surma EP1: Subnet filter
+     * Subnet: 10.46.40.0/24
+     * Interface: ae0.40
+     * Managed hosts: app-01, app-02, db-01
+     * Unmanaged hosts on subnet: YES
+     * Generated: 2026-09-27T09:30:00Z
+     * Hash: f3e4d5c6...
+     * DO NOT EDIT MANUALLY
+     * ============================================ */
+
+    policy-options {
+        prefix-list pl-surma-managed-40 {
+            10.46.40.10/32;  /* app-01 */
+            10.46.40.11/32;  /* app-02 */
+            10.46.40.20/32;  /* db-01  */
+        }
+        prefix-list pl-load-balancers {
+            10.46.20.10/32;
+            10.46.20.11/32;
+        }
+        prefix-list pl-zabbix-servers {
+            10.46.10.50/32;
+            10.46.10.51/32;
+        }
+        prefix-list pl-mgmt-hosts {
+            10.46.10.0/24;
+        }
+        prefix-list pl-resolvers {
+            10.46.10.53/32;
+        }
+    }
+
+    firewall {
+        family inet {
+
+            /* Ingress: traffic FROM subnet */
+            filter surma-ae0.40-in {
+
+                term managed-hosts {
+                    from {
+                        source-prefix-list {
+                            pl-surma-managed-40;
+                        }
+                    }
+                    then accept;
+                }
+
+                term unmanaged-pass {
+                    from {
+                        source-address { 10.46.40.0/24; }
+                    }
+                    then accept;
+                }
+
+                /* DHCP clients send from 0.0.0.0 before they
+                 * have an address; the relay must see them. */
+                term dhcp-relay {
+                    from {
+                        source-address { 0.0.0.0/32; }
+                        protocol udp;
+                        source-port 68;
+                        destination-port 67;
+                    }
+                    then accept;
+                }
+
+                /* Subnet-level source validation (Section 6.6) */
+                term anti-spoof {
+                    then {
+                        discard;
+                        count surma-antispoof-ae0.40;
+                    }
+                }
+            }
+
+            /* Egress: traffic TO subnet */
+            filter surma-ae0.40-out {
+
+                /* --- app-01 (10.46.40.10) --- */
+
+                term app-01-mgmt-ssh {
+                    from {
+                        source-prefix-list { pl-mgmt-hosts; }
+                        destination-address { 10.46.40.10/32; }
+                        protocol tcp;
+                        destination-port 22;
+                    }
+                    then accept;
+                }
+
+                term app-01-zabbix {
+                    from {
+                        source-prefix-list {
+                            pl-zabbix-servers;
+                        }
+                        destination-address { 10.46.40.10/32; }
+                        protocol tcp;
+                        destination-port 10050;
+                    }
+                    then accept;
+                }
+
+                term app-01-https-lb {
+                    from {
+                        source-prefix-list {
+                            pl-load-balancers;
+                        }
+                        destination-address { 10.46.40.10/32; }
+                        protocol tcp;
+                        destination-port 8443;
+                    }
+                    then accept;
+                }
+
+                term app-01-established {
+                    from {
+                        destination-address { 10.46.40.10/32; }
+                        protocol tcp;
+                        tcp-established;
+                    }
+                    then accept;
+                }
+
+                /* Reverse rule for host-initiated DNS
+                 * (stateless; Section 6.7) */
+                term app-01-dns-replies {
+                    from {
+                        source-prefix-list { pl-resolvers; }
+                        destination-address { 10.46.40.10/32; }
+                        protocol udp;
+                        source-port 53;
+                    }
+                    then accept;
+                }
+
+                term app-01-icmp {
+                    from {
+                        destination-address { 10.46.40.10/32; }
+                        protocol icmp;
+                    }
+                    then accept;
+                }
+
+                term app-01-deny {
+                    from {
+                        destination-address { 10.46.40.10/32; }
+                    }
+                    then {
+                        discard;
+                        count surma-denied-app-01;
+                    }
+                }
+
+                /* --- app-02 (10.46.40.11) --- */
+                /* (same structure as app-01, omitted) */
+
+                /* --- db-01 (10.46.40.20) --- */
+
+                term db-01-mgmt-ssh {
+                    from {
+                        source-prefix-list { pl-mgmt-hosts; }
+                        destination-address { 10.46.40.20/32; }
+                        protocol tcp;
+                        destination-port 22;
+                    }
+                    then accept;
+                }
+
+                term db-01-zabbix {
+                    from {
+                        source-prefix-list {
+                            pl-zabbix-servers;
+                        }
+                        destination-address { 10.46.40.20/32; }
+                        protocol tcp;
+                        destination-port 10050;
+                    }
+                    then accept;
+                }
+
+                term db-01-established {
+                    from {
+                        destination-address { 10.46.40.20/32; }
+                        protocol tcp;
+                        tcp-established;
+                    }
+                    then accept;
+                }
+
+                term db-01-icmp {
+                    from {
+                        destination-address { 10.46.40.20/32; }
+                        protocol icmp;
+                    }
+                    then accept;
+                }
+
+                term db-01-deny {
+                    from {
+                        destination-address { 10.46.40.20/32; }
+                    }
+                    then {
+                        discard;
+                        count surma-denied-db-01;
+                    }
+                }
+
+                /* Pass traffic to unmanaged hosts */
+                term unmanaged-pass {
+                    then accept;
+                }
+            }
+        }
+    }
+
+    interfaces {
+        ae0 {
+            unit 40 {
+                family inet {
+                    filter {
+                        input surma-ae0.40-in;
+                        output surma-ae0.40-out;
+                    }
+                }
+            }
+        }
+    }
+
+
+## 15. TCAM and Hardware Resource Constraints
+
+### 15.1 Typical TCAM Sizes
+
+    Device Family         Typical Entries (per direction)
+    ─────────────────────────────────────────────────────
+    Juniper EX2300        512 ingress / 256 egress
+    Juniper EX4300        2,048
+    Juniper EX4400        4,096
+    Juniper QFX5110       4,096
+    Juniper QFX5120       6,144
+    Juniper MX204         ~128,000 (shared with routes)
+    Juniper MX480         ~512,000
+
+    Figures are approximate and vary by software version and
+    filter type. Switch entries are shared by all ports on the
+    device (or ASIC); they are not available per port.
+
+### 15.2 Mitigation Strategies
+
+    1. SHARED PREFIX LISTS
+       Common objects (@mgmt_hosts, @zabbix_servers) are
+       defined once as prefix-lists, referenced from all
+       filters. JunOS prefix-lists are stored separately
+       and do not consume one TCAM entry per member.
+
+    2. FILTER SHARING
+       Hosts with identical policies share one filter
+       applied to multiple ports. The compiler detects
+       this by comparing compiled filter hashes before
+       generating per-port configs. Sharing works only
+       because port filters do not match the host's own
+       address (Section 6.3) and anti-spoofing uses IP Source
+       Guard instead of per-host terms (Section 6.6).
+       Counters of a shared filter are totals across its
+       ports; per-port counters need interface-specific
+       filters, which cost TCAM on every port.
+
+    3. RULE AGGREGATION
+       The compiler optionally aggregates rules with
+       common attributes across hosts on the same router
+       interface, reducing entry count.
+
+    4. SELECTIVE ENFORCEMENT
+       Per-layer configuration:
+           enforce_on_host:    true (default, always)
+           enforce_on_router:  true | false
+           enforce_on_switch:  true | false
+
+       A device must never apply the per-host default deny
+       while leaving out some layer's permits: it would then
+       block traffic the host allows. Example: the team
+       permits 8443 from the load balancers, the team layer
+       is excluded from the router, and the router's per-host
+       deny drops the load balancer traffic.
+
+       Rules:
+         - Layers can only be excluded bottom-up (team, then
+           tenant). Excluding a layer excludes every layer
+           below it, so no excluded layer can come before an
+           included one.
+         - A device with any layer excluded runs the included
+           layers in order, followed by pass instead of the
+           per-host default deny.
+
+       Every verdict the device gives then matches the
+       host's, and traffic the included layers do not decide
+       is left to the host. Excluding the team layer saves
+       the most TCAM (it holds most permits), at the cost of
+       network-level default deny for those hosts.
+       Anti-spoofing on switches is unaffected.
+
+    5. TCAM BUDGET TRACKING
+       The compiler tracks estimated TCAM usage per device:
+
+       device_tcam_usage
+           device_id       UUID
+           direction       ENUM('ingress','egress')
+           entries_used    INTEGER
+           entries_max     INTEGER
+           utilization_pct DECIMAL
+           last_compiled   TIMESTAMP
+
+       Alert thresholds:
+           Warning:  70% utilization
+           Error:    90% utilization
+           Refuse:   95% utilization (block deployment)
+
+### 15.3 Device Capability Profiles
+
+    device_profiles
+        model                VARCHAR PRIMARY KEY
+        vendor               VARCHAR NOT NULL
+        tcam_ingress         INTEGER
+        tcam_egress          INTEGER
+        supports_prefix_list BOOLEAN
+        supports_ipv6_acl    BOOLEAN
+        supports_ip_source_guard BOOLEAN
+        config_syntax        ENUM('junos','eos','iosxr','nxos')
+        max_filters_per_port INTEGER
+        notes                TEXT
+
+    Populated from a static configuration file, updated as
+    new device models are added to the environment.
+
+
+## 16. Deployment Safety and Ordering
+
+### 16.1 Deployment Order
+
+When making policies MORE RESTRICTIVE (adding deny rules or
+removing allow rules), deploy outside-in:
+
+    1. Router filter first    (EP1)
+    2. Switch port ACL second (EP2)
+    3. Host nftables last     (EP0)
+
+When making policies MORE PERMISSIVE (adding allow rules or
+removing deny rules), deploy inside-out:
+
+    1. Host nftables first    (EP0)
+    2. Switch port ACL second (EP2)
+    3. Router filter last     (EP1)
+
+Rationale: no window of unintended access in either direction.
+
+A single change can be both. A router filter aggregates many
+hosts, so one recompilation can add permits for one host and
+remove them for another, and one host's change can add and remove
+rules at once. The deployer therefore splits every change into two
+phases:
+
+    1. Permissive phase, inside-out: every enforcement point
+       moves to the union of old and new permits.
+    2. Restrictive phase, outside-in: every enforcement point
+       moves to the new policy.
+
+The intermediate state allows only traffic that the old or the new
+policy allows.
+
+Offline hosts cannot confirm a change. Restrictive changes do not
+wait for them; the host catches up when it reconnects. Permissive
+changes move past an offline host after a timeout; the network
+enforcement points then allow traffic that the host still drops
+until it reconnects, which fails closed.
+
+### 16.2 Commit Confirmed (Juniper)
+
+    a. Controller: configure exclusive
+    b. Controller: NETCONF <edit-config> with
+       operation="replace" on Surma's filter elements
+    c. Controller: commit confirmed 2 (2-minute timer)
+    d. Controller: verify connectivity to affected hosts
+       (an explicit check on each affected agent's stream;
+       the 60-second heartbeat is too slow)
+    e. Controller: commit (confirm, cancels auto-rollback)
+    On failure at step (d):
+    f. Device auto-reverts after 2 minutes.
+
+### 16.3 Pre-Deployment Validation
+
+Before pushing to any network device:
+
+    a. Validate syntax against device model and version.
+    b. Check TCAM/ACL entry count against known limits.
+    c. Verify no deny rules would block the controller's
+       own management access to the device (self-lockout
+       prevention).
+    d. Verify no deny rules would block routing protocol
+       adjacencies (OSPF, BGP, IS-IS).
+    e. Verify no deny rules would block Surma agent-to-
+       controller connectivity for hosts behind this
+       device.
+
+### 16.4 Transactional Deployment
+
+    deployment_transactions
+        id              UUID PRIMARY KEY
+        triggered_by    VARCHAR
+        status          ENUM('pending','in_progress',
+                             'committed','partial_failure',
+                             'rolled_back')
+        started_at      TIMESTAMP
+        completed_at    TIMESTAMP
+        created_by      VARCHAR
+
+    deployment_steps
+        id              UUID PRIMARY KEY
+        transaction_id  UUID REFERENCES
+                        deployment_transactions(id)
+        order_index     INTEGER
+        target_type     ENUM('host','switch','router')
+        target_id       UUID
+        interface_name  VARCHAR
+        old_hash        VARCHAR(64)
+        new_hash        VARCHAR(64)
+        status          ENUM('pending','applied','confirmed',
+                             'failed','rolled_back')
+        applied_at      TIMESTAMP
+        error_message   TEXT
+
+On partial failure (e.g. router deployment fails after switch
+succeeded): log the failure, alert platform admin. Do NOT
+auto-rollback. Partial enforcement is better than no
+enforcement. Platform admin can trigger manual rollback of
+the entire transaction.
+
+### 16.5 Canary Deployments
+
+    - Host changes: deploy to one host first, verify, then
+      roll out to the rest of the host group.
+    - Router filter changes: test switch ACL for one host
+      first (lower blast radius), then deploy router filter.
+    - Dry-run mode: compile and validate without pushing.
+    - Check mode: diff new ruleset against current, report
+      changes without applying.
+    - Rollback: controller stores the last N compiled
+      rulesets per host and filters per device. A rollback
+      recompiles the stored content under a new generation;
+      generations are never reused, because agents reject
+      rulesets that are not newer than the active one.
+    - Maximum rule count per layer (configurable safety
+      limit to prevent accidental policy explosion).
+
+
+## 17. Topology Service (External Dependency)
+
+### 17.1 Overview
+
+The topology service is a separate project that maintains a
+live view of the physical network topology. Surma consumes it
+for enforcement chain resolution. Other projects may also
+consume it (monitoring, incident response, DCIM reconciliation).
+
+The topology service is NOT part of the Surma codebase. It has
+its own repository, its own API, its own deployment lifecycle.
+Surma treats it as an external dependency.
+
+### 17.2 What Surma Needs From the Topology Service
+
+    Query: Given a host (by ID, hostname, IP, or MAC),
+           return the physical forwarding path:
+
+        {
+            "host": "app-server-07",
+            "host_ip": "10.46.40.10",
+            "host_mac": "aa:bb:cc:dd:ee:ff",
+            "host_type": "virtual",
+            "hypervisor": "esxi-04",
+            "path": [
+                {
+                    "device": "switch-a",
+                    "interface": "ge-0/0/15",
+                    "device_type": "switch",
+                    "device_model": "EX4300-48T"
+                },
+                {
+                    "device": "router-a",
+                    "interface": "ae0.40",
+                    "device_type": "router",
+                    "device_model": "MX204"
+                }
+            ],
+            "timestamp": "2026-09-27T09:30:00Z",
+            "confidence": "confirmed"
+        }
+
+    Event: When a topology change is detected (e.g. VM
+           migration, cable change), emit an event:
+
+        {
+            "event": "path_changed",
+            "host": "app-server-07",
+            "old_path": [ ... ],
+            "new_path": [ ... ],
+            "reason": "vm_migration",
+            "timestamp": "2026-09-27T09:31:15Z"
+        }
+
+### 17.3 Topology Service Data Sources
+
+    Source                  Provides
+    ──────────────────────────────────────────────────────
+    Netbox cables           Physical host → switch port
+                            Switch uplink → router port
+                            Static, intended topology.
+
+    Switch MAC tables       Which MAC is on which port.
+    (SNMP polling)          Live confirmation. Detects
+                            VM migration at L2.
+
+    Switch LLDP tables      Switch-to-switch links.
+    (SNMP polling)          Hypervisor-to-switch links
+                            (ESXi runs LLDP by default).
+
+    vCenter API             VM → ESXi host mapping.
+    (event subscription)    Real-time vMotion detection.
+
+    Proxmox API             VM → Proxmox node mapping.
+    (event subscription)    Real-time migration detection.
+
+### 17.4 Resolution Chain for a VM
+
+    1. Hypervisor API: app-server-07 → esxi-04
+    2. LLDP table:     esxi-04 vmnic0 → switch-a ge-0/0/15
+    3. Netbox cables:  switch-a uplink → router-a ae0
+    4. MAC table:      VM MAC on switch-a ge-0/0/15 (confirm)
+
+After vMotion to esxi-06:
+
+    1. vCenter event → app-server-07 now on esxi-06
+       (or: MAC table poll detects MAC on new port)
+    2. Topology service updates mapping.
+    3. Topology service emits path_changed event.
+    4. Surma receives event, recompiles switch ACLs,
+       pushes to new port, cleans old port.
+
+### 17.5 Surma Behaviour When Topology Service Is Unavailable
+
+    - EP0 (host agent): unaffected. Agent does not depend
+      on topology.
+    - EP1 (router): unaffected. Router filters are per-
+      subnet, topology-independent.
+    - EP2 (switch): cannot resolve host-to-port mapping.
+      Surma logs a warning and skips switch enforcement
+      for affected hosts. Existing switch ACLs remain in
+      place. Once the topology service recovers, Surma
+      reconciles.
+
+### 17.6 Surma Behaviour When Topology Is Unknown
+
+    If the topology service has no data for a host (e.g.
+    no cable record in Netbox, no MAC seen on any switch):
+
+    - EP0 (host agent): enforced normally.
+    - EP1 (router): enforced if the host's subnet can be
+      mapped to a router interface (via IPAM data).
+    - EP2 (switch): NOT enforced. Warning logged. The
+      host is flagged as "topology incomplete" in Surma.
+
+    This is a safe default: Surma never guesses which
+    switch port to configure.
+
+
+## 18. Virtual Machine Considerations
+
+### 18.1 Enforcement Model for VMs
+
+VMs are treated as regular hosts for policy purposes. They have
+the same layer model, the same objects, the same rules. The
+difference is which enforcement points apply:
+
+    Physical server:
+        EP0: nftables agent        — always present
+        EP1: router filter         — per-subnet, stable
+        EP2: switch port filter    — per-port, stable
+                                     (Milestone 4)
+
+    Virtual machine:
+        EP0: nftables agent        — runs inside the VM and
+                                     follows it on migration
+        EP1: router filter         — per-subnet, unaffected by
+                                     migration (VM keeps its IP)
+        EP2: not enforced          — deferred (Section 18.2)
+
+### 18.2 Why Switch Enforcement Is Deferred for VMs
+
+    - The switch port is the hypervisor's uplink, shared by
+      every VM on that hypervisor. The port filter becomes an
+      aggregate of many VMs' policies: the router aggregation
+      problem, on devices with far less TCAM.
+    - Traffic between VMs on the same hypervisor and network is
+      switched inside the hypervisor and never reaches the
+      physical switch. EP2 cannot see it at all, not only
+      during migration.
+    - With multiple uplinks (LAG or vSwitch load balancing), a
+      VM's MAC can appear on any of them, so the filter must be
+      on all of them.
+    - After a migration there is a gap until the new port is
+      programmed, and pre-pushing to every port in the cluster
+      multiplies TCAM usage.
+
+For VMs, network enforcement beyond the router belongs in the
+hypervisor (Section 26.1), which sees VM-to-VM traffic and follows
+migrations natively. See Open Question 13.
+
+### 18.3 Migration Handling If EP2 Is Extended to VMs
+
+If VM switch enforcement is added later, migrations would be
+handled as follows:
+
+    1. The topology service detects the migration:
+       - vCenter/Proxmox event subscription (fast, seconds)
+       - MAC table polling (fallback, 30-60 second delay)
+    2. The topology service emits a path_changed event.
+    3. Surma identifies the old and new switch ports, pushes
+       the filter to the new port, and removes it from the old
+       port unless another managed VM still uses it.
+
+    Gap: between the migration completing and the new filter
+    being applied, the VM's traffic reaches the new port
+    without it. EP0 and EP1 stay active throughout.
+
+### 18.4 What the Agent Sees
+
+From the agent's perspective inside the VM, a migration is
+invisible. The agent:
+    - Does not know it migrated.
+    - Does not need to know.
+    - Keeps its gRPC stream (the TCP connection survives
+      vMotion).
+    - Keeps enforcing the same ruleset and sending heartbeats.
+
+All migration-related enforcement changes happen at the network
+layer, managed by the controller using topology data.
+
+
+## 19. Netbox Integration
+
+### 19.1 Sync Direction
+
+    Netbox → Surma:    Primary. Hosts, tenants, teams, IPs.
+    Surma → Netbox:    Secondary. Compliance status, tags.
+
+Netbox provides host identity and organizational data. It
+does NOT provide live topology for VMs — that comes from the
+topology service (Section 17).
+
+### 19.2 Sync Triggers
+
+    - Netbox webhooks on Device/VM/IP/Tenant changes.
+    - Periodic full reconciliation (every 15 minutes).
+
+### 19.3 Data Pulled from Netbox
+
+    Devices and VirtualMachines:
+        → hostname, FQDN
+        → primary_ip4, primary_ip6
+        → tenant assignment
+        → team assignment (custom field or tag)
+        → role (maps to host groups: "web-server",
+          "database", "ceph-osd")
+        → tags (maps to dynamic host groups)
+        → status (active / staged / decommissioning)
+        → platform (OS type — used for compiler backend
+          selection in the future)
+
+    IP Addresses and Prefixes:
+        → Populate address objects and groups
+        → Identify subnet-to-router-interface mapping
+          for EP1 compilation
+
+    Tenants and TenantGroups:
+        → Tenant and team hierarchy
+
+### 19.4 Data Pushed to Netbox
+
+    Custom field: surma_policy_status
+        Values: compliant | drifted | unreachable | unmanaged
+
+    Custom field: surma_last_sync
+        Value: ISO 8601 timestamp
+
+    Custom field: surma_enforcement_points
+        Value: comma-separated list of active EPs
+        Example: "host,router" or "host,router,switch"
+
+    Tags:
+        surma-managed
+        surma-drifted
+
+### 19.5 Netbox for Physical Topology
+
+Netbox cable and interface data is consumed by the TOPOLOGY
+SERVICE, not directly by Surma. Surma queries the topology
+service API, which in turn uses Netbox as one of its data
+sources.
+
+This separation means Surma does not need to understand
+Netbox's cable model, LLDP data, or hypervisor APIs. It
+only needs to ask: "What is the forwarding path for this
+host?"
+
+### 19.6 Netbox as a Security Dependency
+
+Netbox decides which tenant and team own a host, and which
+addresses count as the host's own. Anyone who can edit those
+fields can move a host under a different team's policy or change
+what anti-spoofing permits, so write access to them is effectively
+firewall-administrator access.
+
+    - Restrict write permissions on tenant, team, IP address
+      and MAC fields of managed hosts in Netbox.
+    - Surma records every ownership or address change it
+      receives from Netbox in its audit log.
+    - Consider requiring approval in Surma before a host moves
+      between tenants (Open Question 3).
+
+
+## 20. Data Model
+
+### 20.1 Schema
+
+    hosts
+        id              UUID PRIMARY KEY
+        hostname        VARCHAR NOT NULL
+        fqdn            VARCHAR NOT NULL UNIQUE
+        primary_ip4     INET
+        primary_ip6     INET
+        host_type       ENUM('physical','virtual')
+        tenant_id       UUID REFERENCES tenants(id)
+        team_id         UUID REFERENCES teams(id)
+        netbox_id       INTEGER
+        agent_status    ENUM('registered','connected',
+                             'unreachable')
+        policy_status   ENUM('compliant','drifted','pending',
+                             'error')
+        last_seen       TIMESTAMP
+        cert_serial     VARCHAR
+        cert_expires    TIMESTAMP
+        desired_generation BIGINT
+        applied_generation BIGINT
+        enforcement_mode ENUM('enforce','audit')
+        audit_until     TIMESTAMP
+        agent_features  BIGINT
+        created_at      TIMESTAMP
+        updated_at      TIMESTAMP
+
+    tenants
+        id              UUID PRIMARY KEY
+        name            VARCHAR NOT NULL UNIQUE
+        netbox_id       INTEGER
+        created_at      TIMESTAMP
+
+    teams
+        id              UUID PRIMARY KEY
+        name            VARCHAR NOT NULL
+        tenant_id       UUID REFERENCES tenants(id)
+        netbox_id       INTEGER
+        created_at      TIMESTAMP
+        UNIQUE(name, tenant_id)
+
+    host_groups
+        id              UUID PRIMARY KEY
+        name            VARCHAR NOT NULL
+        scope           ENUM('platform','tenant','team')
+        scope_id        UUID
+        match_type      ENUM('static','dynamic_tag',
+                             'dynamic_role')
+        match_value     VARCHAR
+        created_at      TIMESTAMP
+
+    host_group_members
+        host_group_id   UUID REFERENCES host_groups(id)
+        host_id         UUID REFERENCES hosts(id)
+        PRIMARY KEY (host_group_id, host_id)
+
+    address_objects
+        id              UUID PRIMARY KEY
+        name            VARCHAR NOT NULL
+        scope           ENUM('platform','tenant','team')
+        scope_id        UUID
+        value           CIDR NOT NULL
+        created_at      TIMESTAMP
+
+    address_groups
+        id              UUID PRIMARY KEY
+        name            VARCHAR NOT NULL
+        scope           ENUM('platform','tenant','team')
+        scope_id        UUID
+        created_at      TIMESTAMP
+
+    address_group_members
+        address_group_id UUID REFERENCES address_groups(id)
+        member_type      ENUM('address_object',
+                              'address_group',
+                              'host_group')
+        member_id        UUID
+        PRIMARY KEY (address_group_id,
+                     member_type, member_id)
+
+    service_objects
+        id              UUID PRIMARY KEY
+        name            VARCHAR NOT NULL
+        protocol        ENUM('tcp','udp','sctp',
+                             'icmp','icmpv6')
+        port            INTEGER
+        port_end        INTEGER
+        icmp_type       INTEGER
+        scope           ENUM('platform','tenant','team')
+        scope_id        UUID
+        created_at      TIMESTAMP
+
+    service_groups
+        id              UUID PRIMARY KEY
+        name            VARCHAR NOT NULL
+        scope           ENUM('platform','tenant','team')
+        scope_id        UUID
+        created_at      TIMESTAMP
+
+    service_group_members
+        service_group_id UUID REFERENCES service_groups(id)
+        service_id       UUID REFERENCES service_objects(id)
+        PRIMARY KEY (service_group_id, service_id)
+
+    policies
+        id              UUID PRIMARY KEY
+        name            VARCHAR NOT NULL
+        layer           ENUM('platform','tenant','team')
+        scope_id        UUID
+        target_type     ENUM('all','tenant','team','host',
+                             'host_group')
+        target_id       UUID
+        enabled         BOOLEAN DEFAULT TRUE
+        created_at      TIMESTAMP
+        updated_at      TIMESTAMP
+        created_by      VARCHAR
+
+    rules
+        id              UUID PRIMARY KEY
+        policy_id       UUID REFERENCES policies(id)
+                        ON DELETE CASCADE
+        order_index     INTEGER NOT NULL
+        direction       ENUM('inbound','outbound')
+        src_type        ENUM('address_object',
+                             'address_group',
+                             'host_group','any')
+        src_id          UUID
+        dst_type        ENUM('address_object',
+                             'address_group',
+                             'host_group','any','self')
+        dst_id          UUID
+        service_type    ENUM('service_object',
+                             'service_group','any')
+        service_id      UUID
+        action          ENUM('accept','drop','reject',
+                             'log_drop')
+        enabled         BOOLEAN DEFAULT TRUE
+        comment         VARCHAR
+        created_at      TIMESTAMP
+        updated_at      TIMESTAMP
+        created_by      VARCHAR
+
+    compiled_policies
+        id              UUID PRIMARY KEY
+        host_id         UUID REFERENCES hosts(id)
+        enforcement_point ENUM('host','router','switch')
+        device_id       UUID
+        interface_name  VARCHAR
+        filter_type     ENUM('host_ruleset','port_acl',
+                             'interface_filter')
+        generation      BIGINT
+        ruleset_content BYTEA NOT NULL
+                        (canonical ruleset for hosts,
+                         configuration text for devices)
+        signature       BYTEA           (hosts only)
+        signing_key_id  SMALLINT        (hosts only)
+        ruleset_hash    VARCHAR(64) NOT NULL
+        compiled_at     TIMESTAMP
+        applied_at      TIMESTAMP
+        applied_hash    VARCHAR(64)
+
+    router_interface_hosts
+        router_device_id UUID NOT NULL
+        interface_name   VARCHAR NOT NULL
+        host_id          UUID NOT NULL
+        PRIMARY KEY (router_device_id,
+                     interface_name, host_id)
+
+    network_device_state
+        device_id       UUID NOT NULL
+        interface_name  VARCHAR NOT NULL
+        filter_type     ENUM('port_acl','interface_filter')
+        applied_config  TEXT
+        applied_hash    VARCHAR(64)
+        applied_at      TIMESTAMP
+        commit_confirmed BOOLEAN
+        confirmed_at    TIMESTAMP
+        PRIMARY KEY (device_id, interface_name,
+                     filter_type)
+
+    device_profiles
+        model           VARCHAR PRIMARY KEY
+        vendor          VARCHAR NOT NULL
+        tcam_ingress    INTEGER
+        tcam_egress     INTEGER
+        supports_prefix_list BOOLEAN
+        supports_ipv6_acl    BOOLEAN
+        supports_ip_source_guard BOOLEAN
+        config_syntax   ENUM('junos','eos','iosxr','nxos')
+        max_filters_per_port INTEGER
+        notes           TEXT
+
+    device_tcam_usage
+        device_id       UUID
+        direction       ENUM('ingress','egress')
+        entries_used    INTEGER
+        entries_max     INTEGER
+        utilization_pct DECIMAL
+        last_compiled   TIMESTAMP
+        PRIMARY KEY (device_id, direction)
+
+    deployment_transactions
+        id              UUID PRIMARY KEY
+        triggered_by    VARCHAR
+        status          ENUM('pending','in_progress',
+                             'committed',
+                             'partial_failure',
+                             'rolled_back')
+        started_at      TIMESTAMP
+        completed_at    TIMESTAMP
+        created_by      VARCHAR
+
+    deployment_steps
+        id              UUID PRIMARY KEY
+        transaction_id  UUID REFERENCES
+                        deployment_transactions(id)
+        order_index     INTEGER
+        target_type     ENUM('host','switch','router')
+        target_id       UUID
+        interface_name  VARCHAR
+        old_hash        VARCHAR(64)
+        new_hash        VARCHAR(64)
+        status          ENUM('pending','applied',
+                             'confirmed','failed',
+                             'rolled_back')
+        applied_at      TIMESTAMP
+        error_message   TEXT
+
+    bootstrap_tokens
+        id              UUID PRIMARY KEY
+        token_hash      VARCHAR(64) NOT NULL
+        tenant_id       UUID REFERENCES tenants(id)
+        team_id         UUID REFERENCES teams(id)
+        created_by      VARCHAR NOT NULL
+        created_at      TIMESTAMP NOT NULL
+        expires_at      TIMESTAMP NOT NULL
+        used_at         TIMESTAMP
+        used_by_host    UUID REFERENCES hosts(id)
+        revoked         BOOLEAN DEFAULT FALSE
+
+    agent_certificates
+        id              UUID PRIMARY KEY
+        host_id         UUID REFERENCES hosts(id)
+        serial_number   VARCHAR NOT NULL UNIQUE
+        issued_at       TIMESTAMP NOT NULL
+        expires_at      TIMESTAMP NOT NULL
+        revoked_at      TIMESTAMP
+        revoke_reason   VARCHAR
+        is_active       BOOLEAN DEFAULT TRUE
+
+    ruleset_signing_keys
+        key_id          SMALLINT PRIMARY KEY
+        public_key      BYTEA NOT NULL
+        private_key_ref VARCHAR NOT NULL
+                        (KMS/HSM reference; the private key is
+                         never stored in the database)
+        created_at      TIMESTAMP NOT NULL
+        retired_at      TIMESTAMP
+
+    compile_jobs
+        id              BIGSERIAL PRIMARY KEY
+        host_id         UUID REFERENCES hosts(id)
+        reason          VARCHAR NOT NULL
+        created_at      TIMESTAMP NOT NULL
+        claimed_by      VARCHAR
+        claimed_at      TIMESTAMP
+        (claimed with SELECT ... FOR UPDATE SKIP LOCKED;
+         Section 7.7)
+
+    audit_log
+        id              BIGSERIAL PRIMARY KEY
+        timestamp       TIMESTAMP NOT NULL DEFAULT NOW()
+        actor           VARCHAR NOT NULL
+        action          VARCHAR NOT NULL
+        entity_type     VARCHAR NOT NULL
+        entity_id       UUID
+        layer           ENUM('platform','tenant','team')
+        details         JSONB
+        source_ip       INET
+
+
+## 21. API Specification
+
+### 21.1 Authentication and Authorization
+
+    Human users:
+        Authentication: OIDC (Keycloak, Entra ID, or similar)
+        Authorization:  Role-based, from OIDC group claims
+
+    Agents:
+        Authentication: mTLS client certificates
+                        (issued by controller CA)
+        Authorization:  Host identity from certificate SAN
+
+    Roles:
+        platform_admin  Full access to all layers, objects,
+                        hosts, network devices, audit log.
+        tenant_admin    Manage Layer 1 policies and tenant-
+                        scoped objects. Read-only Layer 0.
+                        Scoped to own tenant.
+        team_member     Manage Layer 2 policies and team-
+                        scoped objects. Read-only Layers 0
+                        and 1. Scoped to own team.
+        auditor         Read-only access to all policies,
+                        objects, hosts, and audit log.
+
+    Milestone 1a:
+        The same REST API with a subset of endpoints (hosts,
+        tokens, platform policy and objects, compile and
+        deploy, audit log), authenticated with static admin
+        tokens stored hashed in the database. surma-cli uses
+        only this API and never connects to the database.
+        OIDC and RBAC replace admin tokens in Milestone 1b.
+
+### 21.2 REST Endpoints
+
+    Hosts:
+        GET     /api/v1/hosts
+        GET     /api/v1/hosts/{id}
+        GET     /api/v1/hosts/{id}/policy
+        GET     /api/v1/hosts/{id}/enforcement-chain
+        GET     /api/v1/hosts/{id}/status
+        POST    /api/v1/hosts/{id}/sync
+
+    Host Groups:
+        GET     /api/v1/host-groups
+        POST    /api/v1/host-groups
+        GET     /api/v1/host-groups/{id}
+        PUT     /api/v1/host-groups/{id}
+        DELETE  /api/v1/host-groups/{id}
+        GET     /api/v1/host-groups/{id}/members
+
+    Address Objects:
+        GET     /api/v1/address-objects
+        POST    /api/v1/address-objects
+        PUT     /api/v1/address-objects/{id}
+        DELETE  /api/v1/address-objects/{id}
+
+    Address Groups:
+        GET     /api/v1/address-groups
+        POST    /api/v1/address-groups
+        PUT     /api/v1/address-groups/{id}
+        DELETE  /api/v1/address-groups/{id}
+
+    Service Objects and Groups:
+        (same CRUD pattern as address objects/groups)
+
+    Policies:
+        GET     /api/v1/policies
+        POST    /api/v1/policies
+        GET     /api/v1/policies/{id}
+        PUT     /api/v1/policies/{id}
+        DELETE  /api/v1/policies/{id}
+        GET     /api/v1/policies/{id}/rules
+        POST    /api/v1/policies/{id}/rules
+        PUT     /api/v1/policies/{id}/rules/{rule_id}
+        DELETE  /api/v1/policies/{id}/rules/{rule_id}
+        POST    /api/v1/policies/{id}/rules/reorder
+
+    Compilation and Deployment:
+        POST    /api/v1/compile
+        POST    /api/v1/compile/host/{id}
+        POST    /api/v1/deploy/host/{id}
+        POST    /api/v1/deploy/tenant/{id}
+        POST    /api/v1/deploy/all
+        GET     /api/v1/deploy/transactions
+        GET     /api/v1/deploy/transactions/{id}
+        POST    /api/v1/deploy/transactions/{id}/rollback
+
+    Network Devices:
+        GET     /api/v1/network-devices
+        GET     /api/v1/network-devices/{id}
+        GET     /api/v1/network-devices/{id}/interfaces
+        GET     /api/v1/network-devices/{id}/interfaces/
+                {name}/filter
+        GET     /api/v1/network-devices/{id}/tcam-usage
+
+    Bootstrap Tokens:
+        POST    /api/v1/tokens
+        GET     /api/v1/tokens
+        DELETE  /api/v1/tokens/{id}
+
+    Audit:
+        GET     /api/v1/audit-log
+        GET     /api/v1/audit-log?entity_type=X&entity_id=Y
+
+    Agent (gRPC, agent-initiated; not part of the REST API):
+        surma.agent.v1.EnrollmentService/Enroll
+                                  (unary; enrollment port,
+                                   TLS without client cert)
+        surma.agent.v1.AgentService/Connect
+                                  (bidirectional stream; mTLS)
+
+
+## 22. Security Considerations
+
+### 22.1 Agent Security
+
+    - Never runs as root. The Network Agent has no
+      capabilities; the Firewall Helper holds only
+      CAP_NET_ADMIN and is confined by seccomp, Landlock and
+      systemd sandboxing (docs/linux-agent-security-spec.md).
+    - NEVER listens on any port. All connections are initiated
+      outbound to the controller.
+    - Accepts instructions only over the mTLS stream, from a
+      controller whose certificate chains to the pinned CA.
+    - The helper accepts only typed, bounded records, verifies
+      the controller's signature on every ruleset, and touches
+      only table inet surma. Nothing the controller sends is
+      interpreted as nftables syntax or as a command.
+    - The preamble, self-preservation rules and default deny
+      are fixed in the helper; the controller cannot remove
+      them.
+    - Private keys are generated on the host and never leave
+      it. Bootstrap tokens are single-use and time-limited.
+    - Binaries are distributed as signed packages, installed
+      root-owned and not writable by the agent user.
+
+### 22.2 Controller Security
+
+    - OIDC authentication for human users (static admin
+      tokens in Milestone 1a).
+    - mTLS for the agent stream; enrollment on a separate
+      listener. Host identity is taken from the client
+      certificate only.
+    - All policy changes logged in audit_log with actor,
+      timestamp, and full change details.
+    - Policy compilation happens server-side. Agents receive
+      only validated, signed rulesets.
+    - Changes to Layer 0 policies and platform objects require
+      approval by a second platform admin.
+    - Rate limiting on API endpoints.
+    - The enrollment endpoint is rate-limited and optionally
+      restricted by source address.
+
+### 22.3 Network Device Security
+
+    - Credentials in Vault, not in Surma database.
+    - NETCONF over SSH only (TCP 830).
+    - Commit confirmed with automatic rollback.
+    - Self-lockout prevention: compiler verifies it will
+      not block its own management access.
+    - Routing protocol protection: compiler verifies it
+      will not block OSPF/BGP/IS-IS adjacencies.
+    - Agent connectivity protection: compiler verifies
+      it will not block agent-to-controller traffic for
+      hosts behind the device.
+
+### 22.4 Controller Compromise
+
+The controller is the most valuable target in the system. An
+attacker who controls it can push any policy to every host and,
+holding the NETCONF credentials, to every router and switch.
+"Agents keep the last known good policy" does not help; the
+attacker simply sends a new policy. Ruleset signatures do not
+help either, because the controller holds the signing key.
+
+What limits the damage:
+
+    - Hosts: a malicious ruleset can open or close ports
+      within table inet surma. It cannot remove the preamble,
+      the self-preservation rules or the default deny, cannot
+      touch other tables, and cannot execute anything on the
+      host.
+    - Network devices: commit confirmed limits accidental
+      damage, not deliberate damage.
+
+What makes compromise harder:
+
+    - Minimal exposure: only the agent ports and the API are
+      reachable; admin access requires OIDC with MFA.
+    - Two-person approval for Layer 0 changes (Section 22.2).
+    - Device credentials in Vault with short-lived leases,
+      scoped to the filter configuration where the device
+      supports it.
+    - The issuing CA key and the ruleset signing key in an HSM
+      or KMS where available.
+
+A stronger option is to move ruleset signing to an approval
+service separate from the controller (Open Question 14).
+
+### 22.5 Defense-in-Depth Summary
+
+    Threat                        Mitigation
+    ──────────────────────────────────────────────────────
+    Compromised host agent        Router filter enforces
+                                  (stateless; Section 6.7).
+                                  Switch filter enforces for
+                                  physical hosts (Milestone 4).
+
+    Compromised Network Agent     Can install only rulesets
+    (process only)                the controller signed for
+                                  the host (spec §56).
+
+    Compromised host root         Router + switch enforce.
+    (agent disabled)              Agent has zero listening
+                                  ports so is not an entry
+                                  vector.
+
+    IP spoofing from host         Switch IP Source Guard for
+                                  physical hosts (Milestone 4).
+                                  Router subnet-level check or
+                                  uRPF (Milestone 3).
+
+    Controller compromise         See Section 22.4.
+
+    Controller unreachable        Fail-static. Optional
+                                  failsafe after timeout.
+
+    Host reboot while controller  Last ruleset restored from
+    unreachable                   local state before the
+                                  network comes up.
+
+    Another tool flushes the      Helper restores its table
+    host's ruleset                from memory.
+
+    Bad ACL pushed to router      Commit confirmed with
+                                  automatic rollback.
+
+    Bad ACL pushed to switch      Commit confirmed. Worst
+                                  case affects the ports
+                                  sharing that filter.
+
+    TCAM exhaustion               Budget tracking with
+                                  hard limit at 95%.
+
+    Stale topology data           Periodic reconciliation
+                                  via topology service.
+                                  Unknown topology = skip
+                                  switch enforcement, not
+                                  guess.
+
+    Rogue agent enrollment        Single-use, time-limited
+                                  tokens; identity, tenant and
+                                  team matched against the
+                                  inventory.
+
+    Agent cert compromise         30-day lifetime. Revocation
+                                  checked on every handshake.
+
+    Lockout at enrollment         New hosts start in audit
+                                  mode (Section 4.4).
+
+
+## 23. Milestones and Implementation Plan
+
+### 23.1 Milestone 1a: Enrollment and Host Enforcement
+
+    Target:     First milestone. A thin, complete slice.
+
+    Deliverables:
+        - .proto contract (enrollment and agent stream) and
+          the canonical ruleset format, with test vectors
+          shared by Go and Rust
+        - Controller (Go):
+            * PostgreSQL schema: hosts, tokens, certificates,
+              policies, rules, objects, compile jobs, signing
+              keys, audit log
+            * Built-in CA with CSR enrollment, renewal and
+              revocation; separate enrollment listener
+            * Ruleset compilation, signing and generation
+              allocation
+            * Agent stream; fan-out with LISTEN/NOTIFY as
+              wake-up plus reconciler
+            * Minimal REST API with static admin tokens
+        - Policy model with the Platform layer and the fixed
+          default deny; dual-stack; AUDIT and ENFORCE modes
+        - Agent (Rust, linux/amd64):
+            * Network Agent / Firewall Helper split per the
+              security spec, with seccomp enforcing and
+              Landlock enabled
+            * Enrollment, stream, reconnection, renewal
+            * Typed IPC, signature verification, atomic
+              netlink apply (nftnl-rs)
+            * Saved ruleset and restore at boot; Type=notify
+              readiness and watchdog
+            * Self-healing from nftables change events; drift
+              by presence, marker and counts
+            * Self-preservation rules
+        - surma-cli: tokens, hosts (pre-registered until
+          Netbox sync exists), platform policy; uses the API
+        - Packaging: systemd unit, sysusers.d, modules-load.d,
+          CA and ruleset public keys
+        - Test harness: namespace-based nftables tests, golden
+          rulesets, fuzzing, boot tests in virtual machines
+          (spec §44)
+        - Audit logging
+
+    Value:
+        Every enrolled host gets a centrally managed, audited,
+        signed default-deny policy, introduced safely through
+        audit mode.
+
+### 23.2 Milestone 1b: Hierarchy, Delegation and Inventory
+
+    Deliverables:
+        - Tenant and Team layers; host groups
+        - Object model with downstream delegation
+        - OIDC authentication and RBAC, replacing admin tokens
+        - Two-person approval for Layer 0 changes
+        - Netbox sync (hosts, tenants, teams, IPs, MACs)
+        - Rule-by-rule drift comparison (spec §42)
+        - Agent for linux/arm64
+        - Optional failsafe
+
+    Value:
+        Platform admins enforce management access and
+        monitoring. Tenant admins template their tier. Teams
+        manage their own application ports.
+
+### 23.3 Milestone 2: Topology Service
+
+    NOTE: This is a SEPARATE PROJECT, not part of Surma.
+
+    Deliverables:
+        - Topology service with its own repository, API, and
+          deployment
+        - Data sources: Netbox cables and interfaces, switch
+          MAC and LLDP tables (SNMP), vCenter and Proxmox
+          VM-to-host mapping
+        - REST API:
+            * GET /topology/host/{id}/path
+            * GET /topology/switch/{id}/connected-hosts
+            * GET /topology/subnet/{prefix}/devices
+        - path_changed events
+        - Periodic full reconciliation; confidence scoring
+
+    With switch enforcement limited to physical hosts, Surma
+    needs only static topology (Netbox cables, IPAM
+    subnet-to-interface mapping) for Milestones 3 and 4. The
+    topology service can be built in parallel rather than
+    blocking them; live VM tracking matters only if VM switch
+    enforcement is added (Open Question 13).
+
+    Value:
+        Live topology is independently useful for monitoring,
+        troubleshooting, incident response and DCIM
+        reconciliation.
+
+### 23.4 Milestone 3: Router Enforcement
+
+    Deliverables:
+        - Policy compiler: JunOS router backend
+        - Aggregation engine (merge all host policies behind a
+          router interface)
+        - Reverse rule generation for stateless filtering
+          (Section 6.7)
+        - Mixed subnet handling (managed + unmanaged)
+        - Intra-subnet rule exclusion
+        - Subnet-level source validation (uRPF where
+          supported, otherwise a filter term with a DHCP
+          exception)
+        - Network device deployer:
+            * NETCONF push for Juniper MX/SRX
+            * Commit confirmed safety mechanism
+        - Pre-deployment validation:
+            * Syntax validation
+            * Self-lockout prevention
+            * Routing protocol protection
+            * Agent connectivity protection
+        - Deployment transactions and ordering
+          (Section 16)
+        - Device state tracking
+        - TCAM budget tracking
+
+    Value:
+        Inter-subnet traffic is filtered at the router even if
+        a host agent is compromised. Covers all traffic
+        entering or leaving a subnet and is unaffected by VM
+        migration.
+
+### 23.5 Milestone 4: Switch Enforcement (Physical Hosts)
+
+    Deliverables:
+        - Policy compiler: JunOS switch backend
+          (family ethernet-switching)
+        - Shared port filters keyed by policy hash
+        - Anti-spoofing via IP Source Guard (fallback: ingress
+          filter), non-optional
+        - Selective layer enforcement (Section 15.2)
+        - TCAM budget tracking with hard limits
+        - Device capability profiles, with a lab test per
+          switch model
+        - Canary deployment support
+        - Dry-run and diff modes
+
+    Value:
+        Anti-spoofing prevents IP forgery from compromised
+        physical hosts. Intra-subnet traffic to physical hosts
+        is filtered at the switch even when it does not cross
+        the router.
+
+### 23.6 Summary
+
+    Milestone  Enforcement Points          VMs
+    ─────────────────────────────────────────────────────
+    1a, 1b     EP0 (host)                  Agent runs in VM.
+
+    2          EP0 + topology service      Not yet consumed.
+               (separate project)
+
+    3          EP0 + EP1 (router)          Router unaffected
+                                           by migration.
+
+    4          EP0 + EP1 + EP2 (switch)    EP2 for physical
+                                           hosts only.
+
+
+## 24. File System Layout
+
+### 24.1 Agent (Linux)
+
+    /etc/surma/                 root-owned; read-only to the agent
+        agent.conf              Agent configuration
+        ca.pem                  Pinned controller root CA
+        ruleset-keys/<id>.pub   Ruleset signature public keys
+        bootstrap-token         Single-use token
+                                (0640 root:firewall-agent)
+        failsafe.conf           Optional failsafe policy
+
+    /var/lib/surma/             StateDirectory=, owned by the agent
+        agent-key.pem           Private key (generated locally,
+                                0600)
+        agent.pem               Client certificate
+        ca-chain.pem            Chain returned at enrollment
+        host-id                 Host UUID
+        ruleset.bin             Last committed canonical ruleset
+                                and its signature (restored at
+                                boot)
+
+    Package files:
+        /usr/lib/surma/surma-agent
+        /usr/lib/systemd/system/surma-agent.service
+        /usr/lib/systemd/system/surma-agent.service.d/
+            ip-allow.conf       IPAddressAllow= generated from
+                                agent.conf (spec §39)
+        /usr/lib/sysusers.d/surma.conf        firewall-agent user
+        /usr/lib/modules-load.d/surma.conf    nf_tables, nfnetlink
+
+There are no nftables ruleset files: the helper builds rules
+through netlink from memory, and restores come from ruleset.bin.
+Ruleset history is kept by the controller (Section 16.5), not the
+host. Logs go to stderr and journald; there is no /var/log/surma.
+
+The bootstrap reads the files the helper needs (controller
+addresses, failsafe policy, public keys, host ID) before the
+processes split. After that, only the Network Agent reads these
+files; the Firewall Helper has no filesystem access (spec §9,
+§32).
+
+
+## 25. Configuration Reference
+
+### 25.1 Agent Configuration
+
+    # /etc/surma/agent.conf
+
+    [controller]
+    endpoint         = surma.example.com
+    stream_port      = 9443
+    enrollment_port  = 9444
+    # Addresses for the self-preservation rules and the
+    # unit's IPAddressAllow= list. Must cover every address
+    # the endpoint resolves to.
+    addresses        = 10.46.10.5, 10.46.10.6, 2001:db8:46:10::5
+    ca_cert          = /etc/surma/ca.pem
+
+    [bootstrap]
+    token_file       = /etc/surma/bootstrap-token
+
+    [security]
+    landlock_required = true    # refuse to start without Landlock
+
+    [timers]
+    heartbeat_interval    = 60      # seconds
+    status_poll_interval  = 30      # seconds (helper status, drift)
+    failsafe_timeout      = 0       # seconds, 0 = disabled
+    reconnect_max_backoff = 60      # seconds
+
+    [logging]
+    level       = info      # debug, info, warn, error
+
+Certificate, key and state paths are fixed under /var/lib/surma
+and are not configurable.
+
+### 25.2 Enforcement Scoping (Controller-Side, Per Layer)
+
+    [layer.platform]
+    enforce_on_host     = true      # always true, not optional
+    enforce_on_router   = true
+    enforce_on_switch   = true
+
+    [layer.tenant]
+    enforce_on_host     = true
+    enforce_on_router   = true
+    enforce_on_switch   = true
+
+    [layer.team]
+    enforce_on_host     = true
+    enforce_on_router   = true      # false saves TCAM, but see
+    enforce_on_switch   = true      # Section 15.2
+
+Layers can only be excluded bottom-up: excluding a layer from a
+device type also excludes every layer below it. A device type with
+any layer excluded runs the included layers followed by pass,
+without the per-host default deny (Section 15.2).
+
+### 25.3 Failsafe Policy
+
+    # /etc/surma/failsafe.conf
+    #
+    # Applied only if failsafe_timeout > 0 and the controller
+    # has been unreachable for longer than that. Installed
+    # with the agent; NOT managed by the controller.
+
+    [failsafe]
+    allow_ssh_from = 10.46.10.0/24, 2001:db8:46:10::/64
+
+When triggered, the helper replaces the layer chains in table
+inet surma with:
+
+    chain platform_in {
+        tcp dport 22 ip saddr 10.46.10.0/24 accept
+        tcp dport 22 ip6 saddr 2001:db8:46:10::/64 accept
+    }
+    chain tenant_in { }
+    chain team_in { }
+
+The preamble, self-preservation rule and default deny stay as they
+are. No other table is touched.
+
+
+## 26. Future / Optional Features
+
+These features are out of scope for the four core milestones
+but are anticipated as possible future work.
+
+### 26.1 Hypervisor-Level Enforcement
+
+    Proxmox Firewall Backend:
+        - Compile Surma policies → Proxmox firewall rules.
+        - Push via Proxmox REST API.
+        - Rules follow VMs on migration automatically.
+        - Proxmox has a hierarchical model (datacenter,
+          node, VM) that maps to Surma layers.
+        - Low priority: the Proxmox environment is small.
+
+    VMware NSX DFW Backend:
+        - Requires full NSX deployment and licensing
+          (NSX Advanced or VCF with vDefend add-on).
+        - Not currently deployed.
+        - If NSX becomes available in the future, Surma
+          could push DFW rules via the NSX Policy API.
+        - Rules follow VMs on vMotion automatically.
+
+    Without hypervisor enforcement, VMs rely on:
+        - EP0 (host agent) — always present.
+        - EP1 (router) — unaffected by migration.
+        - EP2 (switch) — topology service tracks migration
+          and triggers ACL re-push. Brief gap possible.
+
+### 26.2 Windows Host Support
+
+    - Likely Rust, to share the protocol and Network Agent
+      code with the Linux agent.
+    - Uses Windows Filtering Platform (WFP) API.
+    - WFP has the same trap as separate nftables tables.
+      Every sublayer evaluates a packet, and a block from any
+      sublayer overrides a permit from another unless the
+      permit is a "hard permit". Mapping each Surma layer to
+      its own sublayer would let a team block override a
+      platform permit, and the default-deny block would
+      override every permit.
+    - Instead, use one Surma sublayer and express layer order
+      through filter weights inside it (Layer 0 highest,
+      default deny lowest). The highest-weight matching filter
+      decides, giving the same first-match semantics as the
+      nftables layout (Section 4.2).
+    - Privilege separation needs its own design on Windows
+      (service accounts and WFP access rights instead of
+      Linux capabilities).
+    - New compiler backend: wfp.
+    - Same agent-controller protocol (gRPC, mTLS).
+
+### 26.3 Additional Network Vendor Backends
+
+    Arista EOS:
+        - EOS ACL syntax for switch port enforcement.
+        - eAPI (JSON-RPC) or NETCONF for deployment.
+
+    Cisco IOS-XR / NX-OS:
+        - ACL syntax for router/switch enforcement.
+        - NETCONF or gNMI for deployment.
+
+### 26.4 Advanced Features
+
+    Flow Logging and Visibility:
+        - Collect nftables log output and switch ACL
+          counters.
+        - Build east-west traffic maps.
+        - Visualize communication patterns per host,
+          per tenant, per team.
+
+    Policy Impact Analysis (What-If):
+        - Before deploying a rule change, simulate the
+          effect: "What traffic would this new deny rule
+          block?"
+        - Requires traffic flow data.
+
+    Automatic Rule Suggestion:
+        - Analyze traffic logs and suggest rules to
+          allow observed legitimate traffic.
+        - "Host X regularly communicates with host Y on
+          port 5432. Create a rule?"
+
+    Time-Based Rules:
+        - nftables supports meta hour and meta day.
+        - "Allow port 8080 from dev network during
+          business hours only."
+        - Adds complexity to the policy model.
+
+    Vulnerability Scanner Integration:
+        - Cross-reference open ports with vulnerability
+          scan results.
+        - "Port 8080 is allowed but has a known CVE.
+          Alert or auto-block?"
+
+    Web UI:
+        - Visual policy editor.
+        - Host and enforcement chain status dashboard.
+        - Audit log viewer.
+        - TCAM utilization dashboard.
+
+
+## 27. Open Questions
+
+     1. Should outbound (egress) filtering be enforced by
+        default, or opt-in per tenant/team? Egress filtering
+        is valuable for data exfiltration prevention but adds
+        operational complexity and rule count.
+
+     2. How should container hosts (Docker, Podman, Kubernetes
+        nodes) be handled? Container runtimes manipulate
+        nftables directly. The Surma agent must coexist
+        without breaking container networking.
+        Partially addressed in Section 13.4: Surma claims only
+        table inet surma, leaves every other table to its
+        owner, and does not manage forwarding. Still open:
+        published container ports (translated to the forward
+        path) are not covered by Surma's input policy, and the
+        contract with container runtimes needs documenting.
+
+     3. What happens when a host changes tenant or team?
+        Options:
+        a. Immediately recompile and push new L1 + L2.
+        b. Grace period with old policies, then switch.
+        c. Strip L1 + L2 to empty, require explicit
+           re-policy assignment.
+
+     4. How should LAG/MLAG/MC-LAG topologies be handled?
+        A dual-homed host needs the port ACL applied to
+        both member interfaces on both switches. The
+        enforcement chain may have two EP2 entries.
+
+     5. Should the system handle VxLAN/EVPN fabrics where
+        the L3 gateway is distributed? In EVPN, the "router"
+        function may be on the leaf itself (asymmetric IRB)
+        or on spine/border (symmetric). The EP1/EP2
+        distinction blurs.
+
+     6. How should trunk ports be handled? Ports carrying
+        multiple VLANs (e.g. to hypervisors with multiple
+        VM networks) need VLAN-aware ACLs. JunOS family
+        ethernet-switching filters differ from routed port
+        filters.
+
+     7. Should router filters include intra-subnet rules
+        for defense against switch bypass, miscabling, or
+        asymmetric routing? Increases TCAM usage but adds
+        a safety net.
+
+     8. What happens when the topology service has no data
+        for a host? Current answer: enforce on host and
+        router only, skip switch, log warning. Is this
+        sufficient?
+
+     9. Should the system verify enforcement by active
+        probing? After deploying a deny rule, attempt a
+        test connection to verify it is blocked. Adds
+        complexity but provides true verification.
+
+    10. How should the migration gap be handled for high-
+        security VMs when switch enforcement is active?
+        Options:
+        a. Accept the gap (seconds). Host agent and
+           router still protect.
+        b. Pre-push ACLs to all hypervisor cluster ports.
+           Accept TCAM cost.
+        c. Mark high-security VMs with a flag that
+           triggers option (b) selectively.
+        Deferred together with Question 13.
+
+    11. Should the agent support a local emergency override
+        that bypasses the controller? Use case: team needs
+        to open a port urgently at 3 AM and cannot reach
+        the platform admin. Risk: drift and shadow rules.
+        Alternative: give tenant admins broader emergency
+        permissions via the API.
+
+    12. IPv6. Resolved: dual-stack from Milestone 1a. Host
+        rulesets carry separate IPv4 and IPv6 sets in one
+        inet table. Still open: JunOS requires separate family
+        inet6 filters, roughly doubling network TCAM usage.
+
+    13. Should switch enforcement (EP2) be extended to VMs, or
+        should VM network enforcement move to the hypervisor
+        instead (Sections 18, 26.1)?
+
+    14. Partly resolved: rulesets are signed by the
+        controller and verified by the helper (Section 10.6).
+        Still open: should signing move to an approval
+        service independent of the controller, so that a
+        compromised controller cannot push unapproved policy
+        (Section 22.4)?
+
+    15. Controller high availability. Proposed: N stateless
+        controller instances behind a layer-4 load balancer,
+        PostgreSQL as the only state, and each agent stream
+        owned by one instance (Section 7.7). Adding a
+        controller address requires updating every host's
+        agent.conf, because of the self-preservation rules.
+
+    16. Hosts offline for longer than the certificate
+        lifetime. Proposed: "grace re-enrollment", where the
+        expired certificate of a known, non-revoked host plus
+        a fresh bootstrap token re-enrolls it without manual
+        inventory work.
+
+    17. Interface-scoped matches (iif/oif) for multi-homed
+        hosts. Feature bits and record space are reserved
+        (Section 9.3); the design is open.
+
+
+## 28. References
+
+    nftables wiki
+        https://wiki.nftables.org/
+
+    nftables chain priorities
+        https://wiki.nftables.org/wiki-nftables/index.php/
+        Configuring_chains
+
+    dog (distributed firewall manager)
+        https://github.com/relaypro-open/dog
+
+    NetBox Security plugin
+        https://pypi.org/project/netbox-security/
+
+    Google Cloud hierarchical firewall policies
+        https://docs.cloud.google.com/firewall/docs/
+        firewall-policies
+
+    Windows Filtering Platform
+        https://learn.microsoft.com/en-us/windows/
+        win32/fwp/
+
+    Juniper NETCONF
+        https://www.juniper.net/documentation/us/en/
+        software/junos/netconf/
+
+    Juniper EX firewall filters
+        https://www.juniper.net/documentation/us/en/
+        software/junos/routing-policy/topics/concept/
+        firewall-filter-overview.html
+
+    Juniper MX firewall filters
+        https://www.juniper.net/documentation/us/en/
+        software/junos/routing-policy/topics/concept/
+        firewall-filter-stateless-overview.html
+
+    NSX-T Data Center REST API
+        https://developer.broadcom.com/xapis/
+        nsx-t-data-center-rest-api/latest
+
+    Proxmox VE Firewall
+        https://pve.proxmox.com/wiki/Firewall
+
+    gRPC bidirectional streaming
+        https://grpc.io/docs/what-is-grpc/core-concepts/
+        #bidirectional-streaming-rpc
+
+    Smallstep step-ca
+        https://smallstep.com/docs/step-ca/
