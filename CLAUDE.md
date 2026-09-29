@@ -166,11 +166,27 @@ relies on someone remembering.
   off until (a) a real dispatch of an auditor shows `cat =(cat CHANGES)`
   refused with text beginning `bash guard:`, and (b) `senior-security-auditor`
   has audited the fix (kit diff `bd5754f..33d2f84`) from a session that has
-  loaded its no-Bash definition. Then restore the Bash policy entry in
+  loaded its no-Bash definition, and (c) two further findings of that audit
+  are fixed upstream: the paren scan is quadratic (a 50,000-character command
+  took 58 s under a UTF-8 locale, the default 60 s hook timeout, and a
+  timed-out hook may not block, so a padded command could hide `=(id)`), and
+  the shell that runs a call loads the user's startup files (`rg` is already a
+  shell function here), so an alias or function named like an allowed command
+  is what the allowlist really admits. Then restore the Bash policy entry in
   `.claude/settings.json` (`SCOPE_AGENT_TYPES='security-auditor
   senior-security-auditor'`, `ALLOW_CMDS='ls cat head tail wc stat find rg jq
   diff cmp git'`, no `grep`) and put both auditors back in the supervisor-paired
   set.
+- **Open guard gap: Unicode equivalents of ASCII letters.** APFS on this
+  machine treats U+017F (long s) as `s`, U+212A (Kelvin sign) as `k`, and
+  canonically equivalent sequences as one file, so `docſ/x.md` opens
+  `docs/x.md` while matching no `DENY_GLOBS` entry (verified: the guard
+  exits 0). This weakens the `coder` write fence (a denylist-only policy) and
+  the `test-author` read fence; the allowlist policies are unaffected. It
+  stays open until the guard refuses non-ASCII bytes in a guarded path
+  (fixed upstream in agent-kit-skills, then re-vendored); until then
+  `supervisor` review of `coder` and `test-author` dispatches is the only
+  backstop.
 - **`coder` Bash tripwire** (kit's optional fence for `coder`'s Bash) is
   not enabled: `bash-guard.sh` models only a Python/uv/make toolchain and
   would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
