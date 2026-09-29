@@ -1,0 +1,51 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCOPE_AGENT_TYPES='architect' PATH_ROOT='project' ALLOW_GLOBS='ARCHITECTURE.md docs/* proto/* buf.yaml buf.gen.yaml README.md' DENY_GLOBS='.claude .claude/* */.claude */.claude/* CLAUDE.md */CLAUDE.md CLAUDE.local.md */CLAUDE.local.md .mcp.json */.mcp.json' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCOPE_AGENT_TYPES='coder' PATH_ROOT='cwd' DENY_GLOBS='*_test.go */*_test.go agent/crates/*/tests agent/crates/*/tests/* testdata testdata/* */testdata */testdata/* ARCHITECTURE.md docs docs/* proto proto/* buf.yaml buf.gen.yaml gen gen/* .claude .claude/* */.claude */.claude/* CLAUDE.md */CLAUDE.md CLAUDE.local.md */CLAUDE.local.md .mcp.json */.mcp.json /* ../* */../* .git .git/* */.git */.git/* agent/target agent/target/* target target/* .github .github/* .githooks .githooks/* tools tools/* rust-toolchain rust-toolchain.toml */rust-toolchain.toml agent/deny.toml */deny.toml go.work go.work.sum */go.work vendor vendor/* */vendor */vendor/* .cargo .cargo/* */.cargo */.cargo/* clippy.toml .clippy.toml */clippy.toml rustfmt.toml .rustfmt.toml */rustfmt.toml Makefile makefile GNUmakefile */Makefile */makefile */GNUmakefile' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCOPE_AGENT_TYPES='test-author' PATH_ROOT='project' ALLOW_GLOBS='internal/*_test.go cmd/*_test.go internal/*/testdata/* agent/crates/*/tests/* testdata/*' DENY_GLOBS='.claude .claude/* */.claude */.claude/* CLAUDE.md */CLAUDE.md CLAUDE.local.md */CLAUDE.local.md .mcp.json */.mcp.json .git .git/* */.git */.git/*' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCOPE_AGENT_TYPES='test-author' PATH_ROOT='project' EXEMPT_GLOBS='internal/*_test.go cmd/*_test.go internal/*/testdata internal/*/testdata/* agent/crates/*/tests agent/crates/*/tests/*' DENY_GLOBS='internal internal/* cmd cmd/* gen gen/* agent agent/* tools tools/* .claude .claude/* .git .git/* build build/* dist dist/* htmlcov htmlcov/* .coverage .coverage.* target target/* coverage coverage/* *.out *.prof lcov.info tarpaulin-report.html cobertura.xml' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCOPE_AGENT_TYPES='security-auditor senior-security-auditor' ALLOW_CMDS='ls cat head tail wc stat find grep rg jq diff cmp git' ALLOW_GIT_SUBCMDS='log show diff status ls-files ls-tree cat-file blame rev-parse rev-list shortlog grep describe' ${CLAUDE_PROJECT_DIR}/.claude/hooks/bash-guard.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

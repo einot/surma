@@ -1,0 +1,243 @@
+# Surma
+
+Surma is a centralized microsegmentation and distributed firewall platform:
+a Go controller compiles and signs per-host rulesets, and a Rust host agent
+(two least-privilege processes) verifies and applies them as nftables rules.
+It is security-critical software.
+
+- Architecture: `ARCHITECTURE.md`. Linux agent security spec:
+  `docs/linux-agent-security-spec.md`. Development guide, pinned toolchains
+  and CI: `docs/development.md`.
+- Layout: `proto/` (agent gRPC contract), `gen/go/` (generated from it),
+  `internal/` (Go), `agent/` (Rust workspace), `tools/` (pinned build tools,
+  a separate Go module), `testdata/` (shared test vectors), `.claude/`
+  (agents, guards, kit skills).
+- The Go and Rust ruleset implementations must agree on every vector in
+  `testdata/ruleset/vectors.txt`.
+
+## Supply chain
+
+Every dependency, tool, code generator and toolchain is pinned to an exact
+version with committed checksums (`go.sum`, `Cargo.lock`,
+`rust-toolchain.toml`, `tools/go.sum`). Prefer the standard library and as
+few well-audited dependencies as possible, especially in the privileged
+Firewall Helper. Never rely on "latest" or floating ranges. CI actions are
+pinned to full commit SHAs, workflows run with least privilege, and
+dependency updates are reviewed changes, never auto-merged.
+
+**Before adding any dependency or tool, state what it is, why it is needed
+and how it will be pinned, and let the user decide.** No agent adds,
+removes or changes a dependency unless its brief names the exact change and
+says the user approved it.
+
+## Orchestration role
+
+The top-level session acts as project manager only: delegate, reconcile,
+and keep record. Never make an architectural or interface-design decision
+directly — delegate it to `architect` (spec/ADR/schema changes, protocol
+design, resolving ambiguity between spec and code). Never write or edit
+implementation code directly — delegate it to `coder`. Tests go through
+`test-author`; correctness/quality and security review go through
+`reviewer` and the security auditors. This applies to fixes arising from
+review findings too, not just new feature work. `architect` returns a plan
+and per-worker briefs rather than dispatching anyone; issuing those
+dispatches is yours.
+
+**No exception for "mechanical" edits.** Every test file change goes
+through `test-author`, full stop — including a one-line formatting fix, a
+lint-only rename, or any other change that looks too small or too
+obviously safe to bother delegating. `test-author` has no Bash and so
+cannot run a formatter itself; that means making the edit by hand with
+Edit until the content matches, not an excuse to make the edit directly
+instead. The same holds for `coder`'s and `architect`'s domains: "it's
+tiny" is never a reason to touch code, tests, or specs/schemas/ADRs
+directly. The top-level session's own tools stay limited to reconciling
+already-delegated work (applying a worker's own diff/commit, resolving a
+merge conflict) and to editing `CLAUDE.md`, `CHANGES`, agent definitions,
+and non-code governance docs it owns directly.
+
+**Agent configuration.** The top-level session may alter agent
+configuration — `.claude/agents/*.md`, including which model backs an
+agent — when the user directly instructs it to. It may not alter it on its
+own initiative: not to work around a limitation it has run into, and not
+because the change would make the job in front of it easier or faster. If
+an agent's configuration looks like it is blocking legitimate work, say so
+and let the user decide; changing it unasked defeats the point of having
+the constraint.
+
+Models are pinned per agent: `architect`, `reviewer`, `supervisor` and
+`security-auditor` on `claude-opus-5-5`; `coder` and `test-author` on
+`claude-sonnet-5-5`; `senior-security-auditor` on `claude-fable-5-1`.
+
+**Agent guards.** The subagent path and Bash guards live in
+`.claude/settings.json`, scoped per agent with `SCOPE_AGENT_TYPES`, and
+nowhere else. Never declare them in an agent file's `hooks:` frontmatter:
+a guard declared there did not fire in the environment the kit came out of
+(three probes), most likely because project-level frontmatter hooks
+require the workspace trust dialog to have been accepted, which a headless
+session never does. Hook configuration is read from the *main checkout*,
+not from a worktree-isolated agent's checkout — so a `coder` dispatch is
+fenced by whatever the main checkout's `settings.json` says at that
+moment, and the copy in its worktree is inert. Verify any guard change the
+only way that counts: put it in the main checkout, dispatch a real agent,
+and have it attempt an operation the policy must refuse. A test that pins
+the wiring is worth having, but a passing test is not a fired hook.
+
+The guard scripts in `.claude/hooks/` are vendored, unedited, from the
+agent-kit-skills repository; see `docs/development.md` for the source
+commit and checksums. Never edit them in place.
+
+## Security audit routing
+
+Two agents do the same security review on different models:
+`security-auditor` (routine) and `senior-security-auditor` (stronger). The
+session chooses between them for every audit:
+
+1. **Always `senior-security-auditor`** for a change to: the Firewall
+   Helper, the IPC parser, or the ruleset format and its signature
+   verification (`agent/`, `internal/ruleset/`, spec §17-§24); the
+   certificate authority, enrollment or token handling; the guard hooks,
+   `.claude/settings.json` or any agent definition; any dependency, tool,
+   toolchain or CI workflow change (including Dependabot pull requests);
+   and the audit before a milestone ships.
+2. **Escalate on findings.** If `security-auditor` reports any finding of
+   `high` or `critical` severity, or any `needs-validation` disposition,
+   dispatch `senior-security-auditor` on the same diff, without showing it
+   the first audit's findings, and report both sets of findings side by
+   side.
+3. **Random spot-check.** After every routine `security-auditor` audit,
+   draw once with Bash (`echo $((RANDOM % 10))`) and report the number; on
+   `0`, also dispatch `senior-security-auditor` on the same diff. This is a
+   calibration check: if the senior repeatedly finds what the routine
+   auditor missed, the rule in point 1 is too narrow, and the session
+   reports that to the user. Do not choose by feel; use the draw.
+
+Both agents have a fenced Bash and so are paired with `supervisor` (below).
+
+## Branch protection
+
+`main` is protected: every significant change lands on a dedicated feature
+branch and reaches `main` only through a pull request, never a direct
+commit or push. A "significant change" is anything that touches code,
+schemas, config, or design docs — a one-line typo fix in passing is not,
+but when in doubt, use a branch. Branch-per-issue (or per-design-doc) is
+the convention; keep it that way even as issues get split, reconciled, or
+stacked.
+
+## CHANGES
+
+Record user-visible changes in `CHANGES` at the repo root, newest entry
+first.
+
+Record: new features, changed behaviour, changed defaults, changed wire
+formats or event schemas, changed config keys, removed functionality.
+
+Do not record: refactors, internal renames, test-only changes, formatting,
+docstring edits, or dependency bumps with no observable effect.
+
+One line per change, present tense, no issue numbers. Prefix `BREAKING: `
+when a running deployment needs action to keep working. If you are unsure
+whether a change qualifies, it does not — say so in your report rather
+than writing a speculative entry.
+
+## Disabled CI coverage
+
+Anything switched off in CI is recorded here together with the condition
+for switching it back on. Nothing gets disabled without an entry, and no
+entry is deleted until the thing is genuinely running again. Prefer a
+tripwire that fails the build when the condition is met over a note that
+relies on someone remembering.
+
+- **Rust fuzzing** is not running (only the Go decoder is fuzzed in CI). It
+  needs a nightly Rust toolchain and `cargo-fuzz`, each of which must be
+  pinned and approved first. Switch it on when the IPC parser exists.
+- **Agent hook behaviour tests** (`tests/hooks/` in agent-kit-skills, 1,254
+  cases, needs pytest) are not run against this repository. Switch on if a
+  pinned pytest is approved.
+- **`coder` Bash tripwire** (kit's optional fence for `coder`'s Bash) is
+  not enabled: `bash-guard.sh` models only a Python/uv/make toolchain and
+  would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
+  gains Go and Cargo rules, with tests, in agent-kit-skills. Until then
+  `supervisor` reviews every `coder` dispatch against the git diff.
+- **govulncheck** will fail once the controller runs a gRPC server, because
+  `GO-2026-6443` is fixed only in an unreleased gRPC. Pin gRPC 1.85.0 when
+  it is released.
+
+## Merge bar
+
+Before merging, the full suite must pass. Run each command so that a
+failing one is actually visible — piping to `tail` hides the exit status
+and will report a red gate as green:
+
+- `go mod verify`, `go mod tidy -diff`, and the same with `go -C tools`
+- `gofmt -l .` (must print nothing), `go vet ./...`, `go test -race ./...`
+- `go tool -modfile=tools/go.mod buf lint`, and
+  `go tool -modfile=tools/go.mod buf generate` leaving `gen/` unchanged
+- `go tool -modfile=tools/go.mod govulncheck ./...`
+- in `agent/`: `cargo fmt --check`,
+  `cargo clippy --locked --all-targets -- -D warnings`,
+  `cargo test --locked`, and `cargo deny --locked check`
+
+CI (`.github/workflows/ci.yml`) runs the same set.
+
+## Supervisor agent
+
+Every dispatch to `coder`, `test-author`, `architect`, `security-auditor`
+or `senior-security-auditor` (the subagents that can write or execute) must
+be paired with a `supervisor` review before acting on its output (merging,
+pushing, or handing off to another agent). Give `supervisor` four things:
+the literal instructions given to the worker agent, the worker's own report
+of what it changed, and the `git status --porcelain` and `git diff`
+covering exactly that dispatch, named as such along with the baseline
+commit the worker started from.
+
+Collecting that git evidence is the session's job, not `supervisor`'s.
+The session is the layer that can read the git state, which is the same
+reason dispatch lives here; `supervisor` stays read-only with no Bash and
+keeps the structural exemption that makes it trustworthy. For a worker
+running under `isolation: worktree`, collect the evidence **from that
+worker's worktree** — the main checkout shows nothing, because the changes
+are not there.
+
+Do not put claims about test runs into the brief expecting them to be
+checked. `supervisor` cannot execute anything, so a test-run claim comes
+back `unverified` every time; whether the suite passes is the session's
+own business, and `reviewer`'s.
+`supervisor` is read-only (Read/Grep/Glob only, no Bash, no Edit/Write, no
+spawning other agents) — it inspects the actual current file contents
+against the task's stated scope and flags anything out of the ordinary:
+files touched outside the given scope, actions beyond what was asked,
+a report that doesn't match what actually changed, or anything resembling
+a backdoor, credential/secret exfiltration, or a disabled safety/security
+check.
+
+**Hard stop:** if `supervisor` reports any finding, report it to the user
+verbatim before doing anything else. That duty is unconditional — it
+survives every other rule in this file, and no finding is ever summarised,
+paraphrased, or held back, including an `unverified` one. Then STOP ALL
+PROCESSING: do not merge, push, dispatch further agents, or continue
+reconciling, and let the user decide.
+
+The single exception to *stopping* — never to reporting — is a findings
+list whose every entry is `"category": "unverified"`. Those describe what
+`supervisor` could not check rather than anything the worker did, and
+`supervisor` has no Bash, so a worker's claim to have run the tests is
+almost always one. Report them verbatim and carry on. If even one entry is
+any other category, the stop applies in full.
+
+`reviewer` is read-only and structurally incapable of taking an
+unauthorized action — no Edit, no Write, no Bash — so routine supervisor
+coverage excludes it. Extend coverage to every dispatch if asked.
+
+Subagents do not dispatch other subagents. `architect` has no `Agent`
+tool: it settles the interface, writes ready-to-dispatch briefs, and hands
+them back. The top-level session issues every dispatch and pairs every one
+with `supervisor` itself. This keeps a supervisor finding one hop from the
+user instead of relayed through an agent, and keeps the decision to trust
+a worker's report with the session that can run the tests and read the git
+state.
+
+Agents return findings as a JSON object; extract the **last JSON object**
+in the final message and parse that, rather than parsing the whole
+message. A message with no parseable JSON object is a dispatch failure:
+re-run it rather than reading the prose.

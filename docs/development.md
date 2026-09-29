@@ -92,6 +92,38 @@ Supply-chain rules for the workflow:
 crates, skipping releases younger than seven days. Its pull requests are
 reviewed like any other change and never merged automatically.
 
+## Agents and guard hooks
+
+`.claude/` holds the delegation-based agent system (architect, coder,
+test-author, reviewer, security-auditor, senior-security-auditor,
+supervisor), adapted for Surma from the agent-kit-skills kit
+(`github.com/einot/agent-kit-skills`, MIT). Governance is in `CLAUDE.md`;
+the wiring is in `.claude/settings.json`.
+
+The two guard scripts and the kit's skills are vendored, unedited, from
+kit commit `bd5754f` (CI green). Nothing is fetched at install time.
+Verify the scripts with:
+
+```bash
+shasum -a 256 .claude/hooks/path-guard.sh .claude/hooks/bash-guard.sh
+```
+
+```text
+9fe4a9053e2e0700592a9b0f139261f3863bbe02ab562904b6032706b44226ad  .claude/hooks/path-guard.sh
+91f9f105b012e145f743e7b011081004b0e8bd6273c29fa546eb560d55245843  .claude/hooks/bash-guard.sh
+```
+
+To update them, copy the new versions from a reviewed kit commit, update
+this record, and treat it as a security-relevant change (it goes to
+`senior-security-auditor`). Never edit the scripts in place. Requires
+`bash` and `jq` (macOS's `/bin/bash` 3.2 is fine for the guards enabled
+here; see the kit's README for the one difference under bash 3.2).
+
+A guard is only proven by a real dispatch that it refuses; the wiring
+cannot be verified by reading `settings.json`. After changing any policy,
+dispatch a probe that attempts something the policy must refuse and check
+that the refusal text begins `path guard:` or `bash guard:`.
+
 ## Rust toolchain installation
 
 rustup was installed from the version-pinned archive
