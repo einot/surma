@@ -101,7 +101,7 @@ supervisor), adapted for Surma from the agent-kit-skills kit
 the wiring is in `.claude/settings.json`.
 
 The two guard scripts and the kit's skills are vendored, unedited, from
-kit commit `bd5754f` (CI green). Nothing is fetched at install time.
+kit commit `33d2f84` (CI green; it is `bd5754f` plus the fixes for three bypasses found by an audit of this deployment). Nothing is fetched at install time.
 Verify the scripts with:
 
 ```bash
@@ -109,8 +109,8 @@ shasum -a 256 .claude/hooks/path-guard.sh .claude/hooks/bash-guard.sh
 ```
 
 ```text
-9fe4a9053e2e0700592a9b0f139261f3863bbe02ab562904b6032706b44226ad  .claude/hooks/path-guard.sh
-91f9f105b012e145f743e7b011081004b0e8bd6273c29fa546eb560d55245843  .claude/hooks/bash-guard.sh
+b1914152d91e8deb613e557f69dfc1cdbad211abd13d86613f4cd94f37676234  .claude/hooks/path-guard.sh
+4fada55877f859b69a8c5dc67824455fd81090dd2306037ff5797ef327863ae8  .claude/hooks/bash-guard.sh
 ```
 
 To update them, copy the new versions from a reviewed kit commit, update
@@ -119,9 +119,12 @@ this record, and treat it as a security-relevant change (it goes to
 `bash` and `jq` (macOS's `/bin/bash` 3.2 is fine for the guards enabled
 here; see the kit's README for the one difference under bash 3.2).
 
-Known gaps in the guards on this machine (zsh execution shell, case-insensitive
-volume, ugrep) are recorded in `CLAUDE.md` under *Disabled CI coverage*. The
-auditors therefore have no Bash until they are fixed.
+The guards were hardened after an audit of this deployment (zsh runs approved
+commands, the macOS volume is case-insensitive, and `grep` is ugrep): a
+parenthesis outside quotes and `~[` are refused, `DENY_GLOBS` match without
+regard to case (`ALLOW_GLOBS` and `EXEMPT_GLOBS` stay exact), and `grep` has an
+option rule. The security auditors still have no Bash; `CLAUDE.md`, under
+*Disabled CI coverage*, says what has to happen before it comes back.
 
 A guard is only proven by a real dispatch that it refuses; the wiring
 cannot be verified by reading `settings.json`. After changing any policy,
