@@ -155,26 +155,22 @@ relies on someone remembering.
   cases, needs pytest) are not run against this repository. Switch on if a
   pinned pytest is approved.
 - **The auditors' fenced Bash** (`security-auditor`, `senior-security-auditor`)
-  was removed. The senior audit of the guard scripts found, and a
-  supervisor review confirmed, that the host runs approved commands under
-  **zsh**, whose `=(...)` process substitution the Bash guard does not block,
-  so `cat =(<any command>)` runs an unchecked inner command; `grep` is also
-  ugrep here, which has file-writing options. The senior auditor itself used
-  the bypass during that audit. Re-enable Bash only after the guard rejects
-  `=(` and bare parentheses (or the execution shell is guaranteed to be
-  bash), `grep` is dropped from `ALLOW_CMDS` or given an option rule, and a
-  real dispatch shows `cat =(cat CHANGES)` refused with text beginning
-  `bash guard:`. The re-vendored scripts go to `senior-security-auditor`.
-- **Open guard gap: case-sensitive path matching.** `path-guard.sh` matches
-  globs case-sensitively but this volume is case-insensitive
-  (`core.ignorecase=true`), so a case variant (`.GITHUB/workflows/ci.yml`,
-  `INTERNAL/ruleset/decode.go`) evades every `DENY_GLOBS` entry while
-  naming the real file. This weakens the `coder` write fence and the
-  `test-author` read fence (the allowlist policies are unaffected). It stays
-  open until the guard is fixed upstream (`nocasematch`) and re-vendored;
-  until then `supervisor` review of `coder` and `test-author` dispatches is
-  the only backstop, and briefs for `test-author` must not be trusted to
-  keep the clean room on this volume.
+  is off. The senior audit of the guard scripts found, and a supervisor
+  review and an independent check confirmed, three bypasses on this
+  machine: the host runs approved commands under **zsh**, whose `=(...)`
+  process substitution the Bash guard did not block; path matching was
+  case-sensitive on a case-insensitive volume; and `grep` is ugrep here,
+  which has file-writing options. The senior auditor itself used the zsh
+  bypass during that audit. All three were fixed upstream (agent-kit-skills
+  `33d2f84`, with tests) and the fixed scripts are vendored here. Bash stays
+  off until (a) a real dispatch of an auditor shows `cat =(cat CHANGES)`
+  refused with text beginning `bash guard:`, and (b) `senior-security-auditor`
+  has audited the fix (kit diff `bd5754f..33d2f84`) from a session that has
+  loaded its no-Bash definition. Then restore the Bash policy entry in
+  `.claude/settings.json` (`SCOPE_AGENT_TYPES='security-auditor
+  senior-security-auditor'`, `ALLOW_CMDS='ls cat head tail wc stat find rg jq
+  diff cmp git'`, no `grep`) and put both auditors back in the supervisor-paired
+  set.
 - **`coder` Bash tripwire** (kit's optional fence for `coder`'s Bash) is
   not enabled: `bash-guard.sh` models only a Python/uv/make toolchain and
   would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
