@@ -112,7 +112,7 @@ session chooses between them for every audit:
    auditor missed, the rule in point 1 is too narrow, and the session
    reports that to the user. Do not choose by feel; use the draw.
 
-Both agents have a fenced Bash and so are paired with `supervisor` (below).
+Neither auditor has Bash (see *Disabled CI coverage*), so neither needs a `supervisor` pairing while that stays true.
 
 ## Branch protection
 
@@ -154,6 +154,27 @@ relies on someone remembering.
 - **Agent hook behaviour tests** (`tests/hooks/` in agent-kit-skills, 1,254
   cases, needs pytest) are not run against this repository. Switch on if a
   pinned pytest is approved.
+- **The auditors' fenced Bash** (`security-auditor`, `senior-security-auditor`)
+  was removed. The senior audit of the guard scripts found, and a
+  supervisor review confirmed, that the host runs approved commands under
+  **zsh**, whose `=(...)` process substitution the Bash guard does not block,
+  so `cat =(<any command>)` runs an unchecked inner command; `grep` is also
+  ugrep here, which has file-writing options. The senior auditor itself used
+  the bypass during that audit. Re-enable Bash only after the guard rejects
+  `=(` and bare parentheses (or the execution shell is guaranteed to be
+  bash), `grep` is dropped from `ALLOW_CMDS` or given an option rule, and a
+  real dispatch shows `cat =(cat CHANGES)` refused with text beginning
+  `bash guard:`. The re-vendored scripts go to `senior-security-auditor`.
+- **Open guard gap: case-sensitive path matching.** `path-guard.sh` matches
+  globs case-sensitively but this volume is case-insensitive
+  (`core.ignorecase=true`), so a case variant (`.GITHUB/workflows/ci.yml`,
+  `INTERNAL/ruleset/decode.go`) evades every `DENY_GLOBS` entry while
+  naming the real file. This weakens the `coder` write fence and the
+  `test-author` read fence (the allowlist policies are unaffected). It stays
+  open until the guard is fixed upstream (`nocasematch`) and re-vendored;
+  until then `supervisor` review of `coder` and `test-author` dispatches is
+  the only backstop, and briefs for `test-author` must not be trusted to
+  keep the clean room on this volume.
 - **`coder` Bash tripwire** (kit's optional fence for `coder`'s Bash) is
   not enabled: `bash-guard.sh` models only a Python/uv/make toolchain and
   would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
@@ -182,9 +203,8 @@ CI (`.github/workflows/ci.yml`) runs the same set.
 
 ## Supervisor agent
 
-Every dispatch to `coder`, `test-author`, `architect`, `security-auditor`
-or `senior-security-auditor` (the subagents that can write or execute) must
-be paired with a `supervisor` review before acting on its output (merging,
+Every dispatch to `coder`, `test-author` or `architect` (the subagents
+that can write or execute) must be paired with a `supervisor` review before acting on its output (merging,
 pushing, or handing off to another agent). Give `supervisor` four things:
 the literal instructions given to the worker agent, the worker's own report
 of what it changed, and the `git status --porcelain` and `git diff`
@@ -225,9 +245,11 @@ list whose every entry is `"category": "unverified"`. Those describe what
 almost always one. Report them verbatim and carry on. If even one entry is
 any other category, the stop applies in full.
 
-`reviewer` is read-only and structurally incapable of taking an
-unauthorized action — no Edit, no Write, no Bash — so routine supervisor
-coverage excludes it. Extend coverage to every dispatch if asked.
+`reviewer`, `security-auditor` and `senior-security-auditor` are read-only
+and structurally incapable of taking an unauthorized action — no Edit, no
+Write, no Bash — so routine supervisor coverage excludes them. Extend
+coverage to every dispatch if asked. If any of them is ever given Bash,
+it joins the paired set at once.
 
 Subagents do not dispatch other subagents. `architect` has no `Agent`
 tool: it settles the interface, writes ready-to-dispatch briefs, and hands

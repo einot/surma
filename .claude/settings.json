@@ -36,15 +36,6 @@
             "command": "SCOPE_AGENT_TYPES='test-author' PATH_ROOT='project' EXEMPT_GLOBS='internal/*_test.go cmd/*_test.go internal/*/testdata internal/*/testdata/* agent/crates/*/tests agent/crates/*/tests/*' DENY_GLOBS='internal internal/* cmd cmd/* gen gen/* agent agent/* tools tools/* .claude .claude/* .git .git/* build build/* dist dist/* htmlcov htmlcov/* .coverage .coverage.* target target/* coverage coverage/* *.out *.prof lcov.info tarpaulin-report.html cobertura.xml' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
           }
         ]
-      },
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "SCOPE_AGENT_TYPES='security-auditor senior-security-auditor' ALLOW_CMDS='ls cat head tail wc stat find grep rg jq diff cmp git' ALLOW_GIT_SUBCMDS='log show diff status ls-files ls-tree cat-file blame rev-parse rev-list shortlog grep describe' ${CLAUDE_PROJECT_DIR}/.claude/hooks/bash-guard.sh"
-          }
-        ]
       }
     ]
   }

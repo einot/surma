@@ -119,6 +119,10 @@ this record, and treat it as a security-relevant change (it goes to
 `bash` and `jq` (macOS's `/bin/bash` 3.2 is fine for the guards enabled
 here; see the kit's README for the one difference under bash 3.2).
 
+Known gaps in the guards on this machine (zsh execution shell, case-insensitive
+volume, ugrep) are recorded in `CLAUDE.md` under *Disabled CI coverage*. The
+auditors therefore have no Bash until they are fixed.
+
 A guard is only proven by a real dispatch that it refuses; the wiring
 cannot be verified by reading `settings.json`. After changing any policy,
 dispatch a probe that attempts something the policy must refuse and check
