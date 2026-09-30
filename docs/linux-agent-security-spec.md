@@ -930,7 +930,7 @@ The helper SHALL reject a ruleset, discarding everything staged and leaving the 
 
 * `format_version` is not supported, or `required_features` contains a bit the helper does not implement. New match conditions always come with a new format version or feature bit, so an older helper rejects a ruleset it cannot apply exactly instead of applying it with conditions missing;
 * `host_id` differs from the host ID read at bootstrap;
-* `generation` is not greater than the active generation. Exceptions: the table is absent (restore at boot), or the generation is equal and the table's marker shows an older helper schema (§42). Neither exception applies once this helper process has committed a ruleset: every later ruleset must have a greater generation than that one, whatever the table's state. The exact rule is under Order of checks, below;
+* `generation` is not greater than the active generation. Exceptions: the table is absent (restore at boot); the generation is equal and the table's marker shows an older helper schema (§42); or the marker shows the current helper schema, this helper process holds no ruleset, and the ruleset is the one the marker records, with the same generation and the same digest (reload after a service restart, §42). None of the exceptions applies once this helper process has committed a ruleset: every later ruleset must have a greater generation than that one, whatever the table's state. The exact rule is under Order of checks, below;
 * `n_sets`, `n_elements` or `n_rules` exceed `MAX_SETS`, `MAX_SET_ELEMENTS` or `MAX_RULES`. The staging buffers are allocated once, at these sizes, during initialization;
 * records arrive out of order. The order is all `SetDecl`, then all `SetElement`, then all `RuleRecord`, with rule indices consecutive from 0 and rules grouped by layer in layer order (PLATFORM, TENANT, TEAM);
 * a set ID or set name repeats, an element names an undeclared set or has the wrong family, or an element overlaps or duplicates an element already staged in the same set. The kernel rejects overlapping intervals in one set; `nft` merges them in userspace, which the helper does not use. The controller therefore merges prefixes before signing (ARCHITECTURE.md §11.2);
@@ -954,26 +954,33 @@ SYNC_ELEMENT   before the records it must follow, or beyond the announced
 SYNC_RULE      count, is unexpected_record (§23)
 SYNC_COMMIT    every announced record staged                     bad_length
                the generation rule again, against the table
-               as it is at this moment                           bad_generation
+               as it is at this moment, now with the digest      bad_generation
                a key with signing_key_id was read at bootstrap   unknown_key
                the signature verifies                            bad_signature
 ```
 
 Only then is the batch built and committed. If the kernel refuses it, nothing changed (§42): the helper answers `APPLY_FAILED`, discards the staged ruleset and keeps the ruleset it had committed before, if any. If the kernel accepts it, the committed ruleset becomes the new one (§18), and the response carries its generation and digest (`CommitResult`), so that the Network Agent can confirm what was applied.
 
-The generation rule. A ruleset with generation `G` passes it if and only if both hold:
+The generation rule. A ruleset with generation `G` and digest `D` (the SHA-256 value its signature is verified over, above) passes it if and only if both hold:
 
 ```
 1. this helper process has committed no ruleset, or G is greater than the
    generation of the ruleset it committed last; and
 2. one of:
-   the table is absent;
-   the table's schema is outdated, and G >= the generation in its marker;
-   the table is present with the current schema, and G > the generation in
-   its marker.
+   a. the table is absent;
+   b. the table's schema is outdated, and G >= the generation in its marker;
+   c. the table is present with the current schema, and G > the generation
+      in its marker;
+   d. the table is present with the current schema, this helper process has
+      committed no ruleset, G equals the generation in its marker, and D
+      equals the digest in its marker.
 ```
 
 The table's state and marker are the helper's current view (§42) at the moment of the check. Condition 1 closes a window that the table-based exceptions would otherwise open: between another tool deleting the table and the helper restoring it from memory (restores are rate-limited, §42), the table is absent, and without condition 1 an older ruleset signed for this host could be restored in its place.
+
+`D` is known only once every announced record has been staged. At `SYNC_BEGIN` the rule is therefore evaluated without the last condition of case d, so a header whose generation equals the marker's is accepted tentatively. At `SYNC_COMMIT` the whole rule is evaluated again, with `D`, after the record count and before the signing key and the signature (the table above). Every refusal under the rule, including an equal generation with a different digest, is `bad_generation`; there is no separate code.
+
+Case d is the reload after a service restart (§42). The rules survived in the kernel, but the new helper process holds no ruleset, so it could neither restore the table after another tool changed it nor re-apply it with `FAILSAFE_LEAVE`. `G` is part of the signed bytes and `D` is the hash of all of them, so a ruleset that passes case d and then the signature check is exactly the ruleset the marker records: applying it changes no policy and cannot roll anything back. An equal generation with a different digest is refused, because the controller never reuses a generation (§42) and two rulesets with one generation are a fault the helper does not try to resolve. Case d succeeds at most once per process: afterwards a ruleset is committed, and condition 1 refuses an equal generation. A reload that passes is an ordinary commit: the table is replaced in one batch (§42), the helper holds the ruleset from then on, and the response is `OK` with `CommitResult`.
 
 ### Enforcement mode
 
@@ -992,7 +999,7 @@ Exactly:
 * If no failsafe policy is configured (§9), both are rejected with `UNSUPPORTED`.
 * `FAILSAFE_ENTER` is allowed in IDLE whether or not the failsafe is already active; if it is, the policy is applied again.
 * `FAILSAFE_LEAVE` is allowed in IDLE only while the failsafe is active and this helper process holds a committed ruleset in memory; otherwise it is rejected with `BAD_STATE`.
-* A successful `SYNC_COMMIT` installs the new ruleset's layer chains and so ends the failsafe; the marker records it as inactive.
+* A successful `SYNC_COMMIT` installs the new ruleset's layer chains and so ends the failsafe; the marker records it as inactive. This includes a reload after a service restart (case d of the generation rule, §42), which is also what gives a restarted helper the committed ruleset that `FAILSAFE_LEAVE` needs.
 * If the kernel refuses either batch, the response is `APPLY_FAILED` and nothing changed.
 
 ### Status
@@ -1528,7 +1535,15 @@ f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050   ruleset_diges
 00100000                           max_rules 4096
 ```
 
-**Rejected messages.** Unless stated otherwise, each example starts independently from the state after E1-E8: IDLE, session S, last consumed request ID 8, generation 42 committed, and the helper's view of the table present with generation 42 and the current schema. An example that starts "from the state after E1-En" is instead a fresh run of those examples under the common setup, so the table is absent and nothing is committed. "Consumed" says whether the message consumed its request ID and restarts the heartbeat timer (§22, §41); where it is not stated, it is "yes" if the response carries `S` and "no" otherwise.
+**E9. Reload after a service restart** (§19 generation rule, case d; §42). The common setup, except that the helper's view of the table is present with the current schema, marker generation 42 and marker digest `f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050` (the digest from E7), failsafe inactive. This is a fresh process, so nothing is committed. E1-E7 are sent unchanged, and every response is byte for byte the one shown for E1-E7. E3 is accepted at `SYNC_BEGIN` because its generation equals the marker's and nothing is committed; E7 is accepted because the digest of the staged records equals the marker's and the signature verifies. The commit is carried out: the backend applies the ruleset (the table is replaced by the identical ruleset), and afterwards the helper holds generation 42 with that digest. E3's request sent again with request_id 8 is then rejected, as in X15:
+
+```
+Request                                   Response
+01 10 0000 S 0800000000000000 2e00        01 90 0000 S 0800000000000000
+<E3 payload>                              0400 0a 05 0000
+```
+
+**Rejected messages.** Unless stated otherwise, each example starts independently from the state after E1-E8: IDLE, session S, last consumed request ID 8, generation 42 committed, and the helper's view of the table present with the current schema, marker generation 42 and the digest from E7. An example that starts "from the state after E1-En" is instead a fresh run of those examples under the common setup, so the table is absent and nothing is committed. "Consumed" says whether the message consumed its request ID and restarts the heartbeat timer (§22, §41); where it is not stated, it is "yes" if the response carries `S` and "no" otherwise.
 
 ```
 X1   BAD_MESSAGE, TOO_SHORT. Consumed: no.
@@ -1593,7 +1608,9 @@ X14  BAD_PAYLOAD, STARTUP_REASON. From the state after E1 only: IDLE, last
                           01 a0 0000 S 0300000000000000 0400 00 00 0000
 
 X15  REJECTED, bad_generation. E3's payload again: generation 42 is not
-     greater than the committed 42. Stays IDLE. Consumed: yes.
+     greater than the committed 42 (condition 1). Case d does not apply,
+     although the marker shows generation 42 and the digest from E7,
+     because a ruleset is committed. Stays IDLE. Consumed: yes.
      Request:             01 10 0000 S 0900000000000000 2e00 <E3 payload>
      Response:            01 90 0000 S 0900000000000000 0400 0a 05 0000
 
@@ -1619,6 +1636,42 @@ X20  APPLY_FAILED. From the state after E1-E6, E7 is sent and the kernel
      refuses the batch with ENOBUFS (105). STAGING → IDLE; nothing
      committed.
      Response:            01 94 0000 S 0700000000000000 0400 0c 00 6900
+
+X21  REJECTED, bad_generation at SYNC_COMMIT: equal generation, different
+     digest. A fresh run under the E9 setup, except that the marker digest
+     is E7's digest with its last byte 51 instead of 50. E1 and E3-E6 are
+     answered as shown (E3 is accepted tentatively). E7 then gets the
+     response below. STAGING → IDLE; nothing committed; the backend is not
+     asked to apply anything. The response is the same when E7's first
+     signature byte is c3 instead of c2: the digest is compared before the
+     signature is verified.
+     Response:            01 94 0000 S 0700000000000000 0400 0a 05 0000
+
+X22  REJECTED, bad_generation: equal generation with the table absent while
+     a ruleset is committed. The state after E1-E8, except that the helper's
+     view of the table is absent (another tool deleted it and the restore
+     from memory has not run yet). E3's payload again (condition 1).
+     Request:             01 10 0000 S 0900000000000000 2e00 <E3 payload>
+     Response:            01 90 0000 S 0900000000000000 0400 0a 05 0000
+
+X23  REJECTED, bad_generation at SYNC_BEGIN: the ruleset is older than the
+     table. A fresh run under the E9 setup, except that the marker
+     generation is 43. After E1, E3 gets the response below and the machine
+     stays IDLE with nothing committed. STARTUP_COMPLETE is not allowed
+     while the table is present, so a following STARTUP_COMPLETE with
+     reason 01 and request_id 4 is BAD_STATE.
+     Request:             01 10 0000 S 0300000000000000 2e00 <E3 payload>
+     Response:            01 90 0000 S 0300000000000000 0400 0a 05 0000
+     STARTUP_COMPLETE:    01 20 0000 S 0400000000000000 0100 01
+     Response:            01 a0 0000 S 0400000000000000 0400 07 00 0000
+
+X24  REJECTED, bad_generation at SYNC_COMMIT: the table changed while
+     staging. A fresh run under the E9 setup. E1 and E3-E6 are answered as
+     shown; then the helper's view of the table changes to present with the
+     current schema and marker generation 43. E7 gets the response below.
+     STAGING → IDLE; nothing committed. If the view changes to absent
+     instead, E7 is accepted with E7's response (case a).
+     Response:            01 94 0000 S 0700000000000000 0400 0a 05 0000
 ```
 
 A message rejected in STAGING returns the machine to IDLE whatever the reason. For example, X10's request sent after E3 gets X10's response and discards the staged ruleset.
@@ -2058,6 +2111,8 @@ generation, ruleset digest, enforcement mode, failsafe flag, helper schema versi
 
 The marker is stored as the comment (userdata) of a rule in a chain that nothing jumps to. Rule comments work on every supported kernel. Table comments need Linux 5.10 or later and are not used.
 
+The ruleset digest in the marker is the full 32-byte value the signature was verified over (`CommitResult.digest`, §19), not a shortened form, because the generation rule compares it (§19, case d). The helper reports the table as present with the current schema only if it has read the whole marker, digest included.
+
 The helper schema version identifies the fixed parts that the helper builds itself: preamble, self-preservation rules and default deny. When an agent upgrade changes them, the marker's schema no longer matches, and the table is rebuilt from the saved ruleset even though the generation has not changed.
 
 ### Startup
@@ -2070,16 +2125,21 @@ HELLO
 Network Agent: GET_STATUS
     ├─ restore needed and saved ruleset present
     │     → SYNC_BEGIN ... SYNC_COMMIT → helper sends READY=1 on success
-    └─ nothing restorable, or the restore was rejected
-          → STARTUP_COMPLETE → READY=1, host reported unprotected
+    ├─ nothing restorable, or the restore was rejected
+    │     → STARTUP_COMPLETE → READY=1, host reported unprotected
+    └─ table present, schema matches, and saved ruleset present
+          → SYNC_BEGIN ... SYNC_COMMIT (reload, below); if it is rejected,
+            nothing changes and no STARTUP_COMPLETE is sent
 Network Agent connects to the controller and reports the active
     generation and supported features
 Controller sends a newer signed ruleset if its desired generation is higher
 ```
 
+Reload. After a service restart the rules are still in the kernel, but the new helper process holds no ruleset in memory. Until it holds one, it cannot restore the table after another tool changes it (Changes by other tools, below) and cannot perform `FAILSAFE_LEAVE` (§19); it can only detect and report the change. The Network Agent therefore sends its saved ruleset even though the table is present. If that ruleset is the one the marker records, with the same generation and digest, the helper accepts it (§19, generation rule case d), replaces the table with it in one batch, and holds it from then on. The replacement changes no policy. Like every commit it re-creates the table, so the rules' counters start again from zero, and it ends the failsafe if the failsafe was active (§19). If the saved ruleset is not the one the marker records, for example because the Network Agent exited between a commit and saving the file, the helper rejects it with `bad_generation`, the table stays as it is, and the helper holds no ruleset until the controller sends a newer one.
+
 ### Generations
 
-The helper SHALL reject a ruleset whose generation is not greater than the active one, except when restoring: the table is absent, or its schema is outdated and the generation is equal. This stops a stale ruleset, from a delayed message or a race between controller instances, from replacing a newer one. The controller never reuses a generation; a rollback recompiles the old content under a new generation (ARCHITECTURE.md §16.5).
+The helper SHALL reject a ruleset whose generation is not greater than the active one, except when restoring: the table is absent; its schema is outdated and the generation is equal; or, in the reload after a service restart, the table is present with the current schema and the ruleset is the one its marker records, with the same generation and digest. None of these exceptions applies once the helper process has committed a ruleset; the exact rule is in §19. This stops a stale ruleset, from a delayed message or a race between controller instances, from replacing a newer one. The controller never reuses a generation; a rollback recompiles the old content under a new generation (ARCHITECTURE.md §16.5).
 
 ### Reboots
 
@@ -2095,7 +2155,7 @@ If the saved ruleset is missing or rejected, the agent sends `STARTUP_COMPLETE`,
 
 Any process with `CAP_NET_ADMIN` can change or delete `table inet surma`. The most common cause is the distribution's `nftables.service`, whose configuration usually starts with `flush ruleset`. Restoring the table SHALL NOT depend on the controller:
 
-* The helper keeps the committed ruleset in its preallocated staging buffers.
+* The helper keeps the committed ruleset in its preallocated staging buffers. After a service restart it has one only from the reload (Startup, above) or a newer commit onwards.
 * It subscribes to the `NFNLGRP_NFTABLES` netlink group and receives an event after every ruleset change on the host.
 * After each event it checks `table inet surma`. If the table is missing, or its marker or object counts differ from the committed ruleset, the helper re-applies the ruleset from memory at once, increments `restore_count`, and logs the event.
 * Re-applies are rate-limited to at most one per second, so the helper and another tool cannot fight at full speed. The count and the logs make such a conflict visible.
@@ -2167,6 +2227,9 @@ invalid set names and rule labels
 unknown format version or required feature bit
 wrong host ID
 generation not greater than the active one
+equal generation: accepted only as the reload of §42 (nothing committed,
+    table present with the current schema, same generation and digest
+    as its marker)
 invalid or missing signature; unknown signing key
 fewer records than announced at SYNC_COMMIT
 ```
@@ -2208,6 +2271,8 @@ a platform DROP cuts an established connection; a team DROP does not
 table deleted by another tool (nft flush ruleset,
     systemctl restart nftables) → restored from memory
 table altered by another tool → restored, drift reported
+service restart with the table present → reload of the saved ruleset;
+    table then deleted by another tool → restored from memory
 helper schema upgrade → table rebuilt from the saved ruleset
 kernel error during commit
 ```

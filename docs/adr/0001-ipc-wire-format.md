@@ -2,11 +2,14 @@
 
 - Status: Proposed
 - Date: 2026-09-29
+- Amended: 2026-09-30, recording the user's decisions on the first pass
+  and adding the equal-generation reload (Amendment of 2026-09-30, below)
 - Scope: Milestone 1a, implementation step 2 of
   `docs/linux-agent-security-spec.md` §57 ("IPC parser and state machine,
   with fuzz targets")
 - Spec sections: §16-§19, §21-§24, §41, §43 of
-  `docs/linux-agent-security-spec.md`
+  `docs/linux-agent-security-spec.md`; the amendment also changes §42 and
+  §44
 - Implemented by: `agent/crates/surma-ipc` (new)
 
 ## Context
@@ -60,10 +63,14 @@ The spec sections above now define the wire format completely. In summary:
    record validator (`unexpected_record`, `bad_length`).
 7. **Parser (§24).** Fourteen steps with the status for each, the request-ID
    check moved before the state check, and normative worked examples in
-   hex (E1-E8, X1-X20).
+   hex (E1-E8, X1-X20; the amendment adds E9 and X21-X24).
 8. **Resources (§18).** Two record buffers allocated at initialization and
    swapped on commit; one `Validator` per staging; nothing else allocated
    per message; no IPC rate limit.
+9. **Reload at equal generation (§19, §42; added by the amendment).** A
+   restarted helper accepts the ruleset its table's marker records, with
+   the same generation and digest, while it holds no ruleset, so that it
+   can again restore the table and leave the failsafe.
 
 ### Public API of `surma-ipc`
 
@@ -153,6 +160,7 @@ impl Transport { pub const CLEAN: Transport; }   // all false
 pub struct TableView {
     pub state: TableState,
     pub generation: u64,          // marker generation; ignored when Absent
+    pub digest: [u8; 32],         // marker digest; ignored unless Present
     pub failsafe_active: bool,
 }
 
@@ -269,6 +277,11 @@ Semantics:
 - `committed()` is `None` until a commit succeeds, and afterwards returns
   the last committed ruleset. Staging, aborting, rejecting or failing to
   apply a later ruleset never changes it.
+- A reload at equal generation (§19 generation rule, case d) is an
+  ordinary commit: `commit` is called with the staged ruleset, and on `Ok`
+  the buffers swap, `committed()` becomes `Some` with that generation and
+  digest, and the response is `OK` with `CommitResult`. The machine uses
+  `TableView::digest` only for case d, and only at SYNC_COMMIT.
 - `last_request_id()` is the last consumed request ID (§22).
 - Allocation: `handle` allocates only when a SYNC_BEGIN reaches step 13,
   where it creates one `ruleset::Validator` from `config.limits`. Records
@@ -370,7 +383,9 @@ judgement call open to challenge.
     failsafe. The failsafe itself is a Milestone 1b deliverable
     (ARCHITECTURE.md §23.2); in 1a the helper is built with no failsafe
     policy, so both operations answer `UNSUPPORTED`, and the codes are
-    allocated now so that they never move.
+    allocated now so that they never move. *Approved by the user on
+    2026-09-30, including that a successful SYNC_COMMIT ends the
+    failsafe.*
 25. **Two record buffers, swapped on commit**, rather than one. §42 says
     the helper keeps the committed ruleset "in its preallocated staging
     buffers"; with one buffer, staging a new ruleset would destroy the
@@ -383,7 +398,8 @@ judgement call open to challenge.
 27. **No IPC rate limit.** §40 lists "maximum operation rate" as an
     example of a protocol-level limit. With one peer, one outstanding
     request and bounded work per request, a rate limit removes no
-    capability from a compromised Network Agent (§18).
+    capability from a compromised Network Agent (§18). *Approved by the
+    user on 2026-09-30.*
 28. **Transport details for the later event-loop task**: a non-blocking
     socket; `EAGAIN` on send is a channel failure; a 0 return from
     `recvmsg()` is end of file even if it was an empty message; the
@@ -402,6 +418,156 @@ judgement call open to challenge.
     perform and a second call to report the result. The trait keeps a
     single entry point with no half-finished state between calls, which
     suits fuzzing and makes misuse impossible rather than merely detectable.
+
+Assumptions 32-39 were added by the amendment of 2026-09-30. The user
+approved the equal-generation reload **in principle** on 2026-09-30; the
+exact design below is the architect's, for review.
+
+32. **Case d of the generation rule, exactly.** An equal generation passes
+    only if the table is present with the current schema, this process
+    has committed no ruleset, and the marker's generation and digest both
+    equal the ruleset's. The requirement to hold nothing and the digest
+    comparison came from the user's approval; limiting case d to the
+    current schema, and writing it as a fourth case of condition 2 rather
+    than as a change to condition 1, are choices made here.
+33. **Tentative acceptance at SYNC_BEGIN.** There the digest is unknown, so
+    case d is evaluated without its digest condition. Nothing is applied
+    at SYNC_BEGIN, so a tentative acceptance costs at most one staging.
+34. **The digest is compared at SYNC_COMMIT after `finish` and before the
+    signing key and signature checks**, as part of the generation rule's
+    second evaluation, which already sat in that position. Reasons: the
+    comparison is cheap and a mismatch is refused whatever the signature,
+    so verifying first would spend an Ed25519 verification on a ruleset
+    that is refused anyway; the order changes only which code a ruleset
+    that is wrong in two ways receives; and nothing is applied until the
+    signature has verified, so comparing an unauthenticated digest first
+    admits nothing. The digest is not secret (the Network Agent holds the
+    ruleset, and `GET_STATUS` reports a digest), so the comparison need not
+    be constant time.
+35. **`bad_generation` for every refusal under the rule**, including a
+    digest mismatch. This was a constraint of the task, not a choice; it is
+    recorded so that no one adds a code for it. The rejection codes and
+    their numbers 1-30 are unchanged.
+36. **The marker stores the full 32-byte digest, and `Present` means the
+    whole marker was read.** The spec named "ruleset digest" as a marker
+    field without a length; ARCHITECTURE.md §13.1's example shows eight hex
+    digits. A 32-bit prefix would reduce the comparison to a checksum, so
+    §42 now requires the full value. The kernel accepts rule userdata of up
+    to 256 bytes (`NFT_USERDATA_MAXLEN`, Sources), so it fits. What the
+    helper reports for a table whose marker it cannot read in full is left
+    to the nftables-interface unit, with the one constraint that it is
+    never `Present`.
+37. **The Network Agent re-sends its saved ruleset at every start while the
+    table is present with the current schema**, and sends no
+    STARTUP_COMPLETE if that is rejected (§42 Startup). The Network Agent's
+    side is not part of this unit; this fixes only what it must do for the
+    reload to happen.
+38. **The reload ends the failsafe**, as any successful commit does
+    (assumption 24, approved). It is not special-cased to preserve the
+    marker's failsafe flag. The re-applied policy is the last signed
+    ruleset, which is the fail-static default (ARCHITECTURE.md §8.5), and
+    the Network Agent, which saw `failsafe_active` in `GET_STATUS`, can
+    send FAILSAFE_ENTER again; when it should is the Network Agent's
+    failsafe policy (Milestone 1b).
+39. **The schema-outdated case (b) is unchanged**: an equal generation is
+    accepted there without comparing digests, as the spec said before this
+    ADR. Adding the digest comparison there too would make the rule
+    uniform, but the gap did not need it and the user did not ask for it.
+
+## Amendment of 2026-09-30: reload at equal generation
+
+### Problem
+
+After a service restart with `table inet surma` present, the helper holds
+no ruleset in memory. It cannot restore the table if another tool deletes
+or changes it (§42), and it cannot perform FAILSAFE_LEAVE. The ruleset it
+would need is the one the Network Agent saved, whose generation equals the
+marker's, and the rule of the first pass refused it while the table was
+present.
+
+### Decision
+
+A fourth case is added to condition 2 of the §19 generation rule:
+
+```
+d. the table is present with the current schema, this helper process has
+   committed no ruleset, G equals the generation in its marker, and D
+   equals the digest in its marker.
+```
+
+- At SYNC_BEGIN, where `D` is unknown, case d is evaluated without its
+  last condition (tentative acceptance, assumption 33).
+- At SYNC_COMMIT, after every announced record is staged (`finish`), the
+  whole rule is evaluated again against the table view at that moment,
+  now with `D`, before `unknown_key` and `bad_signature` (assumption 34).
+- Every refusal is `bad_generation` (assumption 35).
+- A reload that passes is an ordinary commit: the backend's `commit`
+  replaces the table in one batch (this is the restore), the buffers swap
+  so `committed()` is `Some`, FAILSAFE_LEAVE and the §42 self-heal from
+  memory work, and the response is `OK` with `CommitResult`.
+
+### Why it stays fail-closed and rollback-proof
+
+- The generation is inside the signed bytes, and `D` is SHA-256 over the
+  domain string and all of them. A ruleset that passes case d and then the
+  signature check is therefore the signed ruleset the marker records
+  (short of a SHA-256 collision): applying it changes no policy and cannot
+  roll anything back.
+- An equal generation with a different digest is refused. The controller
+  never reuses a generation (§42), so this can only be a fault, and the
+  helper does not guess which of the two is right.
+- Case d requires that this process has committed nothing. Once a ruleset
+  is committed, condition 1 requires a greater generation, so an equal
+  generation is refused whatever the table shows (X15, X22).
+- Case d requires a present table with the current schema. An absent
+  table falls under case a and a schema-outdated one under case b, both
+  unchanged.
+
+### Threat cases
+
+- **A compromised Network Agent replays the same signed ruleset.** At
+  most one replay per process succeeds; after it, condition 1 refuses the
+  generation. Failed attempts (`APPLY_FAILED`, or refusals) change
+  nothing and may be repeated, bounded only by the absence of an IPC rate
+  limit (assumption 27), each costing one staging. The one success
+  re-creates the table with identical policy: rule counters restart from
+  zero, a kernel ruleset-change event is emitted, and the failsafe ends if
+  it was active. Ending the failsafe is no new capability: the same agent
+  can send FAILSAFE_LEAVE whenever the helper holds a ruleset, and it
+  alone decides when the failsafe is entered. Restarting the service to
+  get another replay needs the agent to exit, which it could already do
+  to deny service, and `RestartSec=5s` (§4) spaces restarts.
+- **The table changes between SYNC_BEGIN and SYNC_COMMIT.** Within one
+  message the view cannot change, because the helper is single-threaded
+  and handles netlink events between messages (§53). Between messages it
+  can, and the rule is evaluated again at SYNC_COMMIT against the view at
+  that moment: a marker that now shows another generation is refused
+  (X24); a table that is now absent falls under case a and is accepted,
+  exactly like a restore at boot.
+- **A schema-outdated table.** Case d does not apply; case b, unchanged,
+  accepts `G >= marker generation` (assumption 39).
+- **The helper already holds a committed ruleset.** An equal generation
+  is refused by condition 1, whether the table is present (X15) or absent
+  (X22).
+- **A forged marker.** Any process with `CAP_NET_ADMIN` can write a
+  `table inet surma` with any marker. Case d then admits only a correctly
+  signed ruleset for this host with the forged generation and digest, and
+  a process that can forge the table already controls the host's
+  firewall. The marker was unauthenticated before this amendment too
+  (cases b and c trust its generation).
+- **Residual window, not introduced here.** Between a restart and a
+  successful reload, if another tool deletes the table, case a accepts
+  any correctly signed ruleset for this host, including an older one.
+  This window existed before the amendment, and the reload shortens it
+  by giving the helper a committed ruleset early. Closing it would need
+  the helper to remember the marker it saw at startup; see Consequences.
+
+### Public API change
+
+One field is added to `TableView`: `pub digest: [u8; 32]`, the marker's
+digest, ignored unless `state` is `Present`. Nothing else in the public
+API changes: no new type, function, trait method, status or rejection
+code. Every test fixture that builds a `TableView` must set the field.
 
 ## Tightened sentences
 
@@ -449,12 +615,55 @@ section named.
   allocation, pending operations and rate); no earlier sentence in them
   changed.
 
+Changed by the amendment of 2026-09-30. Sentences written by the first pass
+of this ADR are marked "(first pass)"; the others were in the spec before
+this ADR.
+
+- §19 Validation, the `generation` bullet (first pass): a third exception
+  added (reload after a service restart); "Neither exception applies"
+  became "None of the exceptions applies".
+- §19 Order of checks, SYNC_COMMIT row "the generation rule again, against
+  the table as it is at this moment" (first pass): now ends "now with the
+  digest".
+- §19, the generation rule (first pass): "A ruleset with generation `G`"
+  became "with generation `G` and digest `D` (...)"; the three cases of
+  condition 2 are lettered a-c, unchanged in content, and case d added.
+  Three paragraphs added after the existing paragraph on condition 1 (when
+  `D` is evaluated, `bad_generation` for every refusal, why case d is
+  safe); that paragraph is unchanged.
+- §19 Startup and failsafe, the bullet "A successful `SYNC_COMMIT` ...
+  ends the failsafe" (first pass): a sentence added saying this includes
+  the reload.
+- §24 Worked examples, the preamble of the rejected messages (first
+  pass): the table view now also names the marker digest (the digest from
+  E7). X15's explanation (first pass): now says it fails condition 1 and
+  why case d does not apply; its bytes are unchanged. E9 and X21-X24
+  added; E1-E8 and X1-X20 keep their numbers and bytes.
+- §42 Table marker: a paragraph added requiring the full 32-byte digest
+  and a fully read marker for a present table. The earlier sentences are
+  unchanged.
+- §42 Startup: the diagram's last branch "nothing restorable, or the
+  restore was rejected" is no longer the last (its `└─` became `├─`), and
+  a branch for the present table added; a paragraph "Reload." added.
+- §42 Generations, "The helper SHALL reject a ruleset whose generation is
+  not greater than the active one, except when restoring: the table is
+  absent, or its schema is outdated and the generation is equal.": the
+  reload added as a third exception, followed by "None of these
+  exceptions applies once the helper process has committed a ruleset; the
+  exact rule is in §19."
+- §42 Changes by other tools, "The helper keeps the committed ruleset in
+  its preallocated staging buffers.": kept, with a sentence added on when
+  a restarted helper has one.
+- §44 IPC tests and nftables tests: one entry added to each.
+
 ## Consequences
 
 - An implementer can write the parser, and a test author the tests, from
   the spec alone. The worked examples in §24 are normative.
 - `surma-ipc` depends only on `surma-ruleset`. It adds no external
-  dependency.
+  dependency. On 2026-09-30 the user approved the manifest and lock
+  change this needs: one `members` entry in `agent/Cargo.toml`, and in
+  `agent/Cargo.lock` only the new `surma-ipc` package entry.
 - The two record buffers double the helper's ruleset memory.
 - The Network Agent's side of the protocol (request encoder, response
   checks) is specified (§17) but not part of this unit.
@@ -462,6 +671,21 @@ section named.
   pinned nightly toolchain and `cargo-fuzz` are approved (`CLAUDE.md`,
   Disabled CI coverage). Until then a deterministic robustness test,
   without dependencies, exercises `Machine::handle` with generated input.
+  On 2026-09-30 the user approved adding the fuzz targets as a separate
+  task, to be done before Milestone 1a ships, with a pinned nightly
+  toolchain and `cargo-fuzz` whose exact versions and checksums the
+  session will propose first. Neither exists in the repository yet, and
+  nothing in this ADR assumes that they do.
+- After a service restart the helper cannot restore its table or leave the
+  failsafe until the reload succeeds (§42). If the saved ruleset is not
+  the one the marker records, that lasts until the controller sends a
+  newer ruleset.
+- The residual window of the amendment's threat cases (a table deleted
+  after a restart and before the reload admits any correctly signed
+  ruleset for this host) is unchanged. A follow-up could close it by
+  having the helper treat the marker it read at startup as a floor for
+  the rest of the process; that would change the generation rule again
+  and is not part of this ADR.
 
 ## Alternatives considered
 
@@ -491,6 +715,12 @@ section named.
   excess file descriptors are automatically closed in the receiving
   process"; `SCM_CREDENTIALS` is attached only when `SO_PASSCRED` is
   enabled. Used in §16.
+- `include/uapi/linux/netfilter/nf_tables.h`, Linux (mainline, read via
+  https://github.com/torvalds/linux/blob/master/include/uapi/linux/netfilter/nf_tables.h
+  on 2026-09-30; a GitHub mirror, since the kernel.org copy refused the
+  request) — `#define NFT_USERDATA_MAXLEN 256` and
+  "`NFTA_RULE_USERDATA`: user data (NLA_BINARY, NFT_USERDATA_MAXLEN)".
+  Used in assumption 36: a 32-byte digest fits in the marker's userdata.
 - `agent/crates/surma-ruleset/src/lib.rs` (read for the `Validator`'s
   record-order checks, its rejection codes and its allocation at
   construction) and `testdata/ruleset/vectors.txt` (vector `minimal`, used
