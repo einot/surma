@@ -3,13 +3,15 @@
 - Status: Proposed
 - Date: 2026-09-29
 - Amended: 2026-09-30, recording the user's decisions on the first pass
-  and adding the equal-generation reload (Amendment of 2026-09-30, below)
+  and adding the equal-generation reload (Amendment of 2026-09-30, below);
+  2026-10-01, resolving the review and audit findings on the
+  implementation (Amendment of 2026-10-01, below)
 - Scope: Milestone 1a, implementation step 2 of
   `docs/linux-agent-security-spec.md` §57 ("IPC parser and state machine,
   with fuzz targets")
 - Spec sections: §16-§19, §21-§24, §41, §43 of
-  `docs/linux-agent-security-spec.md`; the amendment also changes §42 and
-  §44
+  `docs/linux-agent-security-spec.md`; the amendment of 2026-09-30 also
+  changes §42 and §44, and that of 2026-10-01 also changes §56
 - Implemented by: `agent/crates/surma-ipc` (new)
 
 ## Context
@@ -200,7 +202,16 @@ pub struct RulesetView<'a> {
 pub struct Outcome {
     pub len: usize,               // bytes of the response buffer to send
     pub status: StatusCode,       // equals byte 30 of the response
-    pub heartbeat: bool,          // the message passed §24 steps 1-9
+    pub heartbeat: bool,          // the message passed §24 steps 1-9 and a
+                                  // session exists after it was handled (§41)
+}
+
+/// The capacity of one record buffer (§18): how many records of each kind
+/// it can hold without reallocating.
+pub struct Capacity {
+    pub sets: usize,
+    pub elements: usize,
+    pub rules: usize,
 }
 
 /// Trusted configuration read at bootstrap (§9). Clone + Debug.
@@ -218,13 +229,21 @@ The interface the helper implements (object-safe):
 pub trait Backend {
     /// Current view of the table. No side effect the machine relies on;
     /// may be called any number of times while a message is handled.
+    /// It reflects every batch the kernel has accepted (§19, §42).
     fn table(&mut self) -> TableView;
-    /// Apply a verified ruleset as one atomic batch (§42).
+    /// Apply a verified ruleset as one atomic batch (§42). On `Ok`, the
+    /// batch wrote the marker with the failsafe inactive, so `table()`
+    /// reports `failsafe_active == false` from then on. On `Err`, nothing
+    /// changed and `table()` reports what it reported before.
     fn commit(&mut self, ruleset: &RulesetView<'_>) -> Result<(), ApplyError>;
     /// STARTUP_COMPLETE was accepted (§4, §19).
     fn startup_complete(&mut self, reason: StartupReason);
+    /// Apply the failsafe policy (§19). On `Ok`, `table()` reports
+    /// `failsafe_active == true` from then on; on `Err`, nothing changed.
     fn failsafe_enter(&mut self) -> Result<(), ApplyError>;
-    /// Re-apply `committed` in place of the failsafe policy.
+    /// Re-apply `committed` in place of the failsafe policy. On `Ok`,
+    /// `table()` reports `failsafe_active == false` from then on; on `Err`,
+    /// nothing changed.
     fn failsafe_leave(&mut self, committed: &RulesetView<'_>) -> Result<(), ApplyError>;
     fn status(&mut self) -> Status;
 }
@@ -246,6 +265,7 @@ impl Machine {
     pub fn state(&self) -> State;
     pub fn last_request_id(&self) -> u64;
     pub fn committed(&self) -> Option<RulesetView<'_>>;
+    pub fn record_capacity(&self) -> [Capacity; 2];
 }
 ```
 
@@ -283,9 +303,28 @@ Semantics:
   digest, and the response is `OK` with `CommitResult`. The machine uses
   `TableView::digest` only for case d, and only at SYNC_COMMIT.
 - `last_request_id()` is the last consumed request ID (§22).
+- `Outcome::heartbeat` is `true` exactly when the message passed §24 steps
+  1-9 and `state()` is not `NoSession` once `handle` returns (§24, §41).
+  So in `NoSession` only an accepted HELLO gives `true`; a message that
+  passes steps 1-9 there and is rejected (BAD_STATE, BAD_LENGTH,
+  BAD_PAYLOAD) consumes its request ID but gives `false`. From the
+  accepted HELLO on, `heartbeat` is `true` exactly for the messages that
+  passed steps 1-9.
+- The failsafe. The machine keeps no failsafe flag of its own: FAILSAFE_LEAVE
+  reads `TableView::failsafe_active`, and the `Backend` contract above
+  makes that view follow every accepted batch. In particular a successful
+  SYNC_COMMIT, including a reload, ends the failsafe only because `commit`
+  returning `Ok` obliges `table()` to report it inactive (§19).
 - Allocation: `handle` allocates only when a SYNC_BEGIN reaches step 13,
   where it creates one `ruleset::Validator` from `config.limits`. Records
   are pushed into the preallocated buffers, which never grow.
+- `record_capacity()` returns the capacities of the two record buffers, in
+  no particular order. From `Machine::new` on, every component of each is
+  at least the corresponding limit in `config.limits` (`max_sets`,
+  `max_set_elements`, `max_rules`), and the two returned values, compared
+  as an unordered pair, never change for the life of the `Machine`,
+  whatever is staged, committed, aborted or rejected. It exists so that the §18 rule that the buffers are sized
+  once and never grow can be tested without a counting allocator.
 - Constant time: the session ID comparison is branch-free over all 16
   bytes (§21). This is best effort: without an external crate, Rust gives
   no guarantee that the optimizer keeps it branch-free.
@@ -407,8 +446,9 @@ judgement call open to challenge.
     to the implementation, since the kernel closes descriptors that do
     not fit.
 29. **Heartbeat restart points (§41)**: the helper restarts its timer after
-    sending the response to a message that passed steps 1-9, and the
-    Network Agent measures only its outstanding request. The values of
+    sending the response to a message that passed steps 1-9 (since the
+    amendment of 2026-10-01, only while a session exists; assumption 40),
+    and the Network Agent measures only its outstanding request. The values of
     `HEARTBEAT_INTERVAL` and `HEARTBEAT_TIMEOUT` are not decided here; they
     remain examples in §41 until measured.
 30. **No terminal state.** Request-ID exhaustion behaves like one (every
@@ -473,6 +513,54 @@ exact design below is the architect's, for review.
     accepted there without comparing digests, as the spec said before this
     ADR. Adding the digest comparison there too would make the rule
     uniform, but the gap did not need it and the user did not ask for it.
+
+Assumptions 40-43 were added by the amendment of 2026-10-01. Each is the
+architect's judgement call; none was decided by the user.
+
+40. **Before a session exists, only the accepted HELLO restarts the
+    helper's heartbeat timer.** §41 said that a peer that never sends HELLO
+    is treated as dead, while its exact rule (and the implementation)
+    restarted the timer for any message that passed steps 1-9, including a
+    zero-session message before HELLO that is answered BAD_STATE. The
+    implementation changes, not the sentence, because (a) it is the
+    fail-closed reading: a peer that keeps the helper alive without ever
+    establishing a session is not the Network Agent this protocol
+    describes, which sends HELLO first (§42 Startup); (b) §24 already
+    justified the restart by the peer being "in the session", and before
+    HELLO there is no session. Request-ID consumption is unchanged: such a
+    message still consumes its ID (§22), so consumption and heartbeat now
+    differ before HELLO, and only there. Consequence assumed: the Network
+    Agent must send an accepted HELLO within `HEARTBEAT_TIMEOUT` of the
+    helper entering its IPC loop; a rejected HELLO followed by a valid one
+    is fine if both fall in that time.
+41. **The failsafe obligation lives on `Backend`, not in the machine.** The
+    machine already read the failsafe from `TableView`, and the spec
+    already said that the marker records it, but nothing required the view
+    to follow a successful commit. The alternative, a flag kept in the
+    machine, was rejected: after a restart the marker is the only record of
+    the failsafe, so the machine would need the table anyway, and two
+    records could disagree. The contract is stated for `commit`,
+    `failsafe_enter` and `failsafe_leave`, on both `Ok` and `Err`.
+42. **`Machine::record_capacity` is public API added for testability.** A
+    counting `#[global_allocator]` would test the §18 allocation rule
+    directly, but implementing `GlobalAlloc` needs `unsafe impl`, and the
+    workspace's `unsafe_code = "forbid"` applies to every target of
+    `surma-ipc`, including its integration tests; `forbid` cannot be
+    lifted in a file. Whether to add such a test elsewhere is left to the
+    user. The accessor catches a wrong `RecordSet` capacity and any growth
+    of the two buffers; it does not catch a stray allocation elsewhere in
+    `handle`, which remains a matter for review. The order of the returned
+    pair is unspecified so that a commit's swap does not show through.
+43. **The maximum-size test of §44 stages but does not commit at the
+    limits.** The test cannot sign a generated ruleset: the signing seed
+    is public (`testdata/ruleset/vectors.txt` header) but signing in Rust
+    would need `ed25519-dalek` as a dev-dependency of `surma-ipc`, which
+    has not been approved, and a maximum-size vector in `vectors.txt`
+    would be about 3.7 MB of hex. Staging a maximum-size ruleset into each
+    of the two buffers (before and after a commit of `minimal`, which swaps
+    them), with SYNC_COMMIT then answered `bad_signature`, exercises both
+    buffers at full capacity and the digest over the whole encoding. A
+    successful commit at the limits is left to the nftables tests of §44.
 
 ## Amendment of 2026-09-30: reload at equal generation
 
@@ -569,6 +657,56 @@ digest, ignored unless `state` is `Present`. Nothing else in the public
 API changes: no new type, function, trait method, status or rejection
 code. Every test fixture that builds a `TableView` must set the field.
 
+## Amendment of 2026-10-01: review and audit findings
+
+The `reviewer` and the `senior-security-auditor` examined the
+implementation (`agent/crates/surma-ipc`, branch `feat/ipc-wire-format`
+at 9643477) and reported five findings, all low. This records how each is
+resolved. The finding texts are as relayed by the session; the architect
+did not read the original reports.
+
+- **R1, the order of the SYNC_BEGIN checks is untested.** The order was
+  already fixed (§19 Order of checks; assumption 21). Resolved by tests
+  only: a wrong host ID together with a refused generation is
+  `bad_host_id`, and a wrong host ID together with a §20 header failure is
+  the §20 code. No document changes.
+- **R2, the §18 allocation rule and the §44 maximum-size test have no
+  test.** Resolved in part: `Machine::record_capacity` is added
+  (assumption 42), and a test stages a ruleset at exactly the default
+  limits into each buffer (assumption 43). A counting-allocator test is
+  not possible in `surma-ipc` under the workspace lints; whether to add one
+  elsewhere is the user's decision.
+- **R3, the machine relies on the backend to end the failsafe at a
+  commit, and nothing says so.** Resolved by making the obligation part of
+  the `Backend` contract (Public API, Semantics; assumption 41) and by a
+  sentence in §19 Startup and failsafe. The machine does not change. The
+  test fixture must model the obligation, and the test that relied on a
+  backend breaking it changes.
+- **S1, §41 and its exact rule disagree on a peer that never sends HELLO.**
+  Resolved for the sentence, by changing the exact rule and the
+  implementation (assumption 40): before a session exists, only the HELLO
+  that establishes it restarts the timer. §24 and §41 are reworded; no
+  worked example changes its bytes, and the preamble of the rejected
+  messages now says that "Consumed" covers the heartbeat only because a
+  session exists in every example.
+- **S2, an older signed ruleset can be installed while the table is
+  absent and nothing is committed.** This is the residual window of the
+  2026-09-30 amendment (Threat cases), and the implementation matches the
+  spec. §56 listed only the boot case; it now also names the case of a
+  table deleted by another tool after a service restart and before the
+  reload. Whether to close the restart case, by keeping the marker read at
+  startup as a generation floor, is the user's decision and is not part of
+  this amendment; nothing in the generation rule changes.
+
+### Public API change
+
+Added: the type `Capacity` and `Machine::record_capacity`. Changed in
+meaning: `Outcome::heartbeat`, which is now `false` for a message handled
+in `NoSession` that does not establish a session. Documented: the
+`Backend` obligations on `table()` after `commit`, `failsafe_enter` and
+`failsafe_leave`. Nothing else changes: no status, rejection code, wire
+byte or worked example.
+
 ## Tightened sentences
 
 Each sentence below was in the spec before this ADR. The new text is in the
@@ -656,6 +794,32 @@ this ADR.
   a restarted helper has one.
 - §44 IPC tests and nftables tests: one entry added to each.
 
+Changed by the amendment of 2026-10-01. Every sentence below was written by
+an earlier pass of this ADR ("(first pass)" or "(2026-09-30)") or was in
+the spec before it ("(original)").
+
+- §19 Startup and failsafe (first pass): a bullet added after the one on
+  SYNC_COMMIT ending the failsafe, saying that the failsafe is read from
+  the table view and that the view follows every accepted batch.
+- §24 Checks and statuses, "A message that passes steps 1-9 shows that the
+  Network Agent is alive and in the session. Once the helper has sent the
+  response to such a message, whatever its status, it restarts its
+  heartbeat timer (§41)." (first pass): now restarts it only if a session
+  exists at that point, with the pre-HELLO case spelled out.
+- §24 Worked examples, the preamble's "Consumed" sentence (first pass):
+  split into request ID and heartbeat, noting that they coincide because a
+  session exists in every example.
+- §41, the helper bullet, "It restarts each time ... whatever the rest of
+  the checks decided. Nothing else restarts it: a peer that sends only
+  malformed messages, or never sends `HELLO`, is treated as dead."
+  (first pass): restarts now need a session to exist once the message has
+  been handled; "never sends `HELLO`" became "does not establish a session
+  within `HEARTBEAT_TIMEOUT` of the helper entering its IPC loop"; a
+  sentence added that the Network Agent sends HELLO first.
+- §56, "at boot, while the table is absent, restore an older ruleset
+  signed for this host;" (original): now covers the helper process having
+  committed nothing yet, and names the restart case beside the boot case.
+
 ## Consequences
 
 - An implementer can write the parser, and a test author the tests, from
@@ -685,7 +849,9 @@ this ADR.
   ruleset for this host) is unchanged. A follow-up could close it by
   having the helper treat the marker it read at startup as a floor for
   the rest of the process; that would change the generation rule again
-  and is not part of this ADR.
+  and is not part of this ADR. The senior security audit of 2026-10-01
+  raised it again (S2); it awaits the user's decision. A floor cannot help
+  at boot, where no marker survives.
 
 ## Alternatives considered
 

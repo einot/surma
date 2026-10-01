@@ -1000,6 +1000,7 @@ Exactly:
 * `FAILSAFE_ENTER` is allowed in IDLE whether or not the failsafe is already active; if it is, the policy is applied again.
 * `FAILSAFE_LEAVE` is allowed in IDLE only while the failsafe is active and this helper process holds a committed ruleset in memory; otherwise it is rejected with `BAD_STATE`.
 * A successful `SYNC_COMMIT` installs the new ruleset's layer chains and so ends the failsafe; the marker records it as inactive. This includes a reload after a service restart (case d of the generation rule, §42), which is also what gives a restarted helper the committed ruleset that `FAILSAFE_LEAVE` needs.
+* Whether the failsafe is active is read from the helper's current view of the table (§42), whose marker records it. The view reflects every batch the kernel has accepted: after a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` it shows the failsafe inactive, and after a successful `FAILSAFE_ENTER` it shows it active.
 * If the kernel refuses either batch, the response is `APPLY_FAILED` and nothing changed.
 
 ### Status
@@ -1388,7 +1389,7 @@ Steps 9 and 10 are in this order so that every message that is in the session an
 
 Nothing is read outside the received bytes. After step 4, the payload is exactly the bytes that follow the header.
 
-A message that passes steps 1-9 shows that the Network Agent is alive and in the session. Once the helper has sent the response to such a message, whatever its status, it restarts its heartbeat timer (§41). No other message restarts it.
+A message that passes steps 1-9 shows that the Network Agent is alive, and, once a session exists, that it is in the session. Once the helper has sent the response to such a message, whatever its status, it restarts its heartbeat timer (§41) if a session exists at that point: for every such message after `HELLO`, and for the `HELLO` that establishes the session. Before a session exists, a message that passes steps 1-9 without establishing one (a `HELLO` rejected at step 11 or 13, or any other operation, which is `BAD_STATE`) consumes its request ID (§22) but does not restart the timer. No other message restarts it.
 
 ### Implementation
 
@@ -1543,7 +1544,7 @@ Request                                   Response
 <E3 payload>                              0400 0a 05 0000
 ```
 
-**Rejected messages.** Unless stated otherwise, each example starts independently from the state after E1-E8: IDLE, session S, last consumed request ID 8, generation 42 committed, and the helper's view of the table present with the current schema, marker generation 42 and the digest from E7. An example that starts "from the state after E1-En" is instead a fresh run of those examples under the common setup, so the table is absent and nothing is committed. "Consumed" says whether the message consumed its request ID and restarts the heartbeat timer (§22, §41); where it is not stated, it is "yes" if the response carries `S` and "no" otherwise.
+**Rejected messages.** Unless stated otherwise, each example starts independently from the state after E1-E8: IDLE, session S, last consumed request ID 8, generation 42 committed, and the helper's view of the table present with the current schema, marker generation 42 and the digest from E7. An example that starts "from the state after E1-En" is instead a fresh run of those examples under the common setup, so the table is absent and nothing is committed. "Consumed" says whether the message consumed its request ID (§22) and whether it restarts the heartbeat timer (§41); a session exists in every example below, so the two coincide. Where it is not stated, it is "yes" if the response carries `S` and "no" otherwise.
 
 ```
 X1   BAD_MESSAGE, TOO_SHORT. Consumed: no.
@@ -2085,7 +2086,7 @@ Failure is detected in three ways:
 
 * **Death.** If one process exits, its end of the socketpair closes, and the survivor sees EOF or `ECONNRESET` immediately. The Network Agent also sets `PR_SET_PDEATHSIG` and checks `getppid()` afterwards (§9).
 * **Hang of either process.** The Network Agent sends `PING` every `HEARTBEAT_INTERVAL` (e.g. 1 s), and the helper answers `PONG`. If either side hears nothing from the other for `HEARTBEAT_TIMEOUT` (e.g. 5 s), measured on the monotonic clock, it treats the peer as dead. Any valid message resets the timer, not just `PING` and `PONG`. Exactly:
-  * The helper's timer starts when it enters its IPC loop. It restarts each time the helper has sent the response to a message that passed checks 1-9 of §24 (framing, version, operation, flags, session and a fresh request ID), whatever the rest of the checks decided. Nothing else restarts it: a peer that sends only malformed messages, or never sends `HELLO`, is treated as dead. Because the timer restarts after the response has been sent, the time the helper spends carrying out a request, such as a commit, does not count against the peer.
+  * The helper's timer starts when it enters its IPC loop. It restarts each time the helper has sent the response to a message that passed checks 1-9 of §24 (framing, version, operation, flags, session and a fresh request ID), whatever the rest of the checks decided, provided that a session exists once the message has been handled. Before a session exists, therefore, only the `HELLO` that establishes it restarts the timer; any other message that passes checks 1-9 before then consumes its request ID (§22) but does not restart the timer. Nothing else restarts it: a peer that sends only malformed messages, or does not establish a session within `HEARTBEAT_TIMEOUT` of the helper entering its IPC loop, is treated as dead. The Network Agent sends `HELLO` as its first request (§42 Startup). Because the timer restarts after the response has been sent, the time the helper spends carrying out a request, such as a commit, does not count against the peer.
   * The Network Agent sends `PING` whenever it has sent no request for `HEARTBEAT_INTERVAL`. It treats the helper as dead if its outstanding request has not been answered within `HEARTBEAT_TIMEOUT`. Any response that passes its response checks (§17) counts, whatever its status.
 * **Hang of the helper.** A stuck helper cannot notice that the agent has gone. The helper feeds the systemd watchdog only while the heartbeat is healthy, so systemd restarts the unit (§4).
 
@@ -2696,7 +2697,7 @@ Within `table inet surma`, the attacker can:
 * withhold updates, leaving the current ruleset in place;
 * enter the local failsafe policy;
 * report false status to the controller;
-* at boot, while the table is absent, restore an older ruleset signed for this host;
+* while the table is absent and the helper process has committed no ruleset yet, restore an older ruleset signed for this host (§19, generation rule case a): at boot, or after a service restart if another tool deleted the table before the reload (§42);
 * change `/var/lib/surma/host-id`, which the service user can write, so that after the next restart the helper accepts rulesets signed for a different host.
 
 Every ruleset the attacker can install was signed by the controller. The attacker can also use whatever the Network Agent itself can do: outbound connections allowed by `IPAddressAllow=`, and files in `/var/lib/surma`.
