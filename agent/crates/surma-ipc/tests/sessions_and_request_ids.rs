@@ -1,6 +1,9 @@
 //! Sessions (spec §21, "Rules"), request IDs (§22, "Rules") and the
 //! parser steps 8 and 9 of §24, including the HELLO payload checks of §19
-//! and the BAD_PAYLOAD reasons of §17.
+//! and the BAD_PAYLOAD reasons of §17. Also the heartbeat before a session
+//! exists (§24 "Checks and statuses", §41; ADR 0001 assumption 40): a message
+//! that passes steps 1-9 in NO_SESSION consumes its request ID but restarts
+//! the helper's timer only if it is the HELLO that establishes the session.
 
 #![allow(
     clippy::unwrap_used,
@@ -55,7 +58,10 @@ fn before_hello_a_non_hello_request_with_zero_session_is_bad_state() {
         let r = rig.send(&msg(op, ZERO16, 1, &sample_payload(op)));
         r.expect(op | 0x80, ZERO16, 1, ST_BAD_STATE, 0, 0);
         assert_eq!(r.status, StatusCode::BadState);
-        assert!(r.heartbeat, "op {op:#x} passed steps 1-9");
+        // The message passed steps 1-9, but no session exists once it has been
+        // handled, so it does not restart the helper's timer (§24, §41, ADR
+        // 0001 assumption 40). Its request ID is consumed all the same (§22).
+        assert!(!r.heartbeat, "op {op:#x}: no session, no heartbeat");
         assert_eq!(rig.m.state(), State::NoSession);
         assert_eq!(rig.m.last_request_id(), 1, "the ID is consumed");
         assert_eq!(rig.b.mutating_calls(), 0);
@@ -121,9 +127,11 @@ fn hello_payload_errors_consume_the_id_and_stay_in_no_session() {
     for (label, req, status, reason) in bad_hellos() {
         let mut rig = Rig::new();
         let r = rig.send(&req);
-        // The message passed step 8, but no session exists: zero session.
+        // The message passed step 8, but no session exists: zero session. A
+        // HELLO that is rejected does not establish one, so it consumes its
+        // ID but does not restart the heartbeat timer (§24, §41).
         r.expect(0x81, ZERO16, 1, status, reason, 0);
-        assert!(r.heartbeat, "{label}");
+        assert!(!r.heartbeat, "{label}");
         assert_eq!(rig.m.state(), State::NoSession, "{label}");
         assert_eq!(rig.m.last_request_id(), 1, "{label}: ID consumed");
 
@@ -150,10 +158,63 @@ fn a_rejected_hello_does_not_use_up_the_one_allowed_hello() {
         req[20..28].copy_from_slice(&u64::try_from(i + 1).unwrap().to_le_bytes());
         let r = rig.send(&req);
         assert!(!r.is_ok());
+        assert!(!r.heartbeat, "a rejected HELLO restarts nothing");
         assert_eq!(rig.m.state(), State::NoSession);
     }
     let r = rig.send(&hello_msg(100));
     assert!(r.is_ok());
+    assert!(r.heartbeat, "the HELLO that establishes the session does");
+    assert_eq!(rig.m.state(), State::Idle);
+}
+
+#[test]
+fn before_a_session_exists_only_the_accepted_hello_restarts_the_heartbeat() {
+    // §24 "Checks and statuses" and §41 (helper bullet); ADR 0001 assumption
+    // 40: `Outcome::heartbeat` is true iff the message passed steps 1-9 and a
+    // session exists once `handle` has returned. Request-ID consumption (§22)
+    // is unaffected, so before HELLO the two differ.
+    let mut rig = Rig::new();
+
+    // 1. A PING with the zero session passes steps 1-9 and is BAD_STATE.
+    let r = rig.send(&msg(OP_PING, ZERO16, 1, &[]));
+    r.expect(0x82, ZERO16, 1, ST_BAD_STATE, 0, 0);
+    assert_eq!(r.status, StatusCode::BadState);
+    assert!(!r.heartbeat, "1: BAD_STATE before HELLO");
+    assert_eq!(rig.m.last_request_id(), 1, "1: consumed");
+    assert_eq!(rig.m.state(), State::NoSession);
+
+    // 2. A HELLO with protocol_version 2 is BAD_PAYLOAD (reason 1).
+    let r = rig.send(&msg(OP_HELLO, ZERO16, 2, &hello_payload(2, SESSION)));
+    r.expect(0x81, ZERO16, 2, ST_BAD_PAYLOAD, 1, 0);
+    assert_eq!(r.status, StatusCode::BadPayload);
+    assert!(!r.heartbeat, "2: rejected HELLO");
+    assert_eq!(rig.m.last_request_id(), 2, "2: consumed");
+    assert_eq!(rig.m.state(), State::NoSession);
+
+    // 3. A HELLO with payload_len 17 is BAD_LENGTH.
+    let short = hello_payload(1, SESSION);
+    let r = rig.send(&msg(OP_HELLO, ZERO16, 3, &short[..17]));
+    r.expect(0x81, ZERO16, 3, ST_BAD_LENGTH, 0, 0);
+    assert_eq!(r.status, StatusCode::BadLength);
+    assert!(!r.heartbeat, "3: HELLO with payload_len 17");
+    assert_eq!(rig.m.last_request_id(), 3, "3: consumed");
+    assert_eq!(rig.m.state(), State::NoSession);
+
+    // 4. A valid HELLO establishes the session and restarts the timer.
+    let r = rig.send(&hello_msg(4));
+    assert_eq!(hx(&r.raw), hx(&ok_resp(OP_HELLO, 4)));
+    assert_eq!(r.status, StatusCode::Ok);
+    assert!(r.heartbeat, "4: the accepted HELLO");
+    assert_eq!(rig.m.last_request_id(), 4);
+    assert_eq!(rig.m.state(), State::Idle);
+
+    // 5. From the accepted HELLO on, every message that passes steps 1-9
+    // restarts the timer, whatever its status: SYNC_ABORT in IDLE is BAD_STATE.
+    let r = rig.send(&rq(OP_SYNC_ABORT, 5, &[]));
+    r.expect(0x95, SESSION, 5, ST_BAD_STATE, 0, 0);
+    assert_eq!(r.status, StatusCode::BadState);
+    assert!(r.heartbeat, "5: BAD_STATE inside the session");
+    assert_eq!(rig.m.last_request_id(), 5, "5: consumed");
     assert_eq!(rig.m.state(), State::Idle);
 }
 

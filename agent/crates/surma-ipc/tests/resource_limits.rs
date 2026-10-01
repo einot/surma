@@ -11,6 +11,13 @@
 //! passed, and that the digest over the whole encoding was reached. The same
 //! is done before and after a commit of `minimal`, which swaps the two record
 //! buffers (§18), so that both are exercised at full capacity.
+//!
+//! `Machine::record_capacity` (ADR 0001, Public API and assumption 42) makes
+//! the §18 rule that the two record buffers are sized once and never grow
+//! testable without a counting allocator: every component of each capacity is
+//! at least the configured limit from `Machine::new` on, and the pair, compared
+//! as an unordered pair, never changes whatever is staged, committed, aborted or
+//! rejected. It does not catch a stray allocation elsewhere in `handle`.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,7 +30,8 @@
 mod common;
 
 use common::*;
-use surma_ipc::{State, StatusCode};
+use surma_ipc::ruleset::Limits;
+use surma_ipc::{Capacity, State, StatusCode};
 
 const SETS: usize = 1024;
 const ELEMENTS_PER_SET: usize = 64;
@@ -136,6 +144,35 @@ fn over_the_limits_is_limit_exceeded(rig: &mut Rig) {
     }
 }
 
+/// Every component of `c` is at least the given limits (ADR 0001
+/// `record_capacity`: "at least the corresponding limit in `config.limits`").
+fn assert_at_least(c: &Capacity, sets: usize, elements: usize, rules: usize, label: &str) {
+    assert!(c.sets >= sets, "{label}: sets {} < {sets}", c.sets);
+    assert!(
+        c.elements >= elements,
+        "{label}: elements {} < {elements}",
+        c.elements
+    );
+    assert!(c.rules >= rules, "{label}: rules {} < {rules}", c.rules);
+}
+
+/// `now` equals `before` as an unordered pair: the order of the two buffers is
+/// unspecified, so that a commit's swap does not show through (ADR 0001
+/// assumption 42).
+fn assert_same_pair(now: &[Capacity; 2], before: &[Capacity; 2], label: &str) {
+    let same = (now[0] == before[0] && now[1] == before[1])
+        || (now[0] == before[1] && now[1] == before[0]);
+    assert!(
+        same,
+        "{label}: record_capacity changed from {before:?} to {now:?}"
+    );
+}
+
+/// The pair of `rig`'s machine is the snapshot taken at construction.
+fn capacity_unchanged(rig: &Rig, snapshot: &[Capacity; 2], label: &str) {
+    assert_same_pair(&rig.m.record_capacity(), snapshot, label);
+}
+
 #[test]
 fn the_maximum_ruleset_is_built_with_the_limits_as_counts() {
     let bytes = max_ruleset(1);
@@ -153,12 +190,23 @@ fn a_ruleset_at_the_limits_stages_in_both_buffers_and_fails_only_at_the_signatur
     let max_1 = max_ruleset(1);
     let max_43 = with_generation(&max_1, 43);
     let minimal = snap_of_vector(vector("minimal"));
-    let mut rig = Rig::idle();
+    // The capacity snapshot is taken right after `Machine::new`, before HELLO
+    // (ADR 0001 assumption 42; spec §18): the two buffers are sized once, at
+    // the default limits, and never grow, so the pair never changes below.
+    let mut rig = Rig::new();
+    let snapshot = rig.m.record_capacity();
+    for c in &snapshot {
+        assert_at_least(c, SETS, ELEMENTS, RULES, "after Machine::new");
+    }
+    rig.ok_hello();
+    capacity_unchanged(&rig, &snapshot, "after HELLO");
 
     // 1. Generation 1, table absent, nothing committed: every record is OK
     // and only the signature fails.
     stage_in_full(&mut rig, &max_1, "first staging");
+    capacity_unchanged(&rig, &snapshot, "first staging");
     commit_is_bad_signature(&mut rig, "first commit");
+    capacity_unchanged(&rig, &snapshot, "first commit (bad_signature)");
     assert!(rig.m.committed().is_none());
     assert!(rig.b.commits.is_empty());
 
@@ -167,11 +215,13 @@ fn a_ruleset_at_the_limits_stages_in_both_buffers_and_fails_only_at_the_signatur
     assert!(r.is_ok(), "commit of minimal: {r:?}");
     assert_eq!(rig.b.commits.len(), 1);
     assert_eq!(rig.committed_snap().as_ref(), Some(&minimal));
+    capacity_unchanged(&rig, &snapshot, "commit of minimal");
 
     // 3. Generation 43 passes the generation rule after `minimal`. Every
     // record is OK once more, and a record past the announced count is
     // unexpected_record (30) and discards the staged ruleset.
     stage_in_full(&mut rig, &max_43, "second staging");
+    capacity_unchanged(&rig, &snapshot, "second staging");
     let mut extra = min_rule().to_vec();
     extra[0..4].copy_from_slice(&4096u32.to_le_bytes());
     let r = rig.op(OP_SYNC_RULE, &extra);
@@ -179,15 +229,115 @@ fn a_ruleset_at_the_limits_stages_in_both_buffers_and_fails_only_at_the_signatur
     r.expect_rejected(OP_SYNC_RULE, id, REJ_UNEXPECTED_RECORD);
     assert!(r.heartbeat);
     assert_eq!(rig.m.state(), State::Idle);
+    capacity_unchanged(&rig, &snapshot, "unexpected_record");
 
     stage_in_full(&mut rig, &max_43, "third staging");
+    capacity_unchanged(&rig, &snapshot, "third staging");
     commit_is_bad_signature(&mut rig, "second commit");
+    capacity_unchanged(&rig, &snapshot, "second commit (bad_signature)");
     assert_eq!(rig.committed_snap().as_ref(), Some(&minimal));
     assert_eq!(rig.b.commits.len(), 1, "only minimal was ever applied");
 
     // 4. One over each limit is refused at SYNC_BEGIN.
     over_the_limits_is_limit_exceeded(&mut rig);
+    capacity_unchanged(&rig, &snapshot, "over the limits");
     assert_eq!(rig.committed_snap().as_ref(), Some(&minimal));
+
+    // 5. A staged ruleset at the limits is dropped by SYNC_ABORT, and a
+    // SYNC_ABORT with nothing staged is BAD_STATE.
+    stage_in_full(&mut rig, &max_43, "fourth staging");
+    let r = rig.op(OP_SYNC_ABORT, &[]);
+    assert!(r.is_ok(), "SYNC_ABORT: {r:?}");
+    assert_eq!(rig.m.state(), State::Idle);
+    capacity_unchanged(&rig, &snapshot, "SYNC_ABORT");
+    let r = rig.op(OP_SYNC_ABORT, &[]);
+    assert_eq!(r.status, StatusCode::BadState);
+    capacity_unchanged(&rig, &snapshot, "extra SYNC_ABORT");
+    assert_eq!(rig.committed_snap().as_ref(), Some(&minimal));
+}
+
+#[test]
+fn record_capacity_is_at_least_the_default_limits_right_after_construction() {
+    // ADR 0001 `record_capacity`: from `Machine::new` on, every component of
+    // each of the two capacities is at least the limit in `config.limits`
+    // (spec §18, §20: 1024 sets, 65536 elements, 4096 rules).
+    let rig = Rig::new();
+    let pair = rig.m.record_capacity();
+    for (i, c) in pair.iter().enumerate() {
+        assert_at_least(c, 1024, 65536, 4096, &format!("buffer {i}"));
+    }
+}
+
+#[test]
+fn record_capacity_with_small_limits_is_at_least_the_limits_and_never_changes() {
+    let mut rig = Rig::with(config_small());
+    let snapshot = rig.m.record_capacity();
+    for (i, c) in snapshot.iter().enumerate() {
+        assert_at_least(c, 8, 16, 8, &format!("buffer {i}"));
+    }
+    rig.ok_hello();
+    capacity_unchanged(&rig, &snapshot, "after HELLO");
+
+    // A commit of `minimal` swaps the buffers.
+    let r = rig.full(min_bytes(), min_sig());
+    assert!(r.is_ok(), "commit of minimal: {r:?}");
+    capacity_unchanged(&rig, &snapshot, "commit of minimal");
+
+    // A rejection at SYNC_BEGIN: `minimal` again is not newer than the
+    // committed generation 42 (bad_generation, condition 1).
+    let r = rig.stage_records(min_bytes()).unwrap_err();
+    assert_eq!(r.status, StatusCode::Rejected);
+    assert_eq!(r.reason(), REJ_BAD_GENERATION);
+    capacity_unchanged(&rig, &snapshot, "bad_generation");
+
+    // A rejection of one set more than the limit.
+    let r = rig.begin(&header(43, 9, 16, 8));
+    assert_eq!(r.status, StatusCode::Rejected);
+    assert_eq!(r.reason(), REJ_LIMIT_EXCEEDED);
+    capacity_unchanged(&rig, &snapshot, "limit_exceeded");
+
+    // A rejection at the signature, and an abort.
+    let mut sig = min_sig().to_vec();
+    sig[0] ^= 1;
+    let mut bad = min_bytes().to_vec();
+    bad[26..34].copy_from_slice(&43u64.to_le_bytes());
+    let r = rig.full(&bad, &sig);
+    assert_eq!(r.status, StatusCode::Rejected);
+    capacity_unchanged(&rig, &snapshot, "bad_signature");
+    assert!(rig.begin(&header(44, 1, 1, 1)).is_ok());
+    assert!(rig.op(OP_SYNC_ABORT, &[]).is_ok());
+    capacity_unchanged(&rig, &snapshot, "SYNC_ABORT");
+    assert_eq!(
+        rig.committed_snap(),
+        Some(snap_of_vector(vector("minimal")))
+    );
+}
+
+#[test]
+fn record_capacity_with_limits_of_one_stays_unchanged_across_a_commit() {
+    // `minimal` has exactly one set, one element and one rule.
+    let mut cfg = config();
+    cfg.limits = Limits {
+        max_sets: 1,
+        max_set_elements: 1,
+        max_rules: 1,
+    };
+    let mut rig = Rig::with(cfg);
+    let snapshot = rig.m.record_capacity();
+    for (i, c) in snapshot.iter().enumerate() {
+        assert_at_least(c, 1, 1, 1, &format!("buffer {i}"));
+    }
+    rig.ok_hello();
+    let r = rig.full(min_bytes(), min_sig());
+    assert!(r.is_ok(), "commit of minimal: {r:?}");
+    assert_eq!(
+        rig.committed_snap(),
+        Some(snap_of_vector(vector("minimal")))
+    );
+    capacity_unchanged(&rig, &snapshot, "commit of minimal");
+    for (i, c) in rig.m.record_capacity().iter().enumerate() {
+        assert_at_least(c, 1, 1, 1, &format!("buffer {i} after the commit"));
+    }
 }
 
 #[test]

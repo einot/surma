@@ -2,7 +2,9 @@
 //! (Receiving: the three facts about `recvmsg()`), §17 (Header, Version,
 //! Flags, Operation codes, Responses, status and BAD_MESSAGE tables), §24
 //! (steps 2-11 and their order; "Checks and statuses") and §41 / §24 (which
-//! messages restart the heartbeat: exactly those that pass steps 1-9).
+//! messages restart the heartbeat: those that pass steps 1-9 and after which a
+//! session exists; before HELLO only the HELLO that establishes it, ADR 0001
+//! assumption 40).
 
 #![allow(
     clippy::unwrap_used,
@@ -523,10 +525,12 @@ fn before_hello_no_session_exists_so_every_response_carries_zero() {
     // BAD_STATE at step 10 passed the session check but no session exists.
     let r = rig.send(&msg(OP_PING, ZERO16, 1, &[]));
     r.expect(0x82, ZERO16, 1, ST_BAD_STATE, 0, 0);
-    assert!(r.heartbeat);
+    // No session exists once it has been handled: no heartbeat (§24, §41).
+    assert!(!r.heartbeat);
     // A rejected HELLO does not establish one.
     let r = rig.send(&msg(OP_HELLO, ZERO16, 2, &hello_payload(2, SESSION)));
     r.expect(0x81, ZERO16, 2, ST_BAD_PAYLOAD, 1, 0);
+    assert!(!r.heartbeat);
 }
 
 // ---------------------------------------------------------------------------
@@ -568,7 +572,9 @@ fn every_response_has_version_1_flags_0_and_a_consistent_length() {
 }
 
 // ---------------------------------------------------------------------------
-// L. Heartbeat (§24, §41): true iff the message passed steps 1-9
+// L. Heartbeat (§24, §41): true iff the message passed steps 1-9 and a session
+// exists once it has been handled. The first two tests run inside a session
+// (HELLO accepted); the last one covers the time before one exists.
 // ---------------------------------------------------------------------------
 
 fn heartbeat_case(label: &str, m: &[u8], tr: Transport, status: StatusCode, heartbeat: bool) {
@@ -709,14 +715,29 @@ fn heartbeat_is_true_for_every_message_that_passed_step_9() {
     let r = rig.send(&rq(OP_FAILSAFE_ENTER, 9, &[]));
     assert_eq!(r.status, StatusCode::ApplyFailed);
     assert!(r.heartbeat);
+}
 
-    // Before HELLO: a HELLO that fails its payload checks passed steps 1-9.
+#[test]
+fn before_a_session_exists_a_rejected_hello_consumes_its_id_but_gives_no_heartbeat() {
+    // A HELLO that fails its payload checks passed steps 1-9, but it does not
+    // establish a session, so it does not restart the helper's timer (§24,
+    // §41, ADR 0001 assumption 40). Its request ID is consumed (§22).
     let mut rig = Rig::new();
     let r = rig.send(&msg(OP_HELLO, ZERO16, 1, &hello_payload(2, SESSION)));
     assert_eq!(r.status, StatusCode::BadPayload);
-    assert!(r.heartbeat);
-    // A HELLO with request_id 0 fails step 9.
+    assert!(!r.heartbeat);
+    assert_eq!(rig.m.last_request_id(), 1);
+    assert_eq!(rig.m.state(), State::NoSession);
+
+    // A HELLO with request_id 0 fails step 9: no heartbeat, nothing consumed.
     let r = rig.send(&msg(OP_HELLO, ZERO16, 0, &hello_payload(1, SESSION)));
     assert_eq!(r.status, StatusCode::BadRequestId);
     assert!(!r.heartbeat);
+    assert_eq!(rig.m.last_request_id(), 1);
+
+    // The HELLO that is accepted does restart it.
+    let r = rig.send(&hello_msg(2));
+    assert_eq!(r.status, StatusCode::Ok);
+    assert!(r.heartbeat);
+    assert_eq!(rig.m.state(), State::Idle);
 }

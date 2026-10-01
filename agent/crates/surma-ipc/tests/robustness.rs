@@ -11,11 +11,14 @@
 //! equals `outcome.status`, the operation byte is 0xFF or has the high bit
 //! set, a non-OK response has `payload_len == 4` [§17]; the request ID and
 //! operation echo rules of §17 "Responses"; the session ID is shown only to a
-//! sender that passed the session check [§17, §21]; the heartbeat is restarted
-//! exactly for messages that passed steps 1-9 [§24, §41]; a request ID is
-//! consumed exactly then [§22]; a non-OK response in STAGING leaves IDLE and a
-//! non-OK response changes neither the committed ruleset nor the kernel [§23];
-//! the backend is called only for messages that passed step 13 [ADR 0001].
+//! sender that passed the session check [§17, §21]; once a session exists the
+//! heartbeat is restarted exactly for messages that passed steps 1-9, and
+//! before one exists never, except by the HELLO that establishes it [§24, §41,
+//! ADR 0001 assumption 40]; a request ID is consumed exactly for messages that
+//! passed steps 1-9, session or not [§22]; a non-OK response in STAGING leaves
+//! IDLE and a non-OK response changes neither the committed ruleset nor the
+//! kernel [§23]; the backend is called only for messages that passed step 13
+//! [ADR 0001].
 
 #![allow(
     clippy::unwrap_used,
@@ -213,7 +216,10 @@ fn check_step(ctx: &str, msg: &[u8], r: &Reply, rig: &Rig, before: &Before) {
     use StatusCode::{
         ApplyFailed, BadFlags, BadMessage, BadOperation, BadRequestId, BadSession, BadVersion, Ok,
     };
-    // Heartbeat: exactly the messages that passed steps 1-9.
+    // Heartbeat: exactly the messages that passed steps 1-9. A session exists
+    // throughout (`fuzz` starts after an accepted HELLO and there is no way
+    // back to NO_SESSION), so the "session exists" condition of §24 and §41
+    // always holds here; the pre-HELLO case has its own test below.
     let early = matches!(
         r.status,
         BadMessage | BadVersion | BadOperation | BadFlags | BadSession | BadRequestId
@@ -441,6 +447,9 @@ fn random_messages_before_hello_never_establish_a_session_by_accident() {
         let r = rig.send_t(&msg, tr);
         // Random bytes may happen to be a HELLO only with probability ~2^-150.
         assert_ne!(r.status, StatusCode::Ok, "message {i}");
+        // No session exists after any of them, so none restarts the helper's
+        // heartbeat timer, whether or not it passed steps 1-9 (§24, §41).
+        assert!(!r.heartbeat, "message {i}: heartbeat before a session");
         assert_eq!(rig.m.state(), State::NoSession, "message {i}");
         assert_eq!(rig.b.mutating_calls(), 0, "message {i}");
         assert_eq!(rig.b.status_calls, 0, "message {i}");

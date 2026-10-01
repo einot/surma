@@ -488,6 +488,16 @@ pub fn clone_status(s: &Status) -> Status {
     }
 }
 
+/// A fake kernel and helper behind the `Backend` interface.
+///
+/// It honours the failsafe obligations of the `Backend` doc comments (ADR 0001,
+/// Public API; amendment of 2026-10-01, R3 and assumption 41; spec §19
+/// "Startup and failsafe"): `table()` follows every batch the kernel accepted.
+/// `commit` returning `Ok` leaves `failsafe_active == false`, `failsafe_enter`
+/// returning `Ok` sets it, `failsafe_leave` returning `Ok` clears it, and an
+/// `Err` from any of them leaves it as it was. Nothing else is modelled: the
+/// table state, marker generation and marker digest change only when a test
+/// changes them.
 pub struct Mock {
     pub table_state: TableState,
     pub marker_generation: u64,
@@ -578,7 +588,12 @@ impl Backend for Mock {
         self.commits.push(snap_view(ruleset));
         match self.commit_errno {
             Some(errno) => Err(ApplyError { errno }),
-            None => Ok(()),
+            None => {
+                // ADR 0001 `Backend::commit`: on `Ok` the batch wrote the
+                // marker with the failsafe inactive.
+                self.failsafe_active = false;
+                Ok(())
+            }
         }
     }
 
@@ -590,7 +605,12 @@ impl Backend for Mock {
         self.enters += 1;
         match self.enter_errno {
             Some(errno) => Err(ApplyError { errno }),
-            None => Ok(()),
+            None => {
+                // ADR 0001 `Backend::failsafe_enter`: on `Ok` the view
+                // reports the failsafe active from then on.
+                self.failsafe_active = true;
+                Ok(())
+            }
         }
     }
 
@@ -598,7 +618,12 @@ impl Backend for Mock {
         self.leaves.push(snap_view(committed));
         match self.leave_errno {
             Some(errno) => Err(ApplyError { errno }),
-            None => Ok(()),
+            None => {
+                // ADR 0001 `Backend::failsafe_leave`: on `Ok` the view
+                // reports the failsafe inactive from then on.
+                self.failsafe_active = false;
+                Ok(())
+            }
         }
     }
 

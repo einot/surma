@@ -3,7 +3,9 @@
 //! checks"), §17 (ResponseStatus: `detail` is the errno for APPLY_FAILED),
 //! §23 (state check, "FAILSAFE_*: the state column is checked first, then
 //! configuration, then the conditions") and §42 (the reload ends the failsafe);
-//! ADR 0001 assumptions 23, 24 and 38.
+//! ADR 0001 assumptions 23, 24, 38 and 41 (the `Backend` failsafe contract:
+//! `table()` follows every accepted `commit`, `failsafe_enter` and
+//! `failsafe_leave`, which the `Mock` of `common.rs` models).
 
 #![allow(
     clippy::unwrap_used,
@@ -255,8 +257,11 @@ fn failsafe_enter_is_ok_calls_the_backend_and_is_idempotent() {
     assert_eq!(hx(&r.raw), hx(&ok_resp(OP_FAILSAFE_ENTER, r.request_id())));
     assert_eq!(rig.b.enters, 1);
     assert_eq!(rig.m.state(), State::Idle);
-    // A second ENTER is also OK, even if the view shows the failsafe active.
-    rig.b.failsafe_active = true;
+    // The accepted batch put the failsafe in force (Backend contract, ADR
+    // 0001), so the view now shows it active.
+    assert!(rig.b.failsafe_active);
+    // A second ENTER is also OK, even though the view shows the failsafe
+    // active; the policy is applied again (§19).
     let r = rig.op(OP_FAILSAFE_ENTER, &[]);
     assert_eq!(r.status, StatusCode::Ok);
     assert_eq!(rig.b.enters, 2);
@@ -272,9 +277,12 @@ fn failsafe_enter_error_is_apply_failed_with_the_errno() {
     assert_eq!(hx(&r.raw[30..34]), "0c000100");
     assert_eq!(rig.b.enters, 1);
     assert_eq!(rig.m.state(), State::Idle);
-    // Nothing changed: a retry may succeed.
+    // Nothing changed (Backend contract: an `Err` leaves the view as it was),
+    // so the failsafe is still inactive, and a retry may succeed.
+    assert!(!rig.b.failsafe_active);
     rig.b.enter_errno = None;
     assert!(rig.op(OP_FAILSAFE_ENTER, &[]).is_ok());
+    assert!(rig.b.failsafe_active);
 }
 
 #[test]
@@ -282,7 +290,8 @@ fn failsafe_leave_needs_the_failsafe_active() {
     // A ruleset is committed but the failsafe is not active.
     let mut rig = Rig::idle_with(config_failsafe());
     assert!(rig.full(min_bytes(), min_sig()).is_ok());
-    rig.b.failsafe_active = false;
+    // The successful commit left the failsafe inactive (Backend contract).
+    assert!(!rig.b.failsafe_active);
     let r = rig.op(OP_FAILSAFE_LEAVE, &[]);
     r.expect(0xa2, SESSION, r.request_id(), ST_BAD_STATE, 0, 0);
     assert!(rig.b.leaves.is_empty());
@@ -320,6 +329,8 @@ fn failsafe_leave_with_the_failsafe_active_and_a_committed_ruleset_is_ok() {
     assert_eq!(rig.b.leaves.len(), 1, "failsafe_leave called once");
     assert_eq!(rig.b.leaves[0], snap_of_vector(vector("minimal")));
     assert_eq!(rig.m.state(), State::Idle);
+    // The accepted batch ended the failsafe (Backend contract, ADR 0001).
+    assert!(!rig.b.failsafe_active);
     // It does not change the committed ruleset.
     assert_eq!(
         rig.committed_snap(),
@@ -338,6 +349,8 @@ fn failsafe_leave_error_is_apply_failed() {
         r.expect(0xa2, SESSION, r.request_id(), ST_APPLY_FAILED, 0, errno);
         assert_eq!(rig.b.leaves.len(), 1);
         assert_eq!(rig.m.state(), State::Idle);
+        // An `Err` leaves the view as it was: the failsafe is still active.
+        assert!(rig.b.failsafe_active, "errno {errno}");
         assert_eq!(
             rig.committed_snap(),
             Some(snap_of_vector(vector("minimal")))
@@ -361,7 +374,10 @@ fn failsafe_operations_with_a_payload_are_bad_length() {
 }
 
 #[test]
-fn failsafe_and_the_reload_leave_is_bad_state_until_the_reload_then_ok() {
+fn the_reload_ends_the_failsafe_so_leave_is_bad_state_until_enter_then_ok() {
+    // §19 "Startup and failsafe": a successful SYNC_COMMIT, including the
+    // reload of case d, ends the failsafe, and the view follows every batch
+    // the kernel accepted (ADR 0001, `Backend` contract; assumptions 38, 41).
     let mut rig = Rig::with(config_failsafe());
     rig.b.set_present(42, e7_digest());
     rig.b.failsafe_active = true;
@@ -373,30 +389,147 @@ fn failsafe_and_the_reload_leave_is_bad_state_until_the_reload_then_ok() {
     let r = rig.send(&rq(OP_FAILSAFE_LEAVE, 2, &[]));
     r.expect(0xa2, SESSION, 2, ST_BAD_STATE, 0, 0);
     assert!(rig.b.leaves.is_empty());
+    assert!(rig.b.failsafe_active);
 
-    // The reload (E3-E7), with the fake still reporting the failsafe active.
+    // The reload (E3-E7). The fake reports the failsafe active until the
+    // batch is accepted, and inactive afterwards.
     for n in 3..=7usize {
         let r = rig.send(&e_request(n));
         assert_eq!(hx(&r.raw), hx(&e_response(n)), "E{n}");
     }
-    assert!(rig.b.failsafe_active);
+    assert!(!rig.b.failsafe_active, "the accepted reload ended the failsafe");
     assert_eq!(rig.b.commits.len(), 1);
 
-    // Now FAILSAFE_LEAVE is OK and receives the reloaded ruleset.
+    // The failsafe is no longer active, so FAILSAFE_LEAVE is BAD_STATE, with
+    // no call to the backend: byte for byte the response of X12's shape.
     let r = rig.send(&rq(OP_FAILSAFE_LEAVE, 8, &[]));
     assert_eq!(
         hx(&r.raw),
-        hx(&sp("01 a2 0000 S 0800000000000000 0400 00 00 0000"))
+        hx(&sp("01 a2 0000 S 0800000000000000 0400 07 00 0000"))
+    );
+    assert_eq!(r.status, StatusCode::BadState);
+    assert!(rig.b.leaves.is_empty(), "no failsafe_leave call");
+
+    // FAILSAFE_ENTER puts the failsafe back in force.
+    let r = rig.send(&rq(OP_FAILSAFE_ENTER, 9, &[]));
+    assert_eq!(
+        hx(&r.raw),
+        hx(&sp("01 a1 0000 S 0900000000000000 0400 00 00 0000"))
+    );
+    assert_eq!(rig.b.enters, 1);
+    assert!(rig.b.failsafe_active);
+
+    // Now FAILSAFE_LEAVE is OK and receives the reloaded ruleset.
+    let r = rig.send(&rq(OP_FAILSAFE_LEAVE, 10, &[]));
+    assert_eq!(
+        hx(&r.raw),
+        hx(&sp("01 a2 0000 S 0a00000000000000 0400 00 00 0000"))
     );
     assert_eq!(rig.b.leaves.len(), 1);
     assert_eq!(rig.b.leaves[0].generation, 42);
     assert_eq!(hx(&rig.b.leaves[0].digest), E7_DIGEST_HEX);
     assert_eq!(rig.b.leaves[0], snap_of_vector(vector("minimal")));
+    assert!(!rig.b.failsafe_active, "the accepted leave ended the failsafe");
 
     // After a successful reload STARTUP_COMPLETE is BAD_STATE.
-    let r = rig.send(&rq(OP_STARTUP_COMPLETE, 9, &[1]));
-    r.expect(0xa0, SESSION, 9, ST_BAD_STATE, 0, 0);
+    let r = rig.send(&rq(OP_STARTUP_COMPLETE, 11, &[1]));
+    r.expect(0xa0, SESSION, 11, ST_BAD_STATE, 0, 0);
     assert!(rig.b.startups.is_empty());
+}
+
+/// `config_failsafe`, `minimal` committed (generation 42, table view absent)
+/// and a successful FAILSAFE_ENTER, so the failsafe is in force.
+fn failsafe_in_force() -> Rig {
+    let mut rig = Rig::idle_with(config_failsafe());
+    let r = rig.full(min_bytes(), min_sig());
+    assert!(r.is_ok(), "commit of minimal: {r:?}");
+    assert!(!rig.b.failsafe_active, "the commit left it inactive");
+    let r = rig.op(OP_FAILSAFE_ENTER, &[]);
+    assert!(r.is_ok(), "FAILSAFE_ENTER: {r:?}");
+    assert!(rig.b.failsafe_active, "FAILSAFE_ENTER put it in force");
+    rig
+}
+
+#[test]
+fn a_failed_failsafe_leave_leaves_the_failsafe_active_so_leave_reaches_the_backend_again() {
+    // §19: "If the kernel refuses either batch, the response is APPLY_FAILED
+    // and nothing changed"; the view still shows the failsafe active.
+    let minimal = snap_of_vector(vector("minimal"));
+    let mut rig = failsafe_in_force();
+    rig.b.leave_errno = Some(5);
+    for attempt in 1..=2usize {
+        let r = rig.op(OP_FAILSAFE_LEAVE, &[]);
+        r.expect(0xa2, SESSION, r.request_id(), ST_APPLY_FAILED, 0, 5);
+        assert_eq!(rig.b.leaves.len(), attempt, "attempt {attempt}: backend reached");
+        assert_eq!(rig.b.leaves[attempt - 1], minimal, "attempt {attempt}");
+        assert!(rig.b.failsafe_active, "attempt {attempt}: still active");
+        assert_eq!(rig.m.state(), State::Idle);
+    }
+
+    // The kernel accepts the third attempt, which ends the failsafe.
+    rig.b.leave_errno = None;
+    let r = rig.op(OP_FAILSAFE_LEAVE, &[]);
+    assert_eq!(hx(&r.raw), hx(&ok_resp(OP_FAILSAFE_LEAVE, r.request_id())));
+    assert_eq!(rig.b.leaves.len(), 3);
+    assert!(!rig.b.failsafe_active);
+
+    // With the failsafe inactive again, LEAVE is BAD_STATE and the backend is
+    // not reached.
+    let r = rig.op(OP_FAILSAFE_LEAVE, &[]);
+    r.expect(0xa2, SESSION, r.request_id(), ST_BAD_STATE, 0, 0);
+    assert_eq!(rig.b.leaves.len(), 3);
+}
+
+#[test]
+fn a_commit_that_fails_to_apply_leaves_the_failsafe_active_and_leave_allowed() {
+    // `audit_mode` (generation 43) can follow `minimal` (42); the kernel
+    // refuses its batch, so nothing changed: the failsafe stays in force and
+    // `minimal` stays committed (§19, ADR 0001 `Backend::commit`).
+    let a = vector("audit_mode");
+    assert_eq!(snap_of_vector(a).generation, 43);
+    let minimal = snap_of_vector(vector("minimal"));
+    let mut rig = failsafe_in_force();
+    rig.b.commit_errno = Some(105);
+    let r = rig.full(&a.ruleset, &a.signature);
+    let id = r.request_id();
+    r.expect(0x94, SESSION, id, ST_APPLY_FAILED, 0, 105);
+    assert!(rig.b.failsafe_active, "the refused batch changed nothing");
+    assert_eq!(rig.committed_snap().as_ref(), Some(&minimal));
+    assert_eq!(rig.m.state(), State::Idle);
+
+    // FAILSAFE_LEAVE is allowed and receives `minimal`, the ruleset still
+    // committed.
+    let r = rig.op(OP_FAILSAFE_LEAVE, &[]);
+    assert_eq!(hx(&r.raw), hx(&ok_resp(OP_FAILSAFE_LEAVE, r.request_id())));
+    assert_eq!(rig.b.leaves.len(), 1);
+    assert_eq!(rig.b.leaves[0], minimal);
+    assert!(!rig.b.failsafe_active);
+}
+
+#[test]
+fn a_successful_commit_after_failsafe_enter_ends_the_failsafe_so_leave_is_bad_state() {
+    // §19: "A successful SYNC_COMMIT installs the new ruleset's layer chains
+    // and so ends the failsafe." `audit_mode` has generation 43 > 42, so it
+    // passes the generation rule after `minimal`.
+    let a = vector("audit_mode");
+    assert_eq!(snap_of_vector(a).generation, 43);
+    let mut rig = failsafe_in_force();
+    let r = rig.full(&a.ruleset, &a.signature);
+    assert_eq!(r.status, StatusCode::Ok, "{r:?}");
+    assert!(!rig.b.failsafe_active, "the accepted commit ended it");
+    assert_eq!(rig.committed_snap(), Some(snap_of_vector(a)));
+
+    let r = rig.op(OP_FAILSAFE_LEAVE, &[]);
+    r.expect(0xa2, SESSION, r.request_id(), ST_BAD_STATE, 0, 0);
+    assert!(rig.b.leaves.is_empty(), "no failsafe_leave call");
+
+    // After another ENTER, LEAVE is allowed and receives the new ruleset.
+    assert!(rig.op(OP_FAILSAFE_ENTER, &[]).is_ok());
+    assert!(rig.b.failsafe_active);
+    let r = rig.op(OP_FAILSAFE_LEAVE, &[]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(rig.b.leaves, vec![snap_of_vector(a)]);
+    assert!(!rig.b.failsafe_active);
 }
 
 // ---------------------------------------------------------------------------

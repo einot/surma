@@ -127,7 +127,13 @@ fn the_full_state_operation_matrix() {
                 let ctx = format!("{at:?} / op {op:#04x} / failsafe {failsafe}");
                 assert_eq!(r.status, status, "{ctx}: status");
                 assert_eq!(rig.m.state(), next, "{ctx}: next state");
-                assert!(r.heartbeat, "{ctx}: passed steps 1-9");
+                // Every message here passed steps 1-9, so its ID is consumed
+                // (§22). It restarts the heartbeat timer only if a session
+                // exists once it has been handled (§24, §41, ADR 0001
+                // assumption 40): in the NoSession rows that is the HELLO
+                // that returned OK and no other message.
+                let heartbeat = !matches!(at, At::NoSession) || status == StatusCode::Ok;
+                assert_eq!(r.heartbeat, heartbeat, "{ctx}: heartbeat");
                 assert_eq!(rig.m.last_request_id(), id, "{ctx}: ID consumed");
                 assert_eq!(r.op(), op | 0x80, "{ctx}");
                 assert_eq!(r.request_id(), id, "{ctx}");
@@ -448,6 +454,7 @@ fn abort_in_idle_and_in_no_session_is_bad_state() {
     let mut rig = Rig::new();
     let r = rig.send(&msg(OP_SYNC_ABORT, ZERO16, 1, &[]));
     r.expect(0x95, ZERO16, 1, ST_BAD_STATE, 0, 0);
+    assert!(!r.heartbeat, "no session exists, so no heartbeat (§24, §41)");
     assert_eq!(rig.m.state(), State::NoSession);
     assert!(rig.b.commits.is_empty());
 }
