@@ -426,34 +426,134 @@ fn random_messages_with_a_failsafe_policy_keep_every_invariant() {
 
 #[test]
 fn random_messages_before_hello_never_establish_a_session_by_accident() {
-    // A message with a random session ID, never a valid HELLO.
+    use StatusCode::{
+        BadFlags, BadMessage, BadOperation, BadPayload, BadRequestId, BadSession, BadState,
+        BadVersion,
+    };
+    // Even iterations: random bytes, a random session ID, never a valid HELLO.
+    // Odd iterations: a message that, when the transport is clean and the
+    // request ID is fresh, passes steps 1-9 before any session exists: version
+    // 1, a request code, flags 0, the all-zero session ID that is expected
+    // until a HELLO has been accepted (§21), and a request ID that is either
+    // strictly greater than the last consumed one or deliberately not. The
+    // HELLOs among them always carry an invalid payload (§21), so that no
+    // session can be established.
     let mut rng = Rng(0x5eed_5eed_5eed_5eed);
     let mut rig = Rig::with(config_small());
+    let mut passed_step_9 = 0usize;
+    let mut bad_states = 0usize;
+    let mut bad_payloads = 0usize;
     for i in 0..50_000usize {
         randomize_backend(&mut rng, &mut rig.b);
-        let len = rng.index(301);
-        let mut msg = random_bytes(&mut rng, len);
-        if msg.len() >= 4 && rng.chance(2) {
-            msg[0] = 1;
-            msg[1] = REQUEST_CODES[rng.index(12)];
-            msg[2] = 0;
-            msg[3] = 0;
-        }
+        let last = rig.m.last_request_id();
+        // `Some((op, fresh))` for the structured messages.
+        let (msg, structured) = if i % 2 == 0 {
+            let len = rng.index(301);
+            let mut msg = random_bytes(&mut rng, len);
+            if msg.len() >= 4 && rng.chance(2) {
+                msg[0] = 1;
+                msg[1] = REQUEST_CODES[rng.index(12)];
+                msg[2] = 0;
+                msg[3] = 0;
+            }
+            (msg, None)
+        } else {
+            let op = REQUEST_CODES[rng.index(12)];
+            let payload = if op == OP_HELLO {
+                // Protocol version 2, or the all-zero session ID: both
+                // BAD_PAYLOAD at step 13, never an accepted HELLO.
+                if (i / 2) % 2 == 0 {
+                    hello_payload(2, SESSION)
+                } else {
+                    hello_payload(1, ZERO16)
+                }
+            } else if rng.chance(2) {
+                sample_payload(op)
+            } else {
+                random_bytes(&mut rng, payload_size_of(op))
+            };
+            let id = match rng.below(8) {
+                0 => last,
+                1 => 0,
+                _ => last + 1 + rng.below(4),
+            };
+            let msg = raw_msg(
+                1,
+                op,
+                0,
+                ZERO16,
+                id,
+                u16::try_from(payload.len()).unwrap(),
+                &payload,
+            );
+            (msg, Some((op, id > last)))
+        };
         let tr = Transport {
             truncated: rng.chance(16),
             control_truncated: rng.chance(16),
             ancillary: rng.chance(16),
         };
+        let clean = !(tr.truncated || tr.control_truncated || tr.ancillary);
         let r = rig.send_t(&msg, tr);
         // Random bytes may happen to be a HELLO only with probability ~2^-150.
         assert_ne!(r.status, StatusCode::Ok, "message {i}");
         // No session exists after any of them, so none restarts the helper's
-        // heartbeat timer, whether or not it passed steps 1-9 (§24, §41).
+        // heartbeat timer, whether or not it passed steps 1-9 (§24, §41, ADR
+        // 0001 assumption 40).
         assert!(!r.heartbeat, "message {i}: heartbeat before a session");
         assert_eq!(rig.m.state(), State::NoSession, "message {i}");
         assert_eq!(rig.b.mutating_calls(), 0, "message {i}");
         assert_eq!(rig.b.status_calls, 0, "message {i}");
+
+        // §22, §24: a message that passed step 9 consumes its request ID even
+        // though no session exists; one rejected at steps 2-9 consumes nothing.
+        // Every status other than these six is decided at step 10 or later.
+        let early = matches!(
+            r.status,
+            BadMessage | BadVersion | BadOperation | BadFlags | BadSession | BadRequestId
+        );
+        let after = rig.m.last_request_id();
+        if early {
+            assert_eq!(
+                after, last,
+                "message {i}: nothing consumed by {:?}",
+                r.status
+            );
+        } else {
+            passed_step_9 += 1;
+            assert!(
+                msg.len() >= 30,
+                "message {i}: {:?} for a short message",
+                r.status
+            );
+            let id = u64::from_le_bytes(msg[20..28].try_into().unwrap());
+            assert!(id > last, "message {i}: a stale ID passed step 9");
+            assert_eq!(after, id, "message {i}: ID consumed by {:?}", r.status);
+        }
+
+        // The structured messages pin the outcome from the spec: a fresh ID
+        // passes steps 1-9 and is then BAD_STATE (§23, NO_SESSION column) or,
+        // for the HELLO with an invalid payload, BAD_PAYLOAD (§21, step 13); a
+        // stale ID is BAD_REQUEST_ID (§22). A transport fault stops the
+        // message at step 2 or 3.
+        if let Some((op, fresh)) = structured {
+            if !clean {
+                assert_eq!(r.status, BadMessage, "message {i}: transport fault");
+            } else if !fresh {
+                assert_eq!(r.status, BadRequestId, "message {i}: stale ID");
+            } else if op == OP_HELLO {
+                assert_eq!(r.status, BadPayload, "message {i}: invalid HELLO");
+                bad_payloads += 1;
+            } else {
+                assert_eq!(r.status, BadState, "message {i}: op {op:#x}");
+                bad_states += 1;
+            }
+        }
     }
+    // The rule was exercised: many messages passed steps 1-9 before a session.
+    assert!(passed_step_9 > 5_000, "only {passed_step_9} passed step 9");
+    assert!(bad_states > 1_000, "only {bad_states} BAD_STATE");
+    assert!(bad_payloads > 100, "only {bad_payloads} invalid HELLOs");
 }
 
 // ---------------------------------------------------------------------------

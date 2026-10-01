@@ -492,12 +492,15 @@ pub fn clone_status(s: &Status) -> Status {
 ///
 /// It honours the failsafe obligations of the `Backend` doc comments (ADR 0001,
 /// Public API; amendment of 2026-10-01, R3 and assumption 41; spec §19
-/// "Startup and failsafe"): `table()` follows every batch the kernel accepted.
-/// `commit` returning `Ok` leaves `failsafe_active == false`, `failsafe_enter`
+/// "Startup and failsafe"). It models only the failsafe flag: `commit`
+/// returning `Ok` leaves `failsafe_active == false`, `failsafe_enter`
 /// returning `Ok` sets it, `failsafe_leave` returning `Ok` clears it, and an
 /// `Err` from any of them leaves it as it was. Nothing else is modelled: the
-/// table state, marker generation and marker digest change only when a test
-/// changes them.
+/// table state (Absent, Present or SchemaOutdated), marker generation and
+/// marker digest change only when a test sets them explicitly. In particular `table()` does
+/// not follow an accepted batch: after `commit` returns `Ok` the Mock still
+/// reports the old table state and marker, so that default view is NOT what a
+/// conforming helper would report.
 pub struct Mock {
     pub table_state: TableState,
     pub marker_generation: u64,
