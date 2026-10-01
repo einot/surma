@@ -342,3 +342,164 @@ fn the_commit_result_carries_the_generation_and_digest_of_the_ruleset() {
     assert_eq!(rig.b.commits.len(), 1);
     assert_eq!(rig.b.commits[0], snap_of_vector(v));
 }
+
+// ---------------------------------------------------------------------------
+// SYNC_BEGIN check order (§19 "Order of checks": the §20 header checks, then
+// host ID equality, then the generation rule; ADR 0001 assumption 21)
+// ---------------------------------------------------------------------------
+
+// REJECTED numbers of §17 that `common` does not name.
+const REJ_UNSUPPORTED_FORMAT: u8 = 2;
+const REJ_UNKNOWN_FEATURE: u8 = 3;
+const REJ_BAD_MODE: u8 = 6;
+
+/// `minimal`'s SYNC_BEGIN payload, changed by `edit`. Header offsets (§19):
+/// format_version 0..2, required_features 2..10, host_id 10..26, generation
+/// 26..34, enforcement_mode 34, signing_key_id 35, n_sets 36..38, n_elements
+/// 38..42, n_rules 42..46.
+fn header_edited(edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let mut h = min_hdr().to_vec();
+    edit(h.as_mut_slice());
+    h
+}
+
+/// Changes byte `i` of the host ID, so that it differs from the bootstrap one.
+fn flip_host_byte(h: &mut [u8], i: usize) {
+    h[10 + i] ^= 0x01;
+}
+
+fn set_generation(h: &mut [u8], generation: u64) {
+    h[26..34].copy_from_slice(&generation.to_le_bytes());
+}
+
+/// `minimal`'s header with a wrong host ID, and then `edit`.
+fn wrong_host_and(edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    header_edited(|h| {
+        flip_host_byte(h, 5);
+        edit(h);
+    })
+}
+
+/// Sends SYNC_BEGIN with `header` and asserts the exact REJECTED response,
+/// the IDLE state, that the request ID was consumed, that the heartbeat timer
+/// restarts (the rig is in a session), and that no commit was made since the
+/// rig's log was last cleared.
+fn begin_rejected(rig: &mut Rig, header: &[u8], number: u8, label: &str) {
+    let r = rig.begin(header);
+    let id = rig.id;
+    assert_eq!(r.status, StatusCode::Rejected, "{label}: status");
+    assert_eq!(r.reason(), number, "{label}: reason");
+    r.expect_rejected(OP_SYNC_BEGIN, id, number);
+    assert!(r.heartbeat, "{label}: heartbeat");
+    assert_eq!(rig.m.state(), State::Idle, "{label}: state");
+    assert_eq!(rig.m.last_request_id(), id, "{label}: request ID consumed");
+    assert!(rig.b.commits.is_empty(), "{label}: commits");
+}
+
+#[test]
+fn wrong_host_id_with_a_refused_generation_is_bad_host_id_not_bad_generation() {
+    // (a) `minimal` (generation 42) is committed here: 42 and 41 are refused
+    // by condition 1 of the generation rule, whatever the table.
+    for byte in [0, 7, 15] {
+        let mut rig = Rig::with_minimal_committed();
+        rig.b.clear_log();
+        for g in [42u64, 41] {
+            // Control: with the right host ID the refusal is bad_generation.
+            let right = header_edited(|h| set_generation(h, g));
+            let label = format!("committed 42, generation {g}, right host ID");
+            begin_rejected(&mut rig, &right, REJ_BAD_GENERATION, &label);
+
+            let wrong = header_edited(|h| {
+                flip_host_byte(h, byte);
+                set_generation(h, g);
+            });
+            let label = format!("committed 42, generation {g}, host byte {byte} changed");
+            begin_rejected(&mut rig, &wrong, REJ_BAD_HOST_ID, &label);
+        }
+        assert_eq!(
+            rig.committed_snap(),
+            Some(snap_of_vector(vector("minimal")))
+        );
+    }
+
+    // (b) Nothing committed, the table present with the current schema and
+    // marker generation 50: generation 42 is refused by case c.
+    let mut rig = Rig::idle();
+    rig.b.set_present(50, e7_digest());
+    begin_rejected(&mut rig, min_hdr(), REJ_BAD_GENERATION, "control");
+    let wrong = wrong_host_and(|h| set_generation(h, 42));
+    begin_rejected(&mut rig, &wrong, REJ_BAD_HOST_ID, "marker 50");
+    assert!(rig.m.committed().is_none());
+}
+
+#[test]
+fn wrong_host_id_with_a_section_20_header_failure_is_the_section_20_code() {
+    let cases = [
+        (
+            "format_version 2",
+            wrong_host_and(|h| h[0..2].copy_from_slice(&2u16.to_le_bytes())),
+            REJ_UNSUPPORTED_FORMAT,
+        ),
+        (
+            "required feature bit 0",
+            wrong_host_and(|h| h[2] |= 0x01),
+            REJ_UNKNOWN_FEATURE,
+        ),
+        (
+            "generation 0",
+            wrong_host_and(|h| set_generation(h, 0)),
+            REJ_BAD_GENERATION,
+        ),
+        (
+            "enforcement_mode 0",
+            wrong_host_and(|h| h[34] = 0),
+            REJ_BAD_MODE,
+        ),
+        (
+            "enforcement_mode 3",
+            wrong_host_and(|h| h[34] = 3),
+            REJ_BAD_MODE,
+        ),
+        (
+            "n_rules 4097",
+            wrong_host_and(|h| h[42..46].copy_from_slice(&4097u32.to_le_bytes())),
+            REJ_LIMIT_EXCEEDED,
+        ),
+        (
+            "n_sets 1025",
+            wrong_host_and(|h| h[36..38].copy_from_slice(&1025u16.to_le_bytes())),
+            REJ_LIMIT_EXCEEDED,
+        ),
+    ];
+    for (label, header, number) in &cases {
+        let mut rig = Rig::idle();
+        begin_rejected(&mut rig, header, *number, label);
+        assert!(rig.m.committed().is_none(), "{label}");
+    }
+}
+
+#[test]
+fn a_section_20_failure_with_a_refused_generation_is_the_section_20_code() {
+    let mut rig = Rig::with_minimal_committed();
+    rig.b.clear_log();
+
+    // Generation 42 is refused by condition 1; the mode is checked first.
+    let control = header_edited(|h| set_generation(h, 42));
+    begin_rejected(&mut rig, &control, REJ_BAD_GENERATION, "control 42");
+    let mode_0 = header_edited(|h| h[34] = 0);
+    begin_rejected(&mut rig, &mode_0, REJ_BAD_MODE, "mode 0, gen 42");
+
+    // Generation 41 likewise; the limits are checked first.
+    let control = header_edited(|h| set_generation(h, 41));
+    begin_rejected(&mut rig, &control, REJ_BAD_GENERATION, "control 41");
+    let rules = header_edited(|h| {
+        set_generation(h, 41);
+        h[42..46].copy_from_slice(&4097u32.to_le_bytes());
+    });
+    begin_rejected(&mut rig, &rules, REJ_LIMIT_EXCEEDED, "rules 4097, gen 41");
+
+    assert_eq!(
+        rig.committed_snap(),
+        Some(snap_of_vector(vector("minimal")))
+    );
+}
