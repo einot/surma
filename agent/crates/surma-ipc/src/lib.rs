@@ -276,9 +276,22 @@ pub struct Outcome {
     pub len: usize,
     /// The status of the response; equals byte 30 of it.
     pub status: StatusCode,
-    /// The message passed §24 steps 1-9, so the heartbeat timer restarts
-    /// once the response has been sent (§41).
+    /// The message passed §24 steps 1-9 and [`Machine::state`] is not
+    /// [`State::NoSession`] once it has been handled, so the heartbeat timer
+    /// restarts once the response has been sent (§24, §41). Before a session
+    /// exists only the accepted `HELLO` gives `true`; a message that passes
+    /// steps 1-9 there and is rejected consumes its request ID (§22) but
+    /// gives `false`.
     pub heartbeat: bool,
+}
+
+/// The capacity of one record buffer (§18): how many records of each kind it
+/// can hold without reallocating. See [`Machine::record_capacity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    pub sets: usize,
+    pub elements: usize,
+    pub rules: usize,
 }
 
 /// Trusted configuration read at bootstrap (§9).
@@ -294,14 +307,22 @@ pub struct Config {
 /// status counters (§24 step 14).
 pub trait Backend {
     /// The current view of the table. The machine relies on no side effect
-    /// and may call this any number of times while it handles a message.
+    /// and may call this any number of times while it handles a message. It
+    /// reflects every batch the kernel has accepted (§19, §42).
     fn table(&mut self) -> TableView;
-    /// Applies a verified ruleset as one atomic batch (§42).
+    /// Applies a verified ruleset as one atomic batch (§42). On `Ok`, the
+    /// batch wrote the marker with the failsafe inactive, so `table()`
+    /// reports `failsafe_active == false` from then on. On `Err`, nothing
+    /// changed and `table()` reports what it reported before.
     fn commit(&mut self, ruleset: &RulesetView<'_>) -> Result<(), ApplyError>;
     /// `STARTUP_COMPLETE` was accepted (§4, §19).
     fn startup_complete(&mut self, reason: StartupReason);
+    /// Applies the failsafe policy (§19). On `Ok`, `table()` reports
+    /// `failsafe_active == true` from then on; on `Err`, nothing changed.
     fn failsafe_enter(&mut self) -> Result<(), ApplyError>;
-    /// Re-applies `committed` in place of the failsafe policy.
+    /// Re-applies `committed` in place of the failsafe policy. On `Ok`,
+    /// `table()` reports `failsafe_active == false` from then on; on `Err`,
+    /// nothing changed.
     fn failsafe_leave(&mut self, committed: &RulesetView<'_>) -> Result<(), ApplyError>;
     fn status(&mut self) -> Status;
 }

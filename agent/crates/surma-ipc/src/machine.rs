@@ -3,7 +3,9 @@
 //!
 //! [`Machine::handle`] is the single entry point. It runs the steps of §24 in
 //! order, and the first that fails decides the response. A message that
-//! passes steps 1-9 consumes its request ID and restarts the heartbeat (§22,
+//! passes steps 1-9 consumes its request ID (§22). It also restarts the
+//! heartbeat, unless no session exists once it has been handled: before
+//! HELLO, only the HELLO that establishes the session restarts it (§24,
 //! §41). Any non-OK response while a ruleset is being staged discards it
 //! (§23).
 
@@ -17,10 +19,10 @@ use surma_ruleset::{
 
 use crate::wire::{Reader, Writer};
 use crate::{
-    ApplyError, Backend, COMMIT_RESULT_SIZE, Config, ERROR_OPERATION, HEADER_SIZE, MAX_IPC_MESSAGE,
-    Operation, Outcome, PROTOCOL_VERSION, RESPONSE_STATUS_SIZE, RulesetView, STATUS_SIZE,
-    StartupReason, State, Status, StatusCode, TableState, TableView, Transport, rejection_number,
-    ruleset,
+    ApplyError, Backend, COMMIT_RESULT_SIZE, Capacity, Config, ERROR_OPERATION, HEADER_SIZE,
+    MAX_IPC_MESSAGE, Operation, Outcome, PROTOCOL_VERSION, RESPONSE_STATUS_SIZE, RulesetView,
+    STATUS_SIZE, StartupReason, State, Status, StatusCode, TableState, TableView, Transport,
+    rejection_number, ruleset,
 };
 
 // `BAD_MESSAGE` reasons, in the order they are checked (§17).
@@ -297,6 +299,23 @@ impl Machine {
         self.committed.view()
     }
 
+    /// The capacities of the two record buffers, committed and staged, in no
+    /// particular order (§18). From [`Machine::new`] on, every component of
+    /// each value is at least the corresponding limit in `config.limits`
+    /// (`max_sets`, `max_set_elements`, `max_rules`), and the two values,
+    /// compared as an unordered pair, never change for the life of the
+    /// machine, whatever is staged, committed, aborted or rejected. The order
+    /// is unspecified so that a commit's swap of the buffers does not show
+    /// through. This lets the rule of §18 that the buffers are sized once and
+    /// never grow be tested without a counting allocator.
+    pub fn record_capacity(&self) -> [Capacity; 2] {
+        [&self.committed, &self.staged].map(|r| Capacity {
+            sets: r.sets.capacity(),
+            elements: r.elements.capacity(),
+            rules: r.rules.capacity(),
+        })
+    }
+
     /// Handles one received message. Total: it never panics, and it writes
     /// exactly one response into `response[..outcome.len]` whatever the input
     /// (§16, §17, §24).
@@ -327,7 +346,8 @@ impl Machine {
     }
 
     /// §24 steps 2-14. Returns the response header facts, the answer, and
-    /// whether the message passed steps 1-9.
+    /// whether the heartbeat restarts: the message passed steps 1-9 and a
+    /// session exists once it has been handled (§24, §41).
     fn process(
         &mut self,
         message: &[u8],
@@ -396,7 +416,11 @@ impl Machine {
 
         // Steps 10-14.
         let answer = self.operate(op, payload, backend);
-        (context, answer, true)
+        // The heartbeat restarts only if a session exists once the message
+        // has been handled (§24, §41): before HELLO, only the HELLO that
+        // establishes the session counts.
+        let heartbeat = self.state != State::NoSession;
+        (context, answer, heartbeat)
     }
 
     /// §24 steps 10-14 for a message that passed steps 1-9.
