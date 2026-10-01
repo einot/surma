@@ -557,6 +557,12 @@ impl Mock {
     }
 }
 
+impl Default for Mock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backend for Mock {
     fn table(&mut self) -> TableView {
         self.table_calls += 1;
@@ -737,10 +743,14 @@ pub fn ok_resp(op: u8, id: u64) -> Vec<u8> {
 /// The payload of E3-E7 (n = 3..=7), field by field as in §24.
 pub fn e_payload(n: usize) -> Vec<u8> {
     match n {
-        3 => sp("0100 0000000000000000 00112233445566778899aabbccddeeff 2a00000000000000 01 01 0100 01000000 01000000"),
+        3 => sp(
+            "0100 0000000000000000 00112233445566778899aabbccddeeff 2a00000000000000 01 01 0100 01000000 01000000",
+        ),
         4 => sp("0000 04 705f6d676d745f686f7374735f7634 00x17"),
         5 => sp("0000 04 18 0a2e0a00 00x12"),
-        6 => sp("00000000 6f1c2a9e0b7d4e11 6d676d742d737368 00x16 01 01 01 06 02 0000 00x18 00x21 0000 ffff 1600 1600 00x32"),
+        6 => sp(
+            "00000000 6f1c2a9e0b7d4e11 6d676d742d737368 00x16 01 01 01 06 02 0000 00x18 00x21 0000 ffff 1600 1600 00x32",
+        ),
         7 => hex(E7_SIG_HEX),
         _ => panic!("no payload for E{n}"),
     }
@@ -749,10 +759,7 @@ pub fn e_payload(n: usize) -> Vec<u8> {
 /// The request of E1-E8 (n = 1..=8).
 pub fn e_request(n: usize) -> Vec<u8> {
     let (head, payload): (&str, Vec<u8>) = match n {
-        1 => (
-            "01 01 0000 00x16 0100000000000000 1200",
-            sp("0100 S"),
-        ),
+        1 => ("01 01 0000 00x16 0100000000000000 1200", sp("0100 S")),
         2 => ("01 02 0000 S 0200000000000000 0000", Vec::new()),
         3 => ("01 10 0000 S 0300000000000000 2e00", e_payload(3)),
         4 => ("01 11 0000 S 0400000000000000 2300", e_payload(4)),
@@ -829,15 +836,7 @@ impl Reply {
     }
 
     /// Asserts the whole response against the 34-byte layout of §17.
-    pub fn expect(
-        &self,
-        op: u8,
-        session: [u8; 16],
-        id: u64,
-        status: u8,
-        reason: u8,
-        detail: u16,
-    ) {
+    pub fn expect(&self, op: u8, session: [u8; 16], id: u64, status: u8, reason: u8, detail: u16) {
         assert_eq!(
             hx(&self.raw),
             hx(&resp(op, session, id, status, reason, detail)),
@@ -1005,5 +1004,11 @@ impl Rig {
 
     pub fn committed_snap(&self) -> Option<Snap> {
         self.m.committed().map(|v| snap_view(&v))
+    }
+}
+
+impl Default for Rig {
+    fn default() -> Self {
+        Self::new()
     }
 }

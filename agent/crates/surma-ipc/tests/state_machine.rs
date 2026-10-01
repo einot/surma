@@ -301,7 +301,11 @@ fn injected_cases() -> Vec<Injected> {
             msg(OP_PING, ZERO16, 8, &[]),
             StatusCode::BadSession,
         ),
-        inj("X11 request ID", rq(OP_PING, 7, &[]), StatusCode::BadRequestId),
+        inj(
+            "X11 request ID",
+            rq(OP_PING, 7, &[]),
+            StatusCode::BadRequestId,
+        ),
         // Rejections at step 10 and later.
         inj(
             "SYNC_BEGIN in STAGING",

@@ -198,7 +198,10 @@ fn commit_refused_with_bad_generation(mut rig: Rig, label: &str) {
     let id = r.request_id();
     r.expect_rejected(OP_SYNC_COMMIT, id, REJ_BAD_GENERATION);
     assert_eq!(rig.m.state(), State::Idle, "{label}");
-    assert!(rig.b.commits.is_empty(), "{label}: commit must not be called");
+    assert!(
+        rig.b.commits.is_empty(),
+        "{label}: commit must not be called"
+    );
     assert!(rig.m.committed().is_none(), "{label}");
 }
 

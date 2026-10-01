@@ -77,7 +77,8 @@ fn canonical(k: usize) -> (u8, Vec<u8>) {
 
 fn payload_for(rng: &mut Rng, op: u8) -> Vec<u8> {
     match op {
-        OP_SYNC_BEGIN | OP_SYNC_SET | OP_SYNC_ELEMENT | OP_SYNC_RULE | OP_SYNC_COMMIT | OP_HELLO
+        OP_SYNC_BEGIN | OP_SYNC_SET | OP_SYNC_ELEMENT | OP_SYNC_RULE | OP_SYNC_COMMIT
+        | OP_HELLO
             if !rng.chance(4) =>
         {
             sample_payload(op)
@@ -257,7 +258,10 @@ fn check_step(ctx: &str, msg: &[u8], r: &Reply, rig: &Rig, before: &Before) {
     }
     let committed_after = rig.m.committed().map(|v| v.digest);
     if r.status != Ok {
-        assert_eq!(committed_after, before.committed, "{ctx}: committed changed");
+        assert_eq!(
+            committed_after, before.committed,
+            "{ctx}: committed changed"
+        );
     }
 
     // OK bodies have the §19 sizes.
@@ -529,7 +533,12 @@ fn every_extension_of_each_request_is_bad_message() {
     }
 }
 
-fn flip_each_bit(range: std::ops::Range<usize>, status: StatusCode, reason: Option<u8>, what: &str) {
+fn flip_each_bit(
+    range: std::ops::Range<usize>,
+    status: StatusCode,
+    reason: Option<u8>,
+    what: &str,
+) {
     for k in 1..=8usize {
         let req = e_request(k);
         for byte in range.clone() {

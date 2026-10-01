@@ -58,17 +58,35 @@ fn transport_flags_come_before_ancillary_data_and_before_the_length() {
         // MSG_TRUNC plus ancillary data gives TRUNCATED.
         (ping.clone(), t(true, false, true), 0x82, 9, BM_TRUNCATED),
         // MSG_CTRUNC plus ancillary data gives CONTROL_TRUNCATED.
-        (ping.clone(), t(false, true, true), 0x82, 9, BM_CONTROL_TRUNCATED),
+        (
+            ping.clone(),
+            t(false, true, true),
+            0x82,
+            9,
+            BM_CONTROL_TRUNCATED,
+        ),
         // Both truncation flags: MSG_TRUNC is checked first.
         (ping.clone(), t(true, true, false), 0x82, 9, BM_TRUNCATED),
         (ping.clone(), t(true, true, true), 0x82, 9, BM_TRUNCATED),
         (ping.clone(), t(false, false, true), 0x82, 9, BM_ANCILLARY),
         (ping.clone(), t(true, false, false), 0x82, 9, BM_TRUNCATED),
-        (ping.clone(), t(false, true, false), 0x82, 9, BM_CONTROL_TRUNCATED),
+        (
+            ping.clone(),
+            t(false, true, false),
+            0x82,
+            9,
+            BM_CONTROL_TRUNCATED,
+        ),
         // Ancillary data on a 5-byte message: ANCILLARY_DATA, op 0xFF, id 0.
         (five.clone(), t(false, false, true), 0xff, 0, BM_ANCILLARY),
         (five.clone(), t(true, false, false), 0xff, 0, BM_TRUNCATED),
-        (five.clone(), t(false, true, false), 0xff, 0, BM_CONTROL_TRUNCATED),
+        (
+            five.clone(),
+            t(false, true, false),
+            0xff,
+            0,
+            BM_CONTROL_TRUNCATED,
+        ),
         (vec![], t(true, false, true), 0xff, 0, BM_TRUNCATED),
         (vec![], t(false, false, true), 0xff, 0, BM_ANCILLARY),
         (short29, t(true, false, false), 0xff, 0, BM_TRUNCATED),
@@ -169,26 +187,76 @@ fn length_mismatch_when_payload_len_is_too_large_or_too_small() {
     let mut rig = idle();
     // payload_len 1, no payload (X6).
     let m = raw_msg(1, OP_PING, 0, SESSION, 9, 1, &[]);
-    expect_bad_message(&mut rig, &m, Transport::default(), 0x82, 9, BM_LENGTH_MISMATCH);
+    expect_bad_message(
+        &mut rig,
+        &m,
+        Transport::default(),
+        0x82,
+        9,
+        BM_LENGTH_MISMATCH,
+    );
     // payload_len 0 with one payload byte.
     let m = raw_msg(1, OP_PING, 0, SESSION, 9, 0, &[0]);
-    expect_bad_message(&mut rig, &m, Transport::default(), 0x82, 9, BM_LENGTH_MISMATCH);
+    expect_bad_message(
+        &mut rig,
+        &m,
+        Transport::default(),
+        0x82,
+        9,
+        BM_LENGTH_MISMATCH,
+    );
     // A HELLO-sized message that says 19 or 17.
     let m = raw_msg(1, OP_HELLO, 0, ZERO16, 9, 19, &[0; 18]);
-    expect_bad_message(&mut rig, &m, Transport::default(), 0x81, 9, BM_LENGTH_MISMATCH);
+    expect_bad_message(
+        &mut rig,
+        &m,
+        Transport::default(),
+        0x81,
+        9,
+        BM_LENGTH_MISMATCH,
+    );
     let m = raw_msg(1, OP_HELLO, 0, ZERO16, 9, 17, &[0; 18]);
-    expect_bad_message(&mut rig, &m, Transport::default(), 0x81, 9, BM_LENGTH_MISMATCH);
+    expect_bad_message(
+        &mut rig,
+        &m,
+        Transport::default(),
+        0x81,
+        9,
+        BM_LENGTH_MISMATCH,
+    );
     // The mismatch is decided at step 4, before the version: op is 0xFF then.
     let m = raw_msg(2, OP_PING, 0, SESSION, 9, 1, &[]);
-    expect_bad_message(&mut rig, &m, Transport::default(), 0xff, 9, BM_LENGTH_MISMATCH);
+    expect_bad_message(
+        &mut rig,
+        &m,
+        Transport::default(),
+        0xff,
+        9,
+        BM_LENGTH_MISMATCH,
+    );
     // And before the operation check: an unknown operation also gives 0xFF.
     let m = raw_msg(1, 0x7f, 0, SESSION, 9, 1, &[]);
-    expect_bad_message(&mut rig, &m, Transport::default(), 0xff, 9, BM_LENGTH_MISMATCH);
+    expect_bad_message(
+        &mut rig,
+        &m,
+        Transport::default(),
+        0xff,
+        9,
+        BM_LENGTH_MISMATCH,
+    );
     // A mismatch of one in every direction, for every request code.
     for op in REQUEST_CODES {
         let size = payload_size_of(op);
         let payload = sample_payload(op);
-        let too_big = raw_msg(1, op, 0, SESSION, 9, u16::try_from(size + 1).unwrap(), &payload);
+        let too_big = raw_msg(
+            1,
+            op,
+            0,
+            SESSION,
+            9,
+            u16::try_from(size + 1).unwrap(),
+            &payload,
+        );
         expect_bad_message(
             &mut rig,
             &too_big,
@@ -198,8 +266,15 @@ fn length_mismatch_when_payload_len_is_too_large_or_too_small() {
             BM_LENGTH_MISMATCH,
         );
         if size > 0 {
-            let too_small =
-                raw_msg(1, op, 0, SESSION, 9, u16::try_from(size - 1).unwrap(), &payload);
+            let too_small = raw_msg(
+                1,
+                op,
+                0,
+                SESSION,
+                9,
+                u16::try_from(size - 1).unwrap(),
+                &payload,
+            );
             expect_bad_message(
                 &mut rig,
                 &too_small,
@@ -314,7 +389,14 @@ fn step_4_beats_step_5() {
     // Bad version and a length mismatch: the framing error wins.
     let mut rig = idle();
     let m = raw_msg(2, OP_PING, 0, SESSION, 9, 1, &[]);
-    expect_bad_message(&mut rig, &m, Transport::default(), 0xff, 9, BM_LENGTH_MISMATCH);
+    expect_bad_message(
+        &mut rig,
+        &m,
+        Transport::default(),
+        0xff,
+        9,
+        BM_LENGTH_MISMATCH,
+    );
 }
 
 #[test]
@@ -462,7 +544,10 @@ fn every_response_has_version_1_flags_0_and_a_consistent_length() {
         (rq(OP_GET_STATUS, 3, &[]), Transport::default()),
         (rq(OP_SYNC_BEGIN, 4, min_hdr()), Transport::default()),
         (rq(OP_PING, 1, &[]), Transport::default()),
-        (raw_msg(9, OP_PING, 0, SESSION, 5, 0, &[]), Transport::default()),
+        (
+            raw_msg(9, OP_PING, 0, SESSION, 5, 0, &[]),
+            Transport::default(),
+        ),
         (rq(OP_SYNC_ABORT, 6, &[]), Transport::default()),
         (rq(OP_SYNC_ABORT, 7, &[]), Transport::default()),
         (rq(OP_FAILSAFE_ENTER, 8, &[]), Transport::default()),
@@ -497,10 +582,34 @@ fn heartbeat_case(label: &str, m: &[u8], tr: Transport, status: StatusCode, hear
 fn heartbeat_is_false_for_a_rejection_at_each_of_steps_2_to_9() {
     let n = Transport::default();
     let ping = rq(OP_PING, 9, &[]);
-    heartbeat_case("step 2 MSG_TRUNC", &ping, t(true, false, false), StatusCode::BadMessage, false);
-    heartbeat_case("step 2 MSG_CTRUNC", &ping, t(false, true, false), StatusCode::BadMessage, false);
-    heartbeat_case("step 3 ancillary", &ping, t(false, false, true), StatusCode::BadMessage, false);
-    heartbeat_case("step 4 too short", &[1, 2], n, StatusCode::BadMessage, false);
+    heartbeat_case(
+        "step 2 MSG_TRUNC",
+        &ping,
+        t(true, false, false),
+        StatusCode::BadMessage,
+        false,
+    );
+    heartbeat_case(
+        "step 2 MSG_CTRUNC",
+        &ping,
+        t(false, true, false),
+        StatusCode::BadMessage,
+        false,
+    );
+    heartbeat_case(
+        "step 3 ancillary",
+        &ping,
+        t(false, false, true),
+        StatusCode::BadMessage,
+        false,
+    );
+    heartbeat_case(
+        "step 4 too short",
+        &[1, 2],
+        n,
+        StatusCode::BadMessage,
+        false,
+    );
     heartbeat_case(
         "step 4 too long",
         &raw_msg(1, OP_PING, 0, SESSION, 9, 227, &[0; 227]),

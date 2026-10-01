@@ -4,10 +4,10 @@
 //! constants of §17/§18/§19, and the value encodings of `TableState` and
 //! `StartupReason` (§19 Status, §42, agent.proto). This file is the only place
 //! that checks the numeric values of `Operation::code()` and
-//! `rejection_number()`, and the only place that pins the numbers
-//! `StatusCode::code()` returns; `common.rs` and `framing.rs` call
-//! `StatusCode::code()` only to compare a response's status byte with the
-//! outcome's status.
+//! `rejection_number()`, and the place that checks the numbers
+//! `StatusCode::code()` returns directly against the spec's literal numbers;
+//! `common.rs` and `framing.rs` call `StatusCode::code()` only to compare it
+//! with a response's status byte and with the `ST_*` constants of `common.rs`.
 
 #![allow(
     clippy::unwrap_used,

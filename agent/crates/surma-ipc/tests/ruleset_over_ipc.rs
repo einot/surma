@@ -138,7 +138,9 @@ fn run_vector(v: &Vector, tally: &mut Tally) {
                     .push(format!("{}: committed() digest", v.name));
             }
             if rig.m.state() != State::Idle {
-                tally.failures.push(format!("{}: state after commit", v.name));
+                tally
+                    .failures
+                    .push(format!("{}: state after commit", v.name));
             }
         }
         "unknown_key" | "bad_signature" => {

@@ -478,7 +478,10 @@ fn x15_bad_generation_equal_to_committed() {
         },
     );
     assert_eq!(rig.b.commits.len(), 1, "commit not called again");
-    assert_eq!(rig.committed_snap(), Some(snap_of_vector(vector("minimal"))));
+    assert_eq!(
+        rig.committed_snap(),
+        Some(snap_of_vector(vector("minimal")))
+    );
 }
 
 #[test]
@@ -671,7 +674,10 @@ fn x21(flip_first_signature_byte: bool) {
             state: State::Idle,
         },
     );
-    assert!(rig.b.commits.is_empty(), "the backend is not asked to apply");
+    assert!(
+        rig.b.commits.is_empty(),
+        "the backend is not asked to apply"
+    );
     assert!(rig.m.committed().is_none(), "nothing committed");
 }
 
@@ -703,7 +709,10 @@ fn x22_equal_generation_table_absent_while_committed() {
             state: State::Idle,
         },
     );
-    assert_eq!(rig.committed_snap(), Some(snap_of_vector(vector("minimal"))));
+    assert_eq!(
+        rig.committed_snap(),
+        Some(snap_of_vector(vector("minimal")))
+    );
 }
 
 #[test]

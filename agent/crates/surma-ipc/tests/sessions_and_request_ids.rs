@@ -166,9 +166,7 @@ fn the_hello_response_carries_the_new_session_id() {
     assert_eq!(rig.m.state(), State::Idle);
 
     // Another session value is stored as sent.
-    let other: [u8; 16] = [
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-    ];
+    let other: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let mut rig = Rig::new();
     let r = rig.send(&msg(OP_HELLO, ZERO16, 1, &hello_payload(1, other)));
     r.expect(0x81, other, 1, ST_OK, 0, 0);
@@ -255,7 +253,12 @@ fn hello_in_staging_is_bad_state_or_bad_session_and_discards_staging() {
         let r = rig.begin(min_hdr());
         assert!(r.is_ok());
         assert_eq!(rig.m.state(), State::Staging);
-        let r = rig.send(&msg(OP_HELLO, header_session, 10, &hello_payload(1, SESSION)));
+        let r = rig.send(&msg(
+            OP_HELLO,
+            header_session,
+            10,
+            &hello_payload(1, SESSION),
+        ));
         assert!(!r.is_ok());
         assert_eq!(rig.m.state(), State::Idle);
     }
@@ -326,14 +329,55 @@ fn rejections_at_steps_2_to_9_consume_nothing() {
     let mut rig = Rig::new();
     assert!(rig.send(&hello_msg(5)).is_ok());
     let bad: Vec<(&str, Vec<u8>, Transport)> = vec![
-        ("truncated", rq(OP_PING, 6, &[]), Transport { truncated: true, ..Transport::default() }),
-        ("ctrunc", rq(OP_PING, 6, &[]), Transport { control_truncated: true, ..Transport::default() }),
-        ("ancillary", rq(OP_PING, 6, &[]), Transport { ancillary: true, ..Transport::default() }),
-        ("mismatch", raw_msg(1, OP_PING, 0, SESSION, 6, 3, &[]), Transport::default()),
-        ("version", raw_msg(2, OP_PING, 0, SESSION, 6, 0, &[]), Transport::default()),
-        ("operation", raw_msg(1, 0x7f, 0, SESSION, 6, 0, &[]), Transport::default()),
-        ("flags", raw_msg(1, OP_PING, 1, SESSION, 6, 0, &[]), Transport::default()),
-        ("session", msg(OP_PING, ZERO16, 6, &[]), Transport::default()),
+        (
+            "truncated",
+            rq(OP_PING, 6, &[]),
+            Transport {
+                truncated: true,
+                ..Transport::default()
+            },
+        ),
+        (
+            "ctrunc",
+            rq(OP_PING, 6, &[]),
+            Transport {
+                control_truncated: true,
+                ..Transport::default()
+            },
+        ),
+        (
+            "ancillary",
+            rq(OP_PING, 6, &[]),
+            Transport {
+                ancillary: true,
+                ..Transport::default()
+            },
+        ),
+        (
+            "mismatch",
+            raw_msg(1, OP_PING, 0, SESSION, 6, 3, &[]),
+            Transport::default(),
+        ),
+        (
+            "version",
+            raw_msg(2, OP_PING, 0, SESSION, 6, 0, &[]),
+            Transport::default(),
+        ),
+        (
+            "operation",
+            raw_msg(1, 0x7f, 0, SESSION, 6, 0, &[]),
+            Transport::default(),
+        ),
+        (
+            "flags",
+            raw_msg(1, OP_PING, 1, SESSION, 6, 0, &[]),
+            Transport::default(),
+        ),
+        (
+            "session",
+            msg(OP_PING, ZERO16, 6, &[]),
+            Transport::default(),
+        ),
         ("stale", rq(OP_PING, 5, &[]), Transport::default()),
     ];
     for (label, m, tr) in &bad {

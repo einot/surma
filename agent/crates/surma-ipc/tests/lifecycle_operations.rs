@@ -428,7 +428,11 @@ fn check_status(r: &Reply, s: &Status) {
     assert_eq!(b[11], u8::from(s.failsafe_active), "offset 11");
     assert_eq!(&b[12..16], &s.restore_count.to_le_bytes(), "offset 12");
     assert_eq!(b[16], u8::from(s.drift_detected), "offset 16");
-    assert_eq!(&b[17..19], &s.foreign_base_chains.to_le_bytes(), "offset 17");
+    assert_eq!(
+        &b[17..19],
+        &s.foreign_base_chains.to_le_bytes(),
+        "offset 17"
+    );
     assert_eq!(&b[19..23], &s.kernel_generation.to_le_bytes(), "offset 19");
     assert_eq!(&b[23..55], &s.ruleset_digest, "offset 23");
     assert_eq!(&b[55..57], &s.helper_schema.to_le_bytes(), "offset 55");
