@@ -397,7 +397,10 @@ fn the_reload_ends_the_failsafe_so_leave_is_bad_state_until_enter_then_ok() {
         let r = rig.send(&e_request(n));
         assert_eq!(hx(&r.raw), hx(&e_response(n)), "E{n}");
     }
-    assert!(!rig.b.failsafe_active, "the accepted reload ended the failsafe");
+    assert!(
+        !rig.b.failsafe_active,
+        "the accepted reload ended the failsafe"
+    );
     assert_eq!(rig.b.commits.len(), 1);
 
     // The failsafe is no longer active, so FAILSAFE_LEAVE is BAD_STATE, with
@@ -429,7 +432,10 @@ fn the_reload_ends_the_failsafe_so_leave_is_bad_state_until_enter_then_ok() {
     assert_eq!(rig.b.leaves[0].generation, 42);
     assert_eq!(hx(&rig.b.leaves[0].digest), E7_DIGEST_HEX);
     assert_eq!(rig.b.leaves[0], snap_of_vector(vector("minimal")));
-    assert!(!rig.b.failsafe_active, "the accepted leave ended the failsafe");
+    assert!(
+        !rig.b.failsafe_active,
+        "the accepted leave ended the failsafe"
+    );
 
     // After a successful reload STARTUP_COMPLETE is BAD_STATE.
     let r = rig.send(&rq(OP_STARTUP_COMPLETE, 11, &[1]));
@@ -460,7 +466,11 @@ fn a_failed_failsafe_leave_leaves_the_failsafe_active_so_leave_reaches_the_backe
     for attempt in 1..=2usize {
         let r = rig.op(OP_FAILSAFE_LEAVE, &[]);
         r.expect(0xa2, SESSION, r.request_id(), ST_APPLY_FAILED, 0, 5);
-        assert_eq!(rig.b.leaves.len(), attempt, "attempt {attempt}: backend reached");
+        assert_eq!(
+            rig.b.leaves.len(),
+            attempt,
+            "attempt {attempt}: backend reached"
+        );
         assert_eq!(rig.b.leaves[attempt - 1], minimal, "attempt {attempt}");
         assert!(rig.b.failsafe_active, "attempt {attempt}: still active");
         assert_eq!(rig.m.state(), State::Idle);

@@ -454,7 +454,10 @@ fn abort_in_idle_and_in_no_session_is_bad_state() {
     let mut rig = Rig::new();
     let r = rig.send(&msg(OP_SYNC_ABORT, ZERO16, 1, &[]));
     r.expect(0x95, ZERO16, 1, ST_BAD_STATE, 0, 0);
-    assert!(!r.heartbeat, "no session exists, so no heartbeat (§24, §41)");
+    assert!(
+        !r.heartbeat,
+        "no session exists, so no heartbeat (§24, §41)"
+    );
     assert_eq!(rig.m.state(), State::NoSession);
     assert!(rig.b.commits.is_empty());
 }
