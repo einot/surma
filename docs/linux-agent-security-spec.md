@@ -814,7 +814,7 @@ A length field may determine which part of the fixed buffer is interpreted, but 
 ### Allocation
 
 * The parser reads every field at a fixed offset. No field sizes an allocation, a copy or a loop. `payload_len` only has to equal the operation's fixed payload size (§19, §24); the payload is then read as a fixed-size record.
-* Everything the helper uses to stage and keep rulesets is allocated once, at initialization, from the compile-time limits `MAX_SETS`, `MAX_SET_ELEMENTS` and `MAX_RULES` (§20): two record buffers, each with room for that many decoded `SetDecl`, `SetElement` and `RuleRecord` records. One holds the committed ruleset, which the helper re-applies from memory (§42) and which `FAILSAFE_LEAVE` re-applies; the other is staged into. A successful `SYNC_COMMIT` swaps their roles. The committed ruleset is therefore intact for the whole time a new one is staged, whether the new one is then committed, aborted or rejected.
+* Everything the helper uses to stage and keep rulesets is allocated once, at initialization, from the compile-time limits `MAX_SETS`, `MAX_SET_ELEMENTS` and `MAX_RULES` (§20): two record buffers, each with room for that many decoded `SetDecl`, `SetElement` and `RuleRecord` records. One holds the committed ruleset, which the helper re-applies from memory while it is the reconciliation target (§42) and which `FAILSAFE_LEAVE` re-applies; the other is staged into. A successful `SYNC_COMMIT` swaps their roles. The committed ruleset is therefore intact for the whole time a new one is staged, whether the new one is then committed, aborted or rejected.
 * `SYNC_BEGIN` creates the record validator's working state (`Validator` in `surma-ruleset`). Its size is fixed by the same limits, not by the header being validated, and it is released when staging ends. Handling a message allocates nothing else.
 * A header that announces more records than the limits is rejected (`limit_exceeded`), and a record beyond the announced count is rejected (`unexpected_record`, §23). The records staged therefore never exceed the limits, and the buffers never grow.
 
@@ -976,7 +976,7 @@ The generation rule. A ruleset with generation `G` and digest `D` (the SHA-256 v
       equals the digest in its marker.
 ```
 
-The table's state and marker are the helper's current view (§42) at the moment of the check. Condition 1 closes a window that the table-based exceptions would otherwise open: between another tool deleting the table and the helper restoring it from memory (restores are rate-limited, §42), the table is absent, and without condition 1 an older ruleset signed for this host could be restored in its place.
+The table's state and marker are the helper's current view (§42) at the moment of the check. Condition 1 closes a window that the table-based exceptions would otherwise open: between another tool deleting the table and the helper restoring it from memory (restores are rate-limited, §42), the table is absent, and without condition 1 an older ruleset signed for this host could be restored in its place. Until this helper process has committed a ruleset, condition 1 does not apply: while the table is absent, or its marker records generation 0 (a table whose marker is unreadable, §42 Table marker, or a failsafe table built over an absent table or over one with an unreadable marker, §42 Failsafe batch), any correctly signed ruleset for this host passes, an older one included. This window is accepted (§56).
 
 `D` is known only once every announced record has been staged. At `SYNC_BEGIN` the rule is therefore evaluated without the last condition of case d, so a header whose generation equals the marker's is accepted tentatively. At `SYNC_COMMIT` the whole rule is evaluated again, with `D`, after the record count and before the signing key and the signature (the table above). Every refusal under the rule, including an equal generation with a different digest, is `bad_generation`; there is no separate code.
 
@@ -986,13 +986,17 @@ Case d is the reload after a service restart (§42). The rules survived in the k
 
 In AUDIT mode (ARCHITECTURE.md §4.4), the helper builds Layer 3 as log-and-accept instead of log-and-drop. Explicit rules in every layer, the preamble and the self-preservation rules are unchanged.
 
+The failsafe table is the exception: its default deny is always built as in ENFORCE, whatever the enforcement mode of the committed ruleset or of the table it replaces (§42 Failsafe batch). A successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` builds the default deny in the mode of the ruleset it applies, taken from that ruleset's signed header.
+
 ### Startup and failsafe
 
 `STARTUP_COMPLETE` (reason `NO_RULESET` or `RULESET_INVALID`) is accepted once, before the first commit, and only while the table is absent or its schema is outdated. The helper then reports readiness (§4) and marks the host unprotected in `GET_STATUS`.
 
 Exactly: in IDLE (§23), `STARTUP_COMPLETE` is allowed only if no `STARTUP_COMPLETE` has been accepted yet, this helper process has committed no ruleset, and the helper's current view of the table (§42) is absent or schema-outdated; otherwise it is rejected with `BAD_STATE`. A `STARTUP_COMPLETE` rejected for any reason does not count as the one accepted.
 
-`FAILSAFE_ENTER` replaces the layer chains with the local failsafe policy read at bootstrap (§9); `FAILSAFE_LEAVE` re-applies the committed ruleset. Neither changes the active generation; the table marker records whether the failsafe is active. A compromised Network Agent can enter the failsafe, but it could already withhold rulesets, so this adds no capability.
+`FAILSAFE_ENTER` is not one of these conditions, but it changes the view they read. A successful `FAILSAFE_ENTER` on an absent or schema-outdated table leaves the table present with the current schema (§42 Failsafe batch), so a `STARTUP_COMPLETE` sent after it is rejected with `BAD_STATE` and the helper does not report readiness for it (§4). The Network Agent therefore sends no `FAILSAFE_ENTER` until its startup sequence has ended (§42 Startup, Failsafe at startup). If a `FAILSAFE_ENTER` comes first anyway, for example from a compromised Network Agent, the helper reports readiness only after a later successful `SYNC_COMMIT` (§4, case 2). Without one, the start times out (`TimeoutStartSec`, §4), systemd restarts the unit, which leaves the kernel's rules as they are (§4 Stopping), and the new helper finds the failsafe table present with the current schema and reports readiness at startup (§4, case 1). A Network Agent that withholds the restore and `STARTUP_COMPLETE` already delays readiness at least as long, so this adds no capability.
+
+`FAILSAFE_ENTER` replaces the layer chains with the local failsafe policy read at bootstrap (§9), in one batch that rebuilds the whole table (§42 Failsafe batch); `FAILSAFE_LEAVE` re-applies the committed ruleset. Neither changes the active generation; the table marker records whether the failsafe is active. While the failsafe is active, the helper restores the failsafe table, never the committed ruleset, if another tool changes or deletes the table (§42 Changes by other tools). A compromised Network Agent can enter the failsafe, but it could already withhold rulesets, so this adds no capability, with two exceptions, both of which cut the host down to the traffic the failsafe policy allows (§56): where the table is absent, `FAILSAFE_ENTER` creates the failsafe table on a host that had none of Surma's rules; and on a host in AUDIT mode, the failsafe's default deny drops instead of logging and accepting (Enforcement mode, above).
 
 Exactly:
 
@@ -1000,8 +1004,9 @@ Exactly:
 * `FAILSAFE_ENTER` is allowed in IDLE whether or not the failsafe is already active; if it is, the policy is applied again.
 * `FAILSAFE_LEAVE` is allowed in IDLE only while the failsafe is active and this helper process holds a committed ruleset in memory; otherwise it is rejected with `BAD_STATE`.
 * A successful `SYNC_COMMIT` installs the new ruleset's layer chains and so ends the failsafe; the marker records it as inactive. This includes a reload after a service restart (case d of the generation rule, §42), which is also what gives a restarted helper the committed ruleset that `FAILSAFE_LEAVE` needs.
-* Whether the failsafe is active is read from the helper's current view of the table (§42), whose marker records it. The view reflects every batch the kernel has accepted: after a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` it shows the failsafe inactive, and after a successful `FAILSAFE_ENTER` it shows it active.
-* If the kernel refuses either batch, the response is `APPLY_FAILED` and nothing changed.
+* Whether the failsafe is active is read from the helper's current view of the table (§42). The view reflects every batch the kernel has accepted: after a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` it shows the failsafe inactive, and after a successful `FAILSAFE_ENTER` it shows it active, until the next of these succeeds. In the view, the failsafe flag follows the helper's reconciliation target (§42 Changes by other tools), the record of the last batch it applied, not the marker now in the kernel, so a change or deletion of the table by another tool does not change it.
+* A helper process that has applied no batch, after a service restart, has no reconciliation target. Until it has one, the view shows the failsafe flag recorded in the marker, and the failsafe as inactive if the table is absent or its marker cannot be read in full. Such a helper neither ends nor restores the failsafe by itself: the reload (§42 Startup) or another successful `SYNC_COMMIT` ends it, and a successful `FAILSAFE_ENTER` makes the failsafe table its target.
+* If the kernel refuses either batch, the response is `APPLY_FAILED` and nothing changed, neither the table nor the reconciliation target.
 
 ### Status
 
@@ -1026,7 +1031,7 @@ struct Status {                                // 77 bytes; offset in bytes
 }
 ```
 
-The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
+The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
 
 The Network Agent polls `GET_STATUS` (every 30 seconds by default) and reports changes to the controller. The helper never sends unsolicited messages.
 
@@ -2116,6 +2121,8 @@ The ruleset digest in the marker is the full 32-byte value the signature was ver
 
 The helper schema version identifies the fixed parts that the helper builds itself: preamble, self-preservation rules and default deny. When an agent upgrade changes them, the marker's schema no longer matches, and the table is rebuilt from the saved ruleset even though the generation has not changed.
 
+A schema change changes the fixed parts, never the marker's encoding. Every helper schema encodes the generation, the full digest, the enforcement mode, the failsafe flag and the schema version in the same way; a later schema may add fields after them but never changes theirs. A helper can therefore read the generation and the digest from a marker that an earlier helper wrote, and does so for the failsafe batch (below). A marker that does not have this form, or that cannot be read in full, for example one damaged by another tool, is unreadable. A table whose marker is unreadable is reported as schema-outdated with generation 0, never as present with the current schema (above). The helper therefore does not report readiness for it at startup (§4), the Network Agent restores its saved ruleset over it or sends `STARTUP_COMPLETE` (§19), and any correctly signed ruleset for this host passes the generation rule for it (case b), an older one included. Only a process with `CAP_NET_ADMIN` can damage a marker, and such a process could as well delete the table, which opens the same window (case a, §56).
+
 ### Startup
 
 ```
@@ -2136,7 +2143,11 @@ Network Agent connects to the controller and reports the active
 Controller sends a newer signed ruleset if its desired generation is higher
 ```
 
-Reload. After a service restart the rules are still in the kernel, but the new helper process holds no ruleset in memory. Until it holds one, it cannot restore the table after another tool changes it (Changes by other tools, below) and cannot perform `FAILSAFE_LEAVE` (§19); it can only detect and report the change. The Network Agent therefore sends its saved ruleset even though the table is present. If that ruleset is the one the marker records, with the same generation and digest, the helper accepts it (§19, generation rule case d), replaces the table with it in one batch, and holds it from then on. The replacement changes no policy. Like every commit it re-creates the table, so the rules' counters start again from zero, and it ends the failsafe if the failsafe was active (§19). If the saved ruleset is not the one the marker records, for example because the Network Agent exited between a commit and saving the file, the helper rejects it with `bad_generation`, the table stays as it is, and the helper holds no ruleset until the controller sends a newer one.
+Reload. After a service restart the rules are still in the kernel, but the new helper process holds no ruleset in memory. Until it holds one, it cannot restore the ruleset after another tool changes the table (Changes by other tools, below) and cannot perform `FAILSAFE_LEAVE` (§19); unless a `FAILSAFE_ENTER` has succeeded in the meantime, it can only detect and report the change. The Network Agent therefore sends its saved ruleset even though the table is present. If that ruleset is the one the marker records, with the same generation and digest, the helper accepts it (§19, generation rule case d), replaces the table with it in one batch, and holds it from then on. The replacement changes no policy. Like every commit it re-creates the table, so the rules' counters start again from zero, and it ends the failsafe if the failsafe was active (§19). If the saved ruleset is not the one the marker records, for example because the Network Agent exited between a commit and saving the file, the helper rejects it with `bad_generation`, the table stays as it is, and the helper holds no ruleset until the controller's ruleset is committed (Resend, below).
+
+Failsafe at startup. The Network Agent sends `FAILSAFE_ENTER` only after the branch it took above has ended: after a successful `SYNC_COMMIT`, after an accepted `STARTUP_COMPLETE`, or, on the branch for a present table, after the reload has been answered, whatever its status. The helper does not enforce this order. A `FAILSAFE_ENTER` accepted while the helper is still waiting for the Network Agent (table absent or schema outdated, nothing committed, no `STARTUP_COMPLETE` accepted) builds the failsafe table (Failsafe batch, below). The table is then present with the current schema, so `STARTUP_COMPLETE` is rejected with `BAD_STATE`, and readiness waits for a successful `SYNC_COMMIT` or, failing that, for the start timeout and the restart that follows, after which the new helper finds the failsafe table and reports readiness at startup (§4, §19).
+
+Resend. A helper that holds no committed ruleset reports `active_generation` 0, whatever the marker records (§19 Status), and the Network Agent reports that value to the controller unchanged. The controller SHALL send its desired ruleset whenever the reported active generation is lower than its desired generation, so it also sends it to a helper that holds nothing: after a service restart whose reload was refused or could not be sent, including while the failsafe is active. The rest of the controller's procedure (what it does with the outcome: outcome attribution, streams, resend limits, recompile, alert, recovery and controller state) was moved to `docs/controller-recovery-design.md` on 2026-10-05.
 
 ### Generations
 
@@ -2157,14 +2168,18 @@ If the saved ruleset is missing or rejected, the agent sends `STARTUP_COMPLETE`,
 Any process with `CAP_NET_ADMIN` can change or delete `table inet surma`. The most common cause is the distribution's `nftables.service`, whose configuration usually starts with `flush ruleset`. Restoring the table SHALL NOT depend on the controller:
 
 * The helper keeps the committed ruleset in its preallocated staging buffers. After a service restart it has one only from the reload (Startup, above) or a newer commit onwards.
+* It keeps a **reconciliation target**: the table that the last batch it applied built. After a successful `SYNC_COMMIT` (the reload included) or `FAILSAFE_LEAVE`, the target is the committed ruleset; after a successful `FAILSAFE_ENTER`, it is the failsafe table (Failsafe batch, below), which needs no committed ruleset. The target changes in the same step in which the kernel accepts the batch, before the helper handles another event. A batch the kernel refuses leaves the target unchanged, and so does a re-apply. A helper process that has applied no batch has no target: after a service restart, until the reload, another commit or a `FAILSAFE_ENTER` succeeds.
 * It subscribes to the `NFNLGRP_NFTABLES` netlink group and receives an event after every ruleset change on the host.
-* After each event it checks `table inet surma`. If the table is missing, or its marker or object counts differ from the committed ruleset, the helper re-applies the ruleset from memory at once, increments `restore_count`, and logs the event.
+* After each event it checks `table inet surma` against its target. If the table is missing, or its marker or object counts differ from the target, the helper re-applies the target from memory at once, increments `restore_count`, and logs the event. While the target is the failsafe table, the helper therefore restores the failsafe table, never the committed ruleset; only a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` ends the failsafe (§19). The events that the helper's own batches raise go through the same check and find the table equal to the target, so they cause no re-apply.
+* A helper without a target re-applies nothing. It detects and reports the change (`table_state`, `drift_detected`, the logs) and leaves the table as it is. In particular, a restarted helper whose table's marker records the failsafe as active neither restores the failsafe table nor ends the failsafe until it has a target (§19).
 * Re-applies are rate-limited to at most one per second, so the helper and another tool cannot fight at full speed. The count and the logs make such a conflict visible.
 * To remove Surma's rules deliberately, stop the unit first (§4).
 
+The helper's current view of the table, which §19 uses, is the table's state and marker as the helper last saw them: updated by every batch the kernel accepts and by every event the helper handles. Events are handled between messages, never while a message is being handled. The one exception is the failsafe flag, which follows the target while there is one (§19 Startup and failsafe).
+
 The helper also counts base chains from other tables on Surma's hooks, because their drops affect Surma's policy (ARCHITECTURE.md §4.2). The helper's single-threaded loop waits on the IPC socket, the event socket and its timers with `poll()` (§53).
 
-Milestone 1a compares table presence, the marker and object counts. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each committed rule's netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
+Milestone 1a compares table presence, the marker and object counts with the target. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
 
 ### Commit batch
 
@@ -2177,6 +2192,30 @@ base chains: preamble, jumps, default deny
 ```
 
 Deleting a table that does not exist would fail the whole batch, so the batch always creates the table first. This is the same idiom `nft -f` uses. The kernel applies the batch atomically: either the complete new ruleset is in place, or the old one is untouched.
+
+### Failsafe batch
+
+```
+NEWTABLE inet surma       (does nothing if the table exists)
+DELTABLE inet surma
+NEWTABLE inet surma
+failsafe layer chains, marker chain
+base chains: preamble, jumps, default deny
+```
+
+`FAILSAFE_ENTER` (§19) and every re-apply of the failsafe table (Changes by other tools, above) use this batch. It has the shape of the commit batch, so it is atomic and applies in the same way whether the table is present, schema-outdated or absent. Its layer chains are the failsafe policy read at bootstrap (§9, ARCHITECTURE.md §25.3), which uses no sets; nothing of the committed ruleset is part of it. The preamble, self-preservation rules and default deny are the helper's own, the same as a commit builds, except that the default deny is always built as in ENFORCE, whatever the enforcement mode of the committed ruleset or of the table the batch replaces (§19 Enforcement mode).
+
+The marker records the failsafe as active, the current helper schema, and the enforcement mode ENFORCE, the mode its default deny is built in. Its generation and digest are taken from the first of these that applies:
+
+1. the ruleset this helper process holds committed;
+2. the failsafe table that is already the reconciliation target, whose marker is then written again unchanged;
+3. the helper's current view of the table: the generation the view reports for it, and the digest from its marker if the marker is readable, that is, for a table present with the current schema and for a schema-outdated table whose marker an earlier helper wrote (Table marker, above); for an absent table, or a table whose marker is unreadable (which the view reports as schema-outdated with generation 0, Table marker, above), generation 0 and an all-zero digest.
+
+The failsafe batch therefore keeps the generation that the helper knows the table to have, and it never makes the §19 generation rule accept a ruleset that the rule would refuse for the table the batch replaces. With a committed ruleset, condition 1 decides, whatever the marker shows. Without one, for a table present with the current schema, the marker keeps its generation and digest. For a schema-outdated table, the table now has the current schema, so cases c and d take the place of case b: case c accepts a greater generation, as case b did, and case d accepts an equal generation only for the ruleset the old marker records, with the same digest, where case b accepted any ruleset with that generation. For an absent table, case c with generation 0 accepts exactly the rulesets that case a accepted, and for a table whose marker is unreadable, exactly the rulesets that case b with generation 0 accepted; case d cannot apply to either, because no ruleset's digest is all zero (short of a SHA-256 preimage), and none is needed, since case c already accepts every generation above 0. Without a committed ruleset, the marker's generation is therefore always the one the view reported for the table the first failsafe batch replaced, so no ruleset with a smaller generation becomes acceptable, and an equal generation is accepted only with the digest that table's marker recorded. Restoring the failsafe table needs neither the committed ruleset nor the table itself: the helper holds the failsafe policy from bootstrap and knows the marker its last failsafe batch wrote.
+
+After a service restart the failsafe table is still in the kernel (§4 Stopping), and the new helper ends the failsafe only with a successful `SYNC_COMMIT` (§19). The failsafe marker lets the reload (Startup, above) pass whenever the saved ruleset is the one the helper knew the table to have: the committed ruleset (source 1), the ruleset the old marker records (source 3, by case d), or, for an absent table or one whose marker was unreadable, any correctly signed ruleset for this host (case c with generation 0), without the controller. If the reload is refused or cannot be sent, the controller's ruleset ends the failsafe (Startup, Resend). What the controller does if that ruleset is refused was moved to `docs/controller-recovery-design.md` on 2026-10-05.
+
+The failsafe marker's mode is never carried forward. The next successful `SYNC_COMMIT` (the reload included) or `FAILSAFE_LEAVE` builds the default deny in the mode of the ruleset it applies, from that ruleset's signed header, and writes that mode to the marker; no batch takes its enforcement mode from a failsafe marker.
 
 ---
 
@@ -2272,8 +2311,40 @@ a platform DROP cuts an established connection; a team DROP does not
 table deleted by another tool (nft flush ruleset,
     systemctl restart nftables) → restored from memory
 table altered by another tool → restored, drift reported
+failsafe entered → no re-apply follows the failsafe batch's own event;
+    table then deleted or altered by another tool → the failsafe table
+    is restored, the committed ruleset is not applied, and the
+    failsafe stays active until FAILSAFE_LEAVE or a commit
 service restart with the table present → reload of the saved ruleset;
     table then deleted by another tool → restored from memory
+service restart while the failsafe is active, before the reload →
+    failsafe reported active from the marker, nothing re-applied if the
+    table changes; after FAILSAFE_ENTER, table deleted → failsafe table
+    restored with the marker's generation and digest
+FAILSAFE_ENTER with the table absent or schema-outdated → failsafe
+    table built with the marker of §42 Failsafe batch
+FAILSAFE_ENTER on a host in AUDIT mode → the failsafe's default deny
+    drops and the marker records ENFORCE; FAILSAFE_LEAVE, or a commit of
+    an AUDIT ruleset, → the default deny logs and accepts again and the
+    marker records AUDIT
+schema-outdated table, nothing committed, FAILSAFE_ENTER → the failsafe
+    marker keeps the old marker's generation and digest; service
+    restart → the reload of the saved ruleset at that generation passes
+    (case d) and ends the failsafe; the same generation with another
+    digest, or a smaller generation, is refused
+table whose marker is unreadable (damaged by another tool) → reported
+    schema-outdated with generation 0; no READY=1 at startup; the saved
+    ruleset is restored over it (case b)
+FAILSAFE_ENTER on a table whose marker is unreadable → failsafe marker
+    with generation 0 and an all-zero digest; service restart → the
+    reload of the saved ruleset passes case c without the controller and
+    ends the failsafe
+marker written by each earlier helper schema → the current helper reads
+    its generation, digest, mode, failsafe flag and schema in full
+service restart with the table present and the reload refused or not
+    sent → GET_STATUS reports active_generation 0, an all-zero
+    ruleset_digest and enforcement_mode 0 (ENFORCE if the failsafe is
+    active) until a commit succeeds
 helper schema upgrade → table rebuilt from the saved ruleset
 kernel error during commit
 ```
@@ -2288,7 +2359,12 @@ restore hangs: boot continues after TimeoutStartSec
 helper hangs: the watchdog restarts the unit
 repeated crashes: the unit keeps restarting
 nftables.service enabled at boot: Surma's table is present afterwards
+service restart while the failsafe is active, reload refused → the
+    controller resends its ruleset (active generation 0), whose commit
+    ends the failsafe
 ```
+
+The controller-side test entries (recompile, alert, attribution, resend limits, streams, controller state) were moved to `docs/controller-recovery-design.md` on 2026-10-05.
 
 ### Test harness
 
@@ -2695,9 +2771,9 @@ the ability to install a ruleset the controller did not sign
 Within `table inet surma`, the attacker can:
 
 * withhold updates, leaving the current ruleset in place;
-* enter the local failsafe policy;
-* report false status to the controller;
-* while the table is absent and the helper process has committed no ruleset yet, restore an older ruleset signed for this host (§19, generation rule case a): at boot, or after a service restart if another tool deleted the table before the reload (§42);
+* enter the local failsafe policy, which the helper then restores against other tools' changes until a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` (§42); where the table is absent, this creates the failsafe table, cutting a host that had none of Surma's rules down to what the failsafe policy allows, and on a host in AUDIT mode it does the same, because the failsafe's default deny always drops (§19). The failsafe table also stays in the kernel across service restarts, until a `SYNC_COMMIT` of an acceptable ruleset (the reload at startup, or the controller's ruleset, §42 Startup) or, where its conditions hold, a `FAILSAFE_LEAVE`;
+* report false status to the controller, including a false `active_generation` and false refusals. The controller therefore bases no limit on these reports (`docs/controller-recovery-design.md`, moved there on 2026-10-05);
+* while this helper process has committed no ruleset and the table is absent or its marker records generation 0, restore an older ruleset signed for this host (§19, generation rule cases a, b and c): at boot; after a service restart if another tool deleted the table, or damaged its marker, before the reload (an unreadable marker counts as generation 0, §42 Table marker); or after a `FAILSAFE_ENTER` on such a table, whose failsafe marker records generation 0 (§42 Failsafe batch);
 * change `/var/lib/surma/host-id`, which the service user can write, so that after the next restart the helper accepts rulesets signed for a different host.
 
 Every ruleset the attacker can install was signed by the controller. The attacker can also use whatever the Network Agent itself can do: outbound connections allowed by `IPAddressAllow=`, and files in `/var/lib/surma`.
@@ -2796,9 +2872,9 @@ The implementation is considered security-architecture compliant only if all of 
 
 [ ] The unit reports ready only after the host is protected, or after the agent reported that nothing can be restored.
 
-[ ] The helper rejects rulesets with an invalid signature, another host's ID, an older generation, or unknown required features.
+[ ] The helper rejects rulesets with an invalid signature, another host's ID, an older generation, or unknown required features. The one accepted exception for an older generation is the window of §56: nothing committed yet by this helper process, and the table absent or its marker at generation 0.
 
-[ ] If another tool deletes or changes table inet surma, the helper restores it from memory without the controller.
+[ ] If another tool deletes or changes table inet surma, the helper restores it from memory without the controller: the committed ruleset, or the failsafe table while the failsafe is active.
 
 [ ] A hung helper is restarted by the systemd watchdog.
 
