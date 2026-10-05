@@ -291,11 +291,14 @@ pub trait Backend {
     /// §42 Failsafe batch), whether the table is present, schema-outdated
     /// or absent, with the default deny always built as in ENFORCE and the
     /// marker recording ENFORCE and the generation and digest that §42
-    /// Failsafe batch prescribes. For a replaced table, the backend reads
-    /// the old marker's digest itself when that marker is readable; an
-    /// absent table or an unreadable marker gives generation 0 and an
-    /// all-zero digest. On `Ok`, `table()` reports the table present with
-    /// the current schema, and `failsafe_active == true` from then on,
+    /// Failsafe batch prescribes, from the first source that applies: the
+    /// ruleset the helper holds committed; else the failsafe target, whose
+    /// marker is written again unchanged; else, when the helper holds
+    /// neither, the view's generation and the old marker's digest, which
+    /// the backend reads itself when that marker is readable (an absent
+    /// table or an unreadable marker gives generation 0 and an all-zero
+    /// digest). On `Ok`, `table()` reports the table present with the
+    /// current schema, and `failsafe_active == true` from then on,
     /// whatever another tool does to the table, until a later `commit` or
     /// `failsafe_leave` returns `Ok`. On `Err`, nothing changed and
     /// `table()` reports what it reported before.
@@ -865,7 +868,8 @@ judgement calls are the architect's and are open to challenge.
     shipped yet, so the rule costs nothing now.
 56. **A table whose marker is unreadable is reported as schema-outdated
     with generation 0, and a failsafe batch over it writes generation 0
-    and an all-zero digest** (§42 Table marker, Failsafe batch). *The
+    and an all-zero digest when the helper holds neither a committed
+    ruleset nor a failsafe target** (§42 Table marker, Failsafe batch). *The
     classification was decided by the user on 2026-10-05 (D2), following
     the recommendation of the session, the architect and the auditor.*
     As first written on 2026-10-04, this assumption gave the failsafe
@@ -1362,7 +1366,9 @@ recommendations").
 - **D2, unreadable markers** (assumptions 36, 56).
   - A table whose marker is unreadable is classified as schema-outdated
     with generation 0.
-  - A failsafe batch over it writes generation 0 and an all-zero digest.
+  - A failsafe batch over it writes generation 0 and an all-zero digest
+    when the helper holds neither a committed ruleset nor a failsafe
+    target (§42 Failsafe batch, source 3).
   - The honest reload passes case c without the controller.
   - The window accepted is that of N2.
 - **D3, attribution.** Decided by the user on 2026-10-05; moved verbatim
@@ -1397,7 +1403,9 @@ recommendations").
 None in any signature, status code, rejection code, wire byte, worked
 example, proto message or machine behaviour. The doc comments change:
 - `TableView::generation`: an unreadable marker reads as generation 0;
-- `Backend::failsafe_enter`: an unreadable marker gives generation 0;
+- `Backend::failsafe_enter`: an unreadable marker gives generation 0
+  when the helper holds neither a committed ruleset nor a failsafe
+  target;
 - `Backend::status`: `enforcement_mode` follows `active_generation`.
 
 ## Amendment of 2026-10-05, second round: clarifications of D1 and D3
@@ -1481,6 +1489,9 @@ change:
   (§19 Startup and failsafe, §42 Failsafe at startup; assumption 53).
 - The item on controller-side tests in §44 was moved to the checklist of
   docs/controller-recovery-design.md on 2026-10-05.
+- A helper-side test: FAILSAFE_ENTER with a committed ruleset after
+  another tool deleted the table gives the committed generation and
+  digest, not generation 0 (spec §44, §42 Failsafe batch).
 
 ## Tightened sentences
 
@@ -1940,6 +1951,19 @@ left behind; no rule changed.
 - ADR: the moves listed in "Amendment of 2026-10-05, third round", with
   stubs for assumptions 61 and 63-67, for the moved parts of 58, and for
   the second-round section.
+- ADR Public API, `Backend::failsafe_enter` (2026-10-05), "For a replaced
+  table, the backend reads the old marker's digest itself when that
+  marker is readable; an absent table or an unreadable marker gives
+  generation 0 and an all-zero digest." became "..., from the first
+  source that applies: the ruleset the helper holds committed; else the
+  failsafe target, whose marker is written again unchanged; else, when
+  the helper holds neither, the view's generation and the old marker's
+  digest, which the backend reads itself when that marker is readable
+  (an absent table or an unreadable marker gives generation 0 and an
+  all-zero digest)." The same condition was added to assumption 56, the
+  D2 bullet and the 2026-10-05 Public API change, and to the spec §44
+  entry for an unreadable marker. Corrected after a supervisor finding on
+  2026-10-05; the spec's rules are unchanged; nothing else changed.
 
 ## Consequences
 

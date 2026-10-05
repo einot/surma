@@ -2335,7 +2335,8 @@ schema-outdated table, nothing committed, FAILSAFE_ENTER → the failsafe
 table whose marker is unreadable (damaged by another tool) → reported
     schema-outdated with generation 0; no READY=1 at startup; the saved
     ruleset is restored over it (case b)
-FAILSAFE_ENTER on a table whose marker is unreadable → failsafe marker
+FAILSAFE_ENTER on a table whose marker is unreadable, nothing committed,
+    no failsafe target → failsafe marker
     with generation 0 and an all-zero digest; service restart → the
     reload of the saved ruleset passes case c without the controller and
     ends the failsafe
