@@ -222,10 +222,17 @@ impl Transport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableView {
     pub state: TableState,
-    /// The marker's generation; ignored when the table is absent.
+    /// The marker's generation; ignored when the table is absent. A table
+    /// whose marker is unreadable is reported as `SchemaOutdated` with
+    /// generation 0 (§42 Table marker).
     pub generation: u64,
     /// The marker's digest; ignored unless the table is present.
     pub digest: [u8; 32],
+    /// Whether the failsafe is active (§19 Startup and failsafe). Follows
+    /// the reconciliation target, the last batch the helper applied (§42
+    /// Changes by other tools), not the marker now in the kernel; while the
+    /// helper has applied no batch, it is the marker's flag, and `false` if
+    /// the table is absent or its marker cannot be read in full.
     pub failsafe_active: bool,
 }
 
@@ -306,23 +313,54 @@ pub struct Config {
 /// What the helper implements for the machine: the table, the kernel and the
 /// status counters (§24 step 14).
 pub trait Backend {
-    /// The current view of the table. The machine relies on no side effect
-    /// and may call this any number of times while it handles a message. It
-    /// reflects every batch the kernel has accepted (§19, §42).
+    /// The current view of the table (§42). The machine relies on no side
+    /// effect and may call this any number of times while it handles a
+    /// message. It reflects every batch the kernel has accepted (§19, §42):
+    /// once `commit`, `failsafe_enter` or `failsafe_leave` has returned
+    /// `Ok`, the table is present with the current schema until another
+    /// tool changes it. Its `failsafe_active` follows the last batch the
+    /// helper applied (the reconciliation target, §42), not later changes by
+    /// other tools; while the helper has applied no batch, it is the
+    /// marker's flag, and `false` if the table is absent or its marker
+    /// cannot be read in full.
     fn table(&mut self) -> TableView;
-    /// Applies a verified ruleset as one atomic batch (§42). On `Ok`, the
-    /// batch wrote the marker with the failsafe inactive, so `table()`
-    /// reports `failsafe_active == false` from then on. On `Err`, nothing
-    /// changed and `table()` reports what it reported before.
+    /// Applies a verified ruleset as one atomic whole-table batch (§42
+    /// Commit batch), its default deny in the ruleset's enforcement mode.
+    /// On `Ok`, the batch wrote the marker with the failsafe inactive, so
+    /// `table()` reports `failsafe_active == false` from then on, whatever
+    /// another tool does to the table, until a later `failsafe_enter`
+    /// returns `Ok`. On `Err`, nothing changed and `table()` reports what
+    /// it reported before.
     fn commit(&mut self, ruleset: &RulesetView<'_>) -> Result<(), ApplyError>;
     /// `STARTUP_COMPLETE` was accepted (§4, §19).
     fn startup_complete(&mut self, reason: StartupReason);
-    /// Applies the failsafe policy (§19). On `Ok`, `table()` reports
-    /// `failsafe_active == true` from then on; on `Err`, nothing changed.
+    /// Applies the failsafe policy as one atomic whole-table batch (§19,
+    /// §42 Failsafe batch), whether the table is present, schema-outdated
+    /// or absent, with the default deny always built as in ENFORCE and the
+    /// marker recording ENFORCE and the generation and digest that §42
+    /// Failsafe batch prescribes, from the first source that applies: the
+    /// ruleset the helper holds committed; else the failsafe target, whose
+    /// marker is written again unchanged; else, when the helper holds
+    /// neither, the view's generation and the old marker's digest, which
+    /// the backend reads itself when that marker is readable (an absent
+    /// table or an unreadable marker gives generation 0 and an all-zero
+    /// digest). On `Ok`, `table()` reports the table present with the
+    /// current schema, and `failsafe_active == true` from then on,
+    /// whatever another tool does to the table, until a later `commit` or
+    /// `failsafe_leave` returns `Ok`. On `Err`, nothing changed and
+    /// `table()` reports what it reported before.
     fn failsafe_enter(&mut self) -> Result<(), ApplyError>;
-    /// Re-applies `committed` in place of the failsafe policy. On `Ok`,
-    /// `table()` reports `failsafe_active == false` from then on; on `Err`,
-    /// nothing changed.
+    /// Re-applies `committed` in place of the failsafe policy, as the
+    /// commit batch would (§42 Commit batch), its default deny in the
+    /// committed ruleset's enforcement mode. On `Ok`, `table()` reports
+    /// `failsafe_active == false` from then on, whatever another tool does
+    /// to the table, until a later `failsafe_enter` returns `Ok`. On `Err`,
+    /// nothing changed and `table()` reports what it reported before.
     fn failsafe_leave(&mut self, committed: &RulesetView<'_>) -> Result<(), ApplyError>;
+    /// The §19 Status. `active_generation`, `ruleset_digest` and
+    /// `enforcement_mode` are those of the ruleset the helper holds
+    /// committed, and 0, all zero and 0 while it holds none, whatever the
+    /// table's marker records, except that `enforcement_mode` is ENFORCE
+    /// while the failsafe is active (§19 Status, §42 Startup, Resend).
     fn status(&mut self) -> Status;
 }
