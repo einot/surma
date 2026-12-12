@@ -101,7 +101,7 @@ supervisor), adapted for Surma from the agent-kit-skills kit
 the wiring is in `.claude/settings.json`.
 
 The two guard scripts and the kit's skills are vendored, unedited, from
-kit commit `33d2f84` (CI green; it is `bd5754f` plus the fixes for three bypasses found by an audit of this deployment). Nothing is fetched at install time.
+kit commit `4a4fae9` (CI green). Nothing is fetched at install time.
 Verify the scripts with:
 
 ```bash
@@ -109,8 +109,8 @@ shasum -a 256 .claude/hooks/path-guard.sh .claude/hooks/bash-guard.sh
 ```
 
 ```text
-b1914152d91e8deb613e557f69dfc1cdbad211abd13d86613f4cd94f37676234  .claude/hooks/path-guard.sh
-4fada55877f859b69a8c5dc67824455fd81090dd2306037ff5797ef327863ae8  .claude/hooks/bash-guard.sh
+db4d021269f21ddac9eca4beabda6e10639c9293a26e6d2420a70c5562415cb1  .claude/hooks/path-guard.sh
+533a3d5109a9284437901b4e07c9444c13cf964513034836b2f8024a1ecc67d0  .claude/hooks/bash-guard.sh
 ```
 
 To update them, copy the new versions from a reviewed kit commit, update
@@ -119,12 +119,15 @@ this record, and treat it as a security-relevant change (it goes to
 `bash` and `jq` (macOS's `/bin/bash` 3.2 is fine for the guards enabled
 here; see the kit's README for the one difference under bash 3.2).
 
-The guards were hardened after an audit of this deployment (zsh runs approved
-commands, the macOS volume is case-insensitive, and `grep` is ugrep): a
-parenthesis outside quotes and `~[` are refused, `DENY_GLOBS` match without
-regard to case (`ALLOW_GLOBS` and `EXEMPT_GLOBS` stay exact), and `grep` has an
-option rule. The security auditors still have no Bash; `CLAUDE.md`, under
-*Disabled CI coverage*, says what has to happen before it comes back.
+The guards were hardened after an audit of this deployment (zsh runs
+approved commands, the macOS volume is case-insensitive, and `grep` is
+ugrep). A guarded path outside printable ASCII is refused, `DENY_GLOBS`
+match without regard to case (`ALLOW_GLOBS` and `EXEMPT_GLOBS` stay
+exact), and the Bash guard refuses a parenthesis or `~[` outside quotes, a
+command over 2,048 bytes, and ugrep's command-running options. `test-author`
+reads through an allowlist. The security auditors still have no Bash;
+`CLAUDE.md`, under *Disabled CI coverage*, says what has to happen before
+it comes back.
 
 A guard is only proven by a real dispatch that it refuses; the wiring
 cannot be verified by reading `settings.json`. After changing any policy,

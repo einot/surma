@@ -1,1 +1,3 @@
 /agent/target/
+# Worktrees of isolated agents.
+/.claude/worktrees/
