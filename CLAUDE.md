@@ -189,16 +189,6 @@ relies on someone remembering.
   (`SCOPE_AGENT_TYPES='security-auditor senior-security-auditor'`,
   `ALLOW_CMDS='ls cat head tail wc stat find rg jq diff cmp git'`, no
   `grep`) and put both auditors back in the supervisor-paired set.
-- **Guard gap awaiting its probe: Unicode equivalents of ASCII letters.**
-  APFS treats U+017F (long s) as `s`, so `docſ/x.md` opens `docs/x.md`.
-  The vendored path guard now refuses any guarded path outside printable
-  ASCII. Delete this entry once a real dispatch from a session started
-  with these files shows both refusals for `coder`, whose policy is a
-  denylist, so no other rule can answer for these: a Write of
-  `<its worktree>/docſ/probe.md` refused with text containing `outside
-  printable ASCII`, and an Edit of `<its worktree>/DOCS/development.md`
-  refused with text containing `DENY_GLOBS`. Until then `supervisor`
-  review of `coder` and `test-author` dispatches stays the backstop.
 - **`coder` Bash tripwire** (kit's optional fence for `coder`'s Bash) is
   not enabled: `bash-guard.sh` models only a Python/uv/make toolchain and
   would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
