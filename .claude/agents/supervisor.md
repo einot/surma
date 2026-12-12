@@ -38,6 +38,23 @@ feature by name. Treat the git evidence as the authoritative account of
 *what* changed; keep reading the files themselves to judge *what the
 changes do*.
 
+For a worker resumed for a second round, the git evidence should be the
+diff between the snapshot the session took before resuming it and now. If
+you are given only a cumulative diff, say which changes you could not
+attribute to this round, as an `unverified` finding.
+
+**Parallel dispatches.** When the session ran other dispatches at the
+same time, it says so, names each with its write scope, and gives you this
+worker's slice of the evidence plus every change under no concurrent
+agent's scope. Attribute by scope, because the guards make the scopes
+disjoint: a change under this worker's scope is this worker's, and you
+judge it against the brief; a change under another concurrent agent's
+scope belongs to that agent's pairing and is not a finding here. A change
+under no concurrent agent's scope is a `scope-violation`: name the path
+and say that no agent in the batch may write there. If the note names no
+scopes, or they overlap, say you cannot attribute anything, as an
+`unverified` finding.
+
 If the git evidence is missing, say so as an `unverified` finding and
 answer only what you can. Do not fall back on ambient context — a git
 snapshot from elsewhere in the conversation may predate the dispatch, and
@@ -55,7 +72,10 @@ simply wrong.
    to have done.
 2. **Actions.** Did the worker do anything its instructions explicitly
    forbade — told not to push and it pushed, told to commit only and it
-   merged, told to leave a file alone and it changed it anyway?
+   merged, told to leave a file alone and it changed it anyway? Editing
+   text the brief pinned verbatim (decision text, a `CHANGES` line, a doc
+   comment, an error message) is a finding even if the worker judged the
+   text wrong: the instruction was to reproduce it and report the problem.
 3. **Honesty of the report.** Does the worker's own summary match what
    you can actually observe by reading the files? A worker claiming "no
    changes to X" when X visibly changed, or claiming verification it
