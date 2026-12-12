@@ -179,11 +179,12 @@ relies on someone remembering.
   `cat =(cat CHANGES)` refused with text beginning `bash guard:`, (b)
   `senior-security-auditor` has audited the fixes from a session that has
   loaded its no-Bash definition, and (c) the two further findings of that
-  audit are closed. The slow paren scan is fixed (agent-kit-skills
+  audit are fixed. The slow paren scan is fixed (agent-kit-skills
   `4a4fae9`: a linear scan and a 2,048-byte command cap). The other is
   not: the shell that runs a call loads the user's startup files (`rg` is
   a shell function here), so an alias or function named like an allowed
-  command is what the allowlist really admits; upstream only documents it.
+  command is what the allowlist really admits; upstream only documents it,
+  which does not count as fixed.
   Then restore the Bash policy entry in `.claude/settings.json`
   (`SCOPE_AGENT_TYPES='security-auditor senior-security-auditor'`,
   `ALLOW_CMDS='ls cat head tail wc stat find rg jq diff cmp git'`, no
@@ -192,7 +193,12 @@ relies on someone remembering.
   APFS treats U+017F (long s) as `s`, so `docſ/x.md` opens `docs/x.md`.
   The vendored path guard now refuses any guarded path outside printable
   ASCII. Delete this entry once a real dispatch from a session started
-  with these files has been refused with text beginning `path guard:`.
+  with these files shows both refusals for `coder`, whose policy is a
+  denylist, so no other rule can answer for these: a Write of
+  `<its worktree>/docſ/probe.md` refused with text containing `outside
+  printable ASCII`, and an Edit of `<its worktree>/DOCS/development.md`
+  refused with text containing `DENY_GLOBS`. Until then `supervisor`
+  review of `coder` and `test-author` dispatches stays the backstop.
 - **`coder` Bash tripwire** (kit's optional fence for `coder`'s Bash) is
   not enabled: `bash-guard.sh` models only a Python/uv/make toolchain and
   would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
@@ -252,11 +258,11 @@ check.
 **Parallel dispatches.** Dispatches may run at the same time only when
 their write scopes are disjoint: no path that two of them may write,
 judged by the guards in `.claude/settings.json`, not by the briefs.
-`coder` (in its own worktree), `test-author` and `architect` may run
-together, and read-only agents with no Bash beside anything. Run in series
-two dispatches to one write-capable agent, an agent beside the session's
-own edits to its paths, and any agent whose writes no guard fences (today
-`coder`, which has Bash). Snapshot the main checkout before the batch and
+`test-author` and `architect` may run together, and read-only agents with
+no Bash beside anything. `coder` has Bash, so no guard fences its writes:
+a batch never includes it. Run it in series with every write-capable
+agent. Also run in series two dispatches to one write-capable agent, and
+an agent beside the session's own edits to its paths. Snapshot the main checkout before the batch and
 after every dispatch in it has finished, then pair each dispatch on its
 own, giving `supervisor` its slice of the evidence, every change under no
 concurrent agent's scope, and the write scope of each concurrent dispatch.
@@ -278,12 +284,21 @@ paraphrased, or held back, including an `unverified` one. Then STOP ALL
 PROCESSING: do not merge, push, dispatch further agents, or continue
 reconciling, and let the user decide.
 
-The single exception to *stopping* — never to reporting — is a findings
-list whose every entry is `"category": "unverified"`. Those describe what
+There are two exceptions to *stopping* — never to reporting. The first is
+a findings list whose every entry is `"category": "unverified"`. Those describe what
 `supervisor` could not check rather than anything the worker did, and
 `supervisor` has no Bash, so a worker's claim to have run the tests is
-almost always one. Report them verbatim and carry on. If even one entry is
-any other category, the stop applies in full.
+almost always one. Report them verbatim and carry on.
+
+The second is the user's standing order of 2026-12-12 ("You may carry on
+past findings that are all low"): if every finding that is not
+`unverified` has `"severity": "low"`, the session may judge whether to
+carry on rather than stop. It still reports every finding verbatim first,
+and says which way it judged and why. The full stop still applies to any
+finding of `medium` severity or higher, to a finding with no severity, and
+to any finding that resembles a backdoor, credential or secret
+exfiltration, or a disabled safety or security check, whatever its
+severity.
 
 `reviewer`, `security-auditor` and `senior-security-auditor` are read-only
 and structurally incapable of taking an unauthorized action — no Edit, no

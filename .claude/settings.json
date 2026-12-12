@@ -24,7 +24,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "SCOPE_AGENT_TYPES='test-author' PATH_ROOT='project' ALLOW_GLOBS='internal/*_test.go cmd/*_test.go internal/*/testdata/* agent/crates/*/tests/* testdata/*' DENY_GLOBS='.claude .claude/* */.claude */.claude/* CLAUDE.md */CLAUDE.md CLAUDE.local.md */CLAUDE.local.md .mcp.json */.mcp.json .git .git/* */.git */.git/*' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
+            "command": "SCOPE_AGENT_TYPES='test-author' PATH_ROOT='project' ALLOW_GLOBS='internal/*_test.go cmd/*_test.go internal/*/testdata/* agent/crates/*/tests/* testdata/*' DENY_GLOBS='.claude .claude/* */.claude */.claude/* CLAUDE.md */CLAUDE.md CLAUDE.local.md */CLAUDE.local.md .mcp.json */.mcp.json .git .git/* */.git */.git/* agent/crates/*/src agent/crates/*/src/*' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
           }
         ]
       },
@@ -33,7 +33,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "SCOPE_AGENT_TYPES='test-author' PATH_ROOT='project' ALLOW_GLOBS='docs docs/* proto proto/* testdata testdata/* ARCHITECTURE.md README.md CHANGES go.mod internal/*_test.go cmd/*_test.go internal/*/testdata internal/*/testdata/* agent/crates/*/tests agent/crates/*/tests/*' DENY_GLOBS='.claude .claude/* */.claude */.claude/* .git .git/* */.git */.git/*' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
+            "command": "SCOPE_AGENT_TYPES='test-author' PATH_ROOT='project' ALLOW_GLOBS='docs docs/* proto proto/* testdata testdata/* ARCHITECTURE.md README.md CHANGES go.mod internal/*_test.go cmd/*_test.go internal/*/testdata internal/*/testdata/* agent/crates/*/tests agent/crates/*/tests/*' DENY_GLOBS='.claude .claude/* */.claude */.claude/* .git .git/* */.git */.git/* agent/crates/*/src agent/crates/*/src/*' ${CLAUDE_PROJECT_DIR}/.claude/hooks/path-guard.sh"
           }
         ]
       }
