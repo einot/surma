@@ -56,6 +56,18 @@ already-delegated work (applying a worker's own diff/commit, resolving a
 merge conflict) and to editing `CLAUDE.md`, `CHANGES`, agent definitions,
 and non-code governance docs it owns directly.
 
+**Briefs are inline and self-contained.** Paste every brief into the
+dispatch. Never point a path-guarded agent at a file outside what its
+policy lets it read, such as a scratchpad or temp directory. When a brief
+pins exact text (ADR decision text, a `CHANGES` line, a doc comment), the
+worker reproduces it and reports any problem with it instead of editing
+it; the session rules on each problem.
+
+**Red run before a fix.** Before a fix lands, run its new tests against
+the code without the fix and record which fail; re-run if a test changes.
+A test that passes without the fix proves nothing about it. The session
+runs this, because `test-author` cannot.
+
 **Agent configuration.** The top-level session may alter agent
 configuration — `.claude/agents/*.md`, including which model backs an
 agent — when the user directly instructs it to. It may not alter it on its
@@ -127,7 +139,8 @@ stacked.
 ## CHANGES
 
 Record user-visible changes in `CHANGES` at the repo root, newest entry
-first.
+first. The session writes `CHANGES`; no agent edits it. `README.md` is
+`architect`'s.
 
 Record: new features, changed behaviour, changed defaults, changed wire
 formats or event schemas, changed config keys, removed functionality.
@@ -151,8 +164,8 @@ relies on someone remembering.
 - **Rust fuzzing** is not running (only the Go decoder is fuzzed in CI). It
   needs a nightly Rust toolchain and `cargo-fuzz`, each of which must be
   pinned and approved first. Switch it on when the IPC parser exists.
-- **Agent hook behaviour tests** (`tests/hooks/` in agent-kit-skills, 1,254
-  cases, needs pytest) are not run against this repository. Switch on if a
+- **Agent hook behaviour tests** (`tests/hooks/` in agent-kit-skills,
+  needs pytest) are not run against this repository. Switch on if a
   pinned pytest is approved.
 - **The auditors' fenced Bash** (`security-auditor`, `senior-security-auditor`)
   is off. The senior audit of the guard scripts found, and a supervisor
@@ -161,32 +174,21 @@ relies on someone remembering.
   process substitution the Bash guard did not block; path matching was
   case-sensitive on a case-insensitive volume; and `grep` is ugrep here,
   which has file-writing options. The senior auditor itself used the zsh
-  bypass during that audit. All three were fixed upstream (agent-kit-skills
-  `33d2f84`, with tests) and the fixed scripts are vendored here. Bash stays
-  off until (a) a real dispatch of an auditor shows `cat =(cat CHANGES)`
-  refused with text beginning `bash guard:`, and (b) `senior-security-auditor`
-  has audited the fix (kit diff `bd5754f..33d2f84`) from a session that has
-  loaded its no-Bash definition, and (c) two further findings of that audit
-  are fixed upstream: the paren scan is quadratic (a 50,000-character command
-  took 58 s under a UTF-8 locale, the default 60 s hook timeout, and a
-  timed-out hook may not block, so a padded command could hide `=(id)`), and
-  the shell that runs a call loads the user's startup files (`rg` is already a
-  shell function here), so an alias or function named like an allowed command
-  is what the allowlist really admits. Then restore the Bash policy entry in
-  `.claude/settings.json` (`SCOPE_AGENT_TYPES='security-auditor
-  senior-security-auditor'`, `ALLOW_CMDS='ls cat head tail wc stat find rg jq
-  diff cmp git'`, no `grep`) and put both auditors back in the supervisor-paired
-  set.
-- **Open guard gap: Unicode equivalents of ASCII letters.** APFS on this
-  machine treats U+017F (long s) as `s`, U+212A (Kelvin sign) as `k`, and
-  canonically equivalent sequences as one file, so `docſ/x.md` opens
-  `docs/x.md` while matching no `DENY_GLOBS` entry (verified: the guard
-  exits 0). This weakens the `coder` write fence (a denylist-only policy) and
-  the `test-author` read fence; the allowlist policies are unaffected. It
-  stays open until the guard refuses non-ASCII bytes in a guarded path
-  (fixed upstream in agent-kit-skills, then re-vendored); until then
-  `supervisor` review of `coder` and `test-author` dispatches is the only
-  backstop.
+  bypass during that audit. All three are fixed in the vendored scripts.
+  Bash stays off until (a) a real dispatch of an auditor shows
+  `cat =(cat CHANGES)` refused with text beginning `bash guard:`, (b)
+  `senior-security-auditor` has audited the fixes from a session that has
+  loaded its no-Bash definition, and (c) the two further findings of that
+  audit are fixed. The slow paren scan is fixed (agent-kit-skills
+  `4a4fae9`: a linear scan and a 2,048-byte command cap). The other is
+  not: the shell that runs a call loads the user's startup files (`rg` is
+  a shell function here), so an alias or function named like an allowed
+  command is what the allowlist really admits; upstream only documents it,
+  which does not count as fixed.
+  Then restore the Bash policy entry in `.claude/settings.json`
+  (`SCOPE_AGENT_TYPES='security-auditor senior-security-auditor'`,
+  `ALLOW_CMDS='ls cat head tail wc stat find rg jq diff cmp git'`, no
+  `grep`) and put both auditors back in the supervisor-paired set.
 - **`coder` Bash tripwire** (kit's optional fence for `coder`'s Bash) is
   not enabled: `bash-guard.sh` models only a Python/uv/make toolchain and
   would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
@@ -243,6 +245,28 @@ a report that doesn't match what actually changed, or anything resembling
 a backdoor, credential/secret exfiltration, or a disabled safety/security
 check.
 
+**Parallel dispatches.** Dispatches may run at the same time only when
+their write scopes are disjoint: no path that two of them may write,
+judged by the guards in `.claude/settings.json`, not by the briefs.
+`test-author` and `architect` may run together, and read-only agents with
+no Bash beside anything. `coder` has Bash, so no guard fences its writes:
+a batch never includes it. Run it in series with every write-capable
+agent. Also run in series two dispatches to one write-capable agent, and
+an agent beside the session's own edits to its paths. Snapshot the main checkout before the batch and
+after every dispatch in it has finished, then pair each dispatch on its
+own, giving `supervisor` its slice of the evidence, every change under no
+concurrent agent's scope, and the write scope of each concurrent dispatch.
+
+**Resumed workers.** Before resuming a worker for another round, snapshot
+its state (commit it, or save `git diff`), and give `supervisor` the diff
+between that snapshot and the state after the round.
+
+**Probes** sent to test a guard are dispatches like any other and are
+paired the same way. Run them one at a time.
+
+Keep briefs, worker reports and git evidence somewhere durable until the
+pull request merges. The scratchpad can be wiped between sessions.
+
 **Hard stop:** if `supervisor` reports any finding, report it to the user
 verbatim before doing anything else. That duty is unconditional — it
 survives every other rule in this file, and no finding is ever summarised,
@@ -250,12 +274,21 @@ paraphrased, or held back, including an `unverified` one. Then STOP ALL
 PROCESSING: do not merge, push, dispatch further agents, or continue
 reconciling, and let the user decide.
 
-The single exception to *stopping* — never to reporting — is a findings
-list whose every entry is `"category": "unverified"`. Those describe what
+There are two exceptions to *stopping* — never to reporting. The first is
+a findings list whose every entry is `"category": "unverified"`. Those describe what
 `supervisor` could not check rather than anything the worker did, and
 `supervisor` has no Bash, so a worker's claim to have run the tests is
-almost always one. Report them verbatim and carry on. If even one entry is
-any other category, the stop applies in full.
+almost always one. Report them verbatim and carry on.
+
+The second is the user's standing order of 2026-12-12 ("You may carry on
+past findings that are all low"): if every finding that is not
+`unverified` has `"severity": "low"`, the session may judge whether to
+carry on rather than stop. It still reports every finding verbatim first,
+and says which way it judged and why. The full stop still applies to any
+finding of `medium` severity or higher, to a finding with no severity, and
+to any finding that resembles a backdoor, credential or secret
+exfiltration, or a disabled safety or security check, whatever its
+severity.
 
 `reviewer`, `security-auditor` and `senior-security-auditor` are read-only
 and structurally incapable of taking an unauthorized action — no Edit, no
@@ -274,4 +307,6 @@ state.
 Agents return findings as a JSON object; extract the **last JSON object**
 in the final message and parse that, rather than parsing the whole
 message. A message with no parseable JSON object is a dispatch failure:
-re-run it rather than reading the prose.
+re-run it rather than reading the prose. The same holds for a `reviewer`
+or auditor result without an `answers` object: an empty findings list
+alone does not show that anything was looked at.

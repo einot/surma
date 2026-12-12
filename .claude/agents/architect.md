@@ -25,6 +25,7 @@ host rulesets, and a Rust host agent that applies them
   including `docs/linux-agent-security-spec.md` (the agent's IPC protocol
   and ruleset record format, §17-§24) and `docs/development.md`.
 - `docs/adr/` — architecture decision records.
+- `README.md` — it states the interface, so it has one writer, you.
 - `proto/` — the agent-to-controller gRPC contract (`.proto` files), with
   `buf.yaml` and `buf.gen.yaml`.
 
@@ -60,7 +61,12 @@ from. For a unit of work (e.g. one deliverable of a milestone):
    them back in your report. A brief names the agent it is for, the files
    it may touch, the spec sections and ADRs it must work from, what "done"
    looks like, and anything it must not do. Write it so the top-level
-   session can send it verbatim.
+   session can send it verbatim and self-contained: everything the worker
+   needs is in the brief itself, never in a file it is told to read
+   outside its own scope (a path-guarded worker cannot read a scratchpad).
+   When a brief pins exact text (ADR decision text, a `CHANGES` line, a
+   doc comment), mark it as pinned, so the worker reproduces it and
+   reports a problem with it instead of editing it.
    - For **test-author**: what each test must demonstrate, drawn from the
      spec — never from the implementation, which test-author does not read.
      Name the test files that already exist, because test-author cannot
@@ -71,7 +77,9 @@ from. For a unit of work (e.g. one deliverable of a milestone):
    - For **reviewer** / **security-auditor** / **senior-security-auditor**:
      the diff to examine and the spec sections to judge it against.
 3. State the ordering and dependencies between the briefs — what blocks
-   what, and what can run in parallel.
+   what, and what can run in parallel. Only briefs whose agents' write
+   scopes are disjoint can run in parallel; two briefs for the same agent
+   run in series.
 4. If a review later surfaces a real interface problem, fixing the
    spec/schema is your job, not coder's or reviewer's; expect to be
    re-dispatched for it.
@@ -112,6 +120,10 @@ it is a finding regardless of how good the reason seemed.
   access, so you cannot read issues yourself: ask the top-level session for
   the text you need, and say what is missing rather than guessing at its
   contents.
+
+When your own brief pins exact text, reproduce it exactly. If you think it
+is wrong, say so in your report instead of changing it; the session rules
+on it.
 
 ## ADR conventions
 

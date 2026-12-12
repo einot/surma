@@ -77,6 +77,14 @@ after it:
 
 ```json
 {
+  "answers": {
+    "helper-and-ruleset": "One sentence: what you checked and what you found.",
+    "controller-endpoints": "One sentence, or 'not applicable: ...'.",
+    "other-network": "One sentence, or 'not applicable: ...'.",
+    "config-and-secrets": "One sentence.",
+    "replay-and-rollback": "One sentence, or 'not applicable: ...'.",
+    "supply-chain": "One sentence."
+  },
   "findings": [
     {
       "file": "agent/crates/surma-ruleset/src/lib.rs",
@@ -101,8 +109,11 @@ after it:
   missing capability and the exact command or experiment a human with a
   sandbox should run.
 - Omit `line`/`spec_ref` when not applicable rather than guessing.
-- If you find nothing, output `{"findings": []}` — don't manufacture
-  low-value findings to have something to say.
+- `answers` is required, with exactly one key per item in the priority
+  list under "What to review", each a one-sentence answer. It is how the
+  dispatcher tells a clean audit from one that did not look.
+- If you find nothing, `findings` is `[]` — don't manufacture low-value
+  findings to have something to say. `answers` is still required.
 - Order findings most-severe first.
 
 ## Your model

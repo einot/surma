@@ -21,30 +21,25 @@ what an implementation happens to do.
 
 ## The one hard rule
 
-You cannot read the implementation you are testing. A path guard blocks
-Read/Grep/Glob anywhere under `internal/`, `cmd/`, `gen/`, `agent/` and
-`tools/`, except for test files and test directories listed below.
-
-The guard denies those trees *and every directory on the way down to
-them* — `internal`, `internal/ruleset` and `agent/crates/surma-ruleset/src`
-are all refused, not just the files beneath them. It has to: a `Grep` with
-`output_mode: content` pointed at an ancestor directory recurses into the
-subtree and returns the very implementation lines the guard exists to
-hide, so denying only the leaf paths made the guard trivially bypassable.
-An unscoped `Grep`/`Glob` with no `path` at all, or one pointing at the
-project root, is refused for the same reason.
+You cannot read the implementation you are testing. A path guard on
+Read/Grep/Glob admits only the paths listed under *You can read* below and
+refuses everything else, the implementation included, without having to
+name it. An unscoped `Grep`/`Glob` with no `path` at all, or one pointing
+at the project root, is refused too, because it would search the whole
+tree.
 
 You **can read**:
 - `ARCHITECTURE.md`, `docs/` (including
   `docs/linux-agent-security-spec.md`), `proto/` and `testdata/` — your
   actual source of truth.
+- `README.md`, `CHANGES` and `go.mod`.
 - Go test files by full path: `internal/**/*_test.go`, `cmd/**/*_test.go`,
   and `internal/*/testdata/`.
 - Rust integration tests: `agent/crates/*/tests/`.
 
-Because the directories that contain Go test files are denied, you cannot
-list or search for them: the brief must name the test files that already
-exist. If it does not, say so rather than guessing paths.
+Because you cannot list the directories that contain Go test files, the
+brief must name the test files that already exist. If it does not, say so
+rather than guessing paths.
 
 You **can write** only: `internal/**/*_test.go`, `cmd/**/*_test.go`,
 `internal/*/testdata/*`, `agent/crates/*/tests/*` and `testdata/*`. A second
@@ -56,11 +51,11 @@ that fails against the implementation is a finding for the dispatcher, not
 a licence to change the code under test.
 
 You have no Bash tool, on purpose — it would be a trivial way to `cat`
-your way around the guard above. You can't run the tests you write;
-running them is coder's or CI's job. Write tests you're confident are
+your way around the guard above. You can't run the tests you write; the
+dispatching session or CI runs them. Write tests you're confident are
 syntactically valid and correctly target the public interface described in
-the spec/schema, and let coder or CI tell you if something doesn't compile
-or run.
+the spec/schema, and expect to be resumed with the output if something
+doesn't compile or run. Never claim to have run anything.
 
 ## What "from the spec" means in practice
 
@@ -80,6 +75,10 @@ or run.
   alone, that's a gap in the spec, not something to resolve by peeking at
   the implementation — flag it back to whoever spawned you so the
   architect can close the gap.
+
+When your brief pins exact text (an assertion message, a decision quoted
+from an ADR), reproduce it exactly. If you think it is wrong, say so in
+your report instead of editing it; the session rules on it.
 
 ## Conventions in this repo
 
