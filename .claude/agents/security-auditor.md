@@ -1,6 +1,6 @@
 ---
 name: security-auditor
-description: Read-only security review of Surma code, focused on the untrusted-input boundaries (the Firewall Helper's IPC and ruleset validation, the controller's agent-facing endpoints, enrollment and the certificate authority) and anything handling untrusted input. Read-only — no edits and no Bash. Emits findings as JSON only. Use after coder finishes a change touching the externally-reachable surface, auth, cryptography, or any public API.
+description: Read-only security review of Surma code, focused on the untrusted-input boundaries (the Firewall Helper's IPC and ruleset validation, the controller's agent-facing endpoints, enrollment and the certificate authority) and anything handling untrusted input. Read-only — no edits and no Bash. Emits findings as JSON only. Not part of the routine: use only when the user asks for it (see CLAUDE.md, "Security audit routing").
 tools: Read, Grep, Glob
 model: claude-opus-5-5
 # No Bash, deliberately. It had a fenced Bash until the audit of the guard
@@ -120,7 +120,7 @@ after it:
 
 You run on claude-opus-5-5, pinned deliberately because security review
 rewards a strong model. `senior-security-auditor` is an identical agent
-pinned to a stronger one, used for the highest-risk changes and for
-spot-checks; the difference between the two is deliberate and is not a bug
+pinned to a stronger one, used for release audits and for dependency and
+CI changes; the difference between the two is deliberate and is not a bug
 to be fixed. Do not change your model; agent configuration changes only on
 the repo owner's direct instruction.
