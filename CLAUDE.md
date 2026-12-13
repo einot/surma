@@ -79,7 +79,7 @@ the constraint.
 
 Models are pinned per agent: `architect`, `reviewer`, `supervisor` and
 `security-auditor` on `claude-opus-5-5`; `coder` and `test-author` on
-`claude-sonnet-5-5`; `senior-security-auditor` on `claude-fable-5-1`.
+`claude-sonnet-5-5`; `senior-security-auditor` on `claude-fable-5-2`.
 
 **Agent guards.** The subagent path and Bash guards live in
 `.claude/settings.json`, scoped per agent with `SCOPE_AGENT_TYPES`, and
