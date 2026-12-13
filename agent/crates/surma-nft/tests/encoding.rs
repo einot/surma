@@ -15,8 +15,11 @@
 mod common;
 
 use common::*;
-use surma_ipc::ruleset::{DEFAULT_LIMITS, Mode};
-use surma_nft::{Batch, CHAINS, Host, HostConfig, Marker, Plan, encode_batch, max_batch_len};
+use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, Mode, Prefix, SetDecl};
+use surma_nft::{
+    AddrField, Batch, CHAINS, ChainName, Expr, Host, HostConfig, Marker, Plan, PortField,
+    encode_batch, max_batch_len,
+};
 
 // Attribute numbers.
 const TABLE: u16 = 1;
@@ -508,4 +511,882 @@ fn the_largest_batch_the_limits_allow_is_within_the_bound() {
     assert!(len <= bound, "{len} > {bound}");
     let failsafe = encode_failsafe(&h).len();
     assert!(failsafe <= bound, "{failsafe} > {bound}");
+}
+
+// ---------------------------------------------------------------------------
+// Sets: key types and IDs (ADR 0002 "Netlink encoding")
+// ---------------------------------------------------------------------------
+
+const SET_KEY_TYPE: u16 = 4;
+const SET_ID: u16 = 10;
+const ELEM_LIST_SET_ID: u16 = 4;
+
+#[test]
+fn named_sets_have_the_key_type_and_length_of_their_family() {
+    let out = encode_rs(&Rs::vector("reference"));
+    let list = messages(&out);
+    let got: Vec<(String, u32, u32, u32)> = of_type(&list, NEWSET)
+        .into_iter()
+        .map(|m| {
+            let a = attributes(m);
+            (
+                text(find(&a, SET_NAME).unwrap()).to_string(),
+                be32(find(&a, SET_KEY_TYPE).unwrap()),
+                be32(find(&a, SET_KEY_LEN).unwrap()),
+                be32(find(&a, SET_FLAGS).unwrap()),
+            )
+        })
+        .filter(|(name, ..)| name != "__set%d")
+        .collect();
+    let want: Vec<(String, u32, u32, u32)> = [
+        ("p_mgmt_hosts_v4", 7, 4),
+        ("p_mgmt_hosts_v6", 8, 16),
+        ("p_zabbix_servers_v4", 7, 4),
+        ("t_rc_nfs_servers_v4", 7, 4),
+        ("m_load_balancers_v4", 7, 4),
+    ]
+    .into_iter()
+    .map(|(n, t, l)| (n.to_string(), t, l, SET_INTERVAL))
+    .collect();
+    assert_eq!(got, want);
+}
+
+/// nft's `icmp_type` is 14 and `icmpv6_type` 29 (ADR 0002, not yet confirmed
+/// against nftables' `datatype.h`).
+#[test]
+fn anonymous_icmp_sets_have_the_key_type_of_their_protocol() {
+    let rs = Rs::vector("reference");
+    let plan = plan_of(&host(), &rs);
+    let out = encode(&plan, &rs, 1);
+    let list = messages(&out);
+
+    let mut rule = 0;
+    let mut pending = None;
+    let mut seen = Vec::new();
+    for m in &list {
+        if m.ty == nft_type(NEWSET) {
+            let a = attributes(m);
+            if be32(find(&a, SET_FLAGS).unwrap()) == SET_ANONYMOUS_CONSTANT {
+                assert_eq!(be32(find(&a, SET_KEY_LEN).unwrap()), 1);
+                pending = Some(be32(find(&a, SET_KEY_TYPE).unwrap()));
+            }
+        } else if m.ty == nft_type(NEWRULE) {
+            if let Some(key_type) = pending.take() {
+                let exprs = plan.rules()[rule].exprs();
+                let want = if exprs.contains(&Expr::L4proto(1)) {
+                    14
+                } else {
+                    assert!(exprs.contains(&Expr::L4proto(58)), "{exprs:?}");
+                    29
+                };
+                assert_eq!(key_type, want, "rule {rule}");
+                seen.push(key_type);
+            }
+            rule += 1;
+        }
+    }
+    assert_eq!(seen, [29, 29, 14, 29]);
+}
+
+#[test]
+fn set_ids_count_from_one_across_named_and_anonymous_sets() {
+    let out = encode_rs(&Rs::vector("reference"));
+    let list = messages(&out);
+    let mut last = 0;
+    for m in &list {
+        if m.ty == nft_type(NEWSET) {
+            last += 1;
+            assert_eq!(be32(find(&attributes(m), SET_ID).unwrap()), last);
+        } else if m.ty == nft_type(NEWSETELEM) {
+            let id = find(&attributes(m), ELEM_LIST_SET_ID).unwrap();
+            assert_eq!(be32(id), last);
+        }
+    }
+    assert_eq!(last, 9, "five named and four anonymous sets");
+}
+
+// ---------------------------------------------------------------------------
+// Expressions (ADR 0002 "Netlink encoding", "Expression attributes")
+// ---------------------------------------------------------------------------
+
+const NLA_F_NESTED: u16 = 0x8000;
+const RULE_EXPRESSIONS: u16 = 4;
+
+const EQ: u32 = 0;
+const NEQ: u32 = 1;
+const NETWORK: u32 = 1;
+const TRANSPORT: u32 = 2;
+const META_IIF: u32 = 4;
+const META_OIF: u32 = 5;
+const META_SKUID: u32 = 10;
+const META_NFPROTO: u32 = 15;
+const META_L4PROTO: u32 = 16;
+const NF_DROP: u32 = 0;
+const NF_ACCEPT: u32 = 1;
+const NFT_JUMP: u32 = 0xffff_fffd;
+
+const V4: Family = Family::Ipv4;
+const V6: Family = Family::Ipv6;
+
+/// An attribute as sent: nested exactly when its type has `NLA_F_NESTED`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Node {
+    Leaf(u16, Vec<u8>),
+    Nest(u16, Vec<Node>),
+}
+
+fn tree(mut b: &[u8]) -> Vec<Node> {
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        assert!(b.len() >= 4, "truncated attribute");
+        let len = usize::from(u16::from_le_bytes([b[0], b[1]]));
+        assert!((4..=b.len()).contains(&len), "bad attribute length {len}");
+        let ty = u16::from_le_bytes([b[2], b[3]]);
+        let value = &b[4..len];
+        out.push(if ty & NLA_F_NESTED == 0 {
+            Node::Leaf(ty, value.to_vec())
+        } else {
+            Node::Nest(ty & !NLA_F_NESTED, tree(value))
+        });
+        b = &b[len.next_multiple_of(4).min(b.len())..];
+    }
+    out
+}
+
+fn n32(ty: u16, v: u32) -> Node {
+    Node::Leaf(ty, v.to_be_bytes().to_vec())
+}
+
+fn n64(ty: u16, v: u64) -> Node {
+    Node::Leaf(ty, v.to_be_bytes().to_vec())
+}
+
+fn string(ty: u16, s: &str) -> Node {
+    let mut v = s.as_bytes().to_vec();
+    v.push(0);
+    Node::Leaf(ty, v)
+}
+
+/// data(v): a nested attribute holding one `NFTA_DATA_VALUE`.
+fn data(ty: u16, v: &[u8]) -> Node {
+    Node::Nest(ty, vec![Node::Leaf(DATA_VALUE, v.to_vec())])
+}
+
+/// One `NFTA_LIST_ELEM`: the expression's name and data.
+fn kexpr(name: &str, attributes: Vec<Node>) -> Node {
+    Node::Nest(1, vec![string(1, name), Node::Nest(2, attributes)])
+}
+
+fn meta(key: u32) -> Node {
+    kexpr("meta", vec![n32(1, 1), n32(2, key)])
+}
+
+fn cmp(op: u32, value: &[u8]) -> Node {
+    kexpr("cmp", vec![n32(1, 1), n32(2, op), data(3, value)])
+}
+
+fn payload(base: u32, offset: u32, len: u32) -> Node {
+    let list = vec![n32(1, 1), n32(2, base), n32(3, offset), n32(4, len)];
+    kexpr("payload", list)
+}
+
+fn bitwise(mask: &[u8]) -> Node {
+    let len = u32::try_from(mask.len()).unwrap();
+    let zeros = vec![0; mask.len()];
+    let list = vec![
+        n32(1, 1),
+        n32(2, 1),
+        n32(3, len),
+        data(4, mask),
+        data(5, &zeros),
+    ];
+    kexpr("bitwise", list)
+}
+
+fn range(first: u16, last: u16) -> Node {
+    let list = vec![
+        n32(1, 1),
+        n32(2, 0),
+        data(3, &first.to_be_bytes()),
+        data(4, &last.to_be_bytes()),
+    ];
+    kexpr("range", list)
+}
+
+fn lookup(set: &str, set_id: u32) -> Node {
+    kexpr("lookup", vec![string(1, set), n32(2, 1), n32(4, set_id)])
+}
+
+fn ct() -> Node {
+    kexpr("ct", vec![n32(1, 1), n32(2, 0)])
+}
+
+fn counter() -> Node {
+    kexpr("counter", vec![n64(1, 0), n64(2, 0)])
+}
+
+fn limit() -> Node {
+    let list = vec![n64(1, 5), n64(2, 60), n32(3, 5), n32(4, 0), n32(5, 0)];
+    kexpr("limit", list)
+}
+
+fn log(prefix: &str) -> Node {
+    kexpr("log", vec![string(2, prefix)])
+}
+
+fn immediate(code: u32, chain: Option<&str>) -> Node {
+    let mut verdict = vec![n32(1, code)];
+    if let Some(name) = chain {
+        verdict.push(string(2, name));
+    }
+    let value = Node::Nest(2, vec![Node::Nest(2, verdict)]);
+    kexpr("immediate", vec![n32(1, 0), value])
+}
+
+fn accept() -> Node {
+    immediate(NF_ACCEPT, None)
+}
+
+fn drop_verdict() -> Node {
+    immediate(NF_DROP, None)
+}
+
+fn reject_tcp_reset() -> Node {
+    kexpr("reject", vec![n32(1, 1)])
+}
+
+fn reject_port_unreachable() -> Node {
+    kexpr("reject", vec![n32(1, 2), Node::Leaf(2, vec![1])])
+}
+
+fn addr(field: AddrField, prefix: Prefix) -> Expr {
+    Expr::Addr { field, prefix }
+}
+
+fn in_set(field: AddrField, family: Family, set_id: u16) -> Expr {
+    Expr::AddrInSet {
+        field,
+        family,
+        set_id,
+    }
+}
+
+fn port(field: PortField, first: u16, last: u16) -> Expr {
+    Expr::Port { field, first, last }
+}
+
+fn icmp(list: &[u8]) -> Expr {
+    Expr::IcmpType { types: types(list) }
+}
+
+fn message_of_rule(list: &[Msg<'_>], rule: usize) -> usize {
+    list.iter()
+        .enumerate()
+        .filter(|(_, m)| m.ty == nft_type(NEWRULE))
+        .nth(rule)
+        .map(|(i, _)| i)
+        .expect("a NEWRULE for every plan rule")
+}
+
+/// The expressions of the `rule`th NEWRULE.
+fn expressions(list: &[Msg<'_>], rule: usize) -> Vec<Node> {
+    let m = &list[message_of_rule(list, rule)];
+    tree(&m.body[4..])
+        .into_iter()
+        .find_map(|n| match n {
+            Node::Nest(RULE_EXPRESSIONS, list) => Some(list),
+            _ => None,
+        })
+        .expect("nested NFTA_RULE_EXPRESSIONS")
+}
+
+/// The ID of the anonymous set created immediately before the `rule`th
+/// NEWRULE, if there is one.
+fn anonymous_before(list: &[Msg<'_>], rule: usize) -> Option<u32> {
+    let set = &list[message_of_rule(list, rule) - 2];
+    if set.ty != nft_type(NEWSET) {
+        return None;
+    }
+    let a = attributes(set);
+    let flags = be32(find(&a, SET_FLAGS).unwrap());
+    (flags == SET_ANONYMOUS_CONSTANT).then(|| be32(find(&a, SET_ID).unwrap()))
+}
+
+struct Sent {
+    plan: Plan,
+    out: Vec<u8>,
+}
+
+impl Sent {
+    fn of(rs: &Rs) -> Sent {
+        let plan = plan_of(&host(), rs);
+        let out = encode(&plan, rs, 1);
+        Sent { plan, out }
+    }
+
+    fn nth(&self, rule: usize) -> (Vec<Node>, Option<u32>) {
+        let list = messages(&self.out);
+        (expressions(&list, rule), anonymous_before(&list, rule))
+    }
+
+    /// What was sent for the first rule whose plan expressions are `want`.
+    fn rule(&self, want: &[Expr]) -> (Vec<Node>, Option<u32>) {
+        let at = self
+            .plan
+            .rules()
+            .iter()
+            .position(|r| r.exprs() == want)
+            .unwrap_or_else(|| panic!("no plan rule {want:?}"));
+        self.nth(at)
+    }
+
+    /// What was sent for the first rule of `chain` that has a limit.
+    fn limited(&self, chain: ChainName) -> Vec<Node> {
+        let at = self
+            .plan
+            .rules()
+            .iter()
+            .position(|r| r.chain() == chain && r.exprs().contains(&Expr::Limit))
+            .expect("a rule with a limit");
+        self.nth(at).0
+    }
+}
+
+/// Records that between them give every expression form the fixed parts lack.
+fn variants() -> Rs {
+    let sets = [(4, "s_v4".to_string()), (6, "s_v6".to_string())];
+    let elements = [
+        (0, 4, 24, a4([10, 1, 1, 0])),
+        (1, 6, 64, a6([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0])),
+    ];
+    let net6 = a6([0x2001, 0x0db8, 0x0046, 0, 0, 0, 0, 0]);
+    let rules = [
+        R::new(1, PLATFORM, IN, ACCEPT, TCP)
+            .with_src(M::Set(0))
+            .dport(22, 22),
+        R::new(2, PLATFORM, IN, DROP, TCP).with_src(M::Set(1)),
+        R::new(3, PLATFORM, OUT, ACCEPT, UDP).with_dst(M::Set(0)),
+        R::new(4, PLATFORM, OUT, ACCEPT, UDP).with_dst(M::Set(1)),
+        R::new(5, TENANT, IN, ACCEPT, TCP)
+            .with_src(M::Prefix4([192, 0, 2, 0], 24))
+            .sport(1024, 65535)
+            .dport(8000, 8080),
+        R::new(6, TENANT, OUT, DROP, TCP).with_dst(M::Prefix6(net6, 48)),
+        R::new(7, TENANT, IN, ACCEPT, ICMP).icmp(&[8]),
+        R::new(8, TENANT, IN, ACCEPT, ICMPV6).icmp(&[128]),
+        R::new(9, TEAM, IN, LOG_DROP, TCP).dport(23, 23),
+        R::new(10, TEAM, OUT, REJECT, TCP).dport(25, 25),
+        R::new(11, TEAM, OUT, REJECT, UDP).dport(53, 53),
+        R::new(12, TEAM, IN, ACCEPT, ICMP).icmp(&[0, 8, 13]),
+        R::new(13, TEAM, IN, ACCEPT, ICMPV6).icmp(&[128, 129]),
+    ];
+    Rs::from_bytes(&ruleset_bytes(9, ENFORCE, &sets, &elements, &rules))
+}
+
+#[test]
+fn ct_state_is_a_mask_compared_with_zero() {
+    let sent = Sent::of(&variants());
+    for (mask, verdict, code) in [(1u32, Expr::Drop, NF_DROP), (6, Expr::Accept, NF_ACCEPT)] {
+        let (got, _) = sent.rule(&[Expr::CtState(mask), verdict]);
+        let want = vec![
+            ct(),
+            bitwise(&mask.to_ne_bytes()),
+            cmp(NEQ, &[0; 4]),
+            immediate(code, None),
+        ];
+        assert_eq!(got, want, "mask {mask}");
+    }
+}
+
+#[test]
+fn interface_matches_are_host_order_indexes() {
+    let sent = Sent::of(&variants());
+    for (expr, key) in [(Expr::Iif(1), META_IIF), (Expr::Oif(1), META_OIF)] {
+        let (got, _) = sent.rule(&[expr, Expr::Accept]);
+        let want = vec![meta(key), cmp(EQ, &1u32.to_ne_bytes()), accept()];
+        assert_eq!(got, want, "{expr:?}");
+    }
+}
+
+#[test]
+fn a_jump_names_its_chain() {
+    let sent = Sent::of(&variants());
+    for chain in [
+        ChainName::PlatformIn,
+        ChainName::PlatformOut,
+        ChainName::TenantIn,
+        ChainName::TenantOut,
+        ChainName::TeamIn,
+        ChainName::TeamOut,
+    ] {
+        let (got, _) = sent.rule(&[Expr::Jump(chain)]);
+        assert_eq!(got, [immediate(NFT_JUMP, Some(chain.as_str()))]);
+    }
+}
+
+/// Full-length source addresses: IPv4 at offset 12, IPv6 at offset 8.
+#[test]
+fn a_full_source_address_is_a_comparison() {
+    let sent = Sent::of(&variants());
+    let six = controller_v6();
+    for (family, nfproto, prefix, offset, bytes) in [
+        (
+            V4,
+            2u8,
+            prefix4([10, 46, 10, 5], 32),
+            12,
+            vec![10, 46, 10, 5],
+        ),
+        (V6, 10, prefix6(six, 128), 8, six.to_vec()),
+    ] {
+        let (got, _) = sent.rule(&[
+            Expr::Nfproto(family),
+            Expr::L4proto(6),
+            Expr::CtState(2),
+            addr(AddrField::Src, prefix),
+            port(PortField::Src, 9443, 9443),
+            Expr::Accept,
+        ]);
+        let len = u32::try_from(bytes.len()).unwrap();
+        let want = vec![
+            meta(META_NFPROTO),
+            cmp(EQ, &[nfproto]),
+            meta(META_L4PROTO),
+            cmp(EQ, &[6]),
+            ct(),
+            bitwise(&2u32.to_ne_bytes()),
+            cmp(NEQ, &[0; 4]),
+            payload(NETWORK, offset, len),
+            cmp(EQ, &bytes),
+            payload(TRANSPORT, 0, 2),
+            cmp(EQ, &9443u16.to_be_bytes()),
+            accept(),
+        ];
+        assert_eq!(got, want, "{family:?}");
+    }
+}
+
+/// Full-length destination addresses (IPv4 at 16, IPv6 at 24) and the agent's
+/// UID.
+#[test]
+fn a_full_destination_address_and_the_socket_uid_are_comparisons() {
+    let sent = Sent::of(&variants());
+    let six = controller_v6();
+    for (family, nfproto, prefix, offset, bytes) in [
+        (
+            V4,
+            2u8,
+            prefix4([10, 46, 10, 5], 32),
+            16,
+            vec![10, 46, 10, 5],
+        ),
+        (V6, 10, prefix6(six, 128), 24, six.to_vec()),
+    ] {
+        let (got, _) = sent.rule(&[
+            Expr::Nfproto(family),
+            Expr::L4proto(6),
+            Expr::SkUid(AGENT_UID),
+            addr(AddrField::Dst, prefix),
+            port(PortField::Dst, 9443, 9443),
+            Expr::Accept,
+        ]);
+        let len = u32::try_from(bytes.len()).unwrap();
+        let want = vec![
+            meta(META_NFPROTO),
+            cmp(EQ, &[nfproto]),
+            meta(META_L4PROTO),
+            cmp(EQ, &[6]),
+            meta(META_SKUID),
+            cmp(EQ, &AGENT_UID.to_ne_bytes()),
+            payload(NETWORK, offset, len),
+            cmp(EQ, &bytes),
+            payload(TRANSPORT, 2, 2),
+            cmp(EQ, &9443u16.to_be_bytes()),
+            accept(),
+        ];
+        assert_eq!(got, want, "{family:?}");
+    }
+}
+
+#[test]
+fn a_shorter_ipv4_prefix_is_masked_and_port_ranges_are_ranges() {
+    let sent = Sent::of(&variants());
+    let (got, _) = sent.rule(&[
+        Expr::Nfproto(V4),
+        Expr::L4proto(6),
+        addr(AddrField::Src, prefix4([192, 0, 2, 0], 24)),
+        port(PortField::Src, 1024, 65535),
+        port(PortField::Dst, 8000, 8080),
+        Expr::Counter,
+        Expr::Accept,
+    ]);
+    let want = vec![
+        meta(META_NFPROTO),
+        cmp(EQ, &[2]),
+        meta(META_L4PROTO),
+        cmp(EQ, &[6]),
+        payload(NETWORK, 12, 4),
+        bitwise(&[0xff, 0xff, 0xff, 0]),
+        cmp(EQ, &[192, 0, 2, 0]),
+        payload(TRANSPORT, 0, 2),
+        range(1024, 65535),
+        payload(TRANSPORT, 2, 2),
+        range(8000, 8080),
+        counter(),
+        accept(),
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_shorter_ipv6_prefix_is_masked() {
+    let sent = Sent::of(&variants());
+    let net = a6([0x2001, 0x0db8, 0x0046, 0, 0, 0, 0, 0]);
+    let (got, _) = sent.rule(&[
+        Expr::Nfproto(V6),
+        Expr::L4proto(6),
+        addr(AddrField::Dst, prefix6(net, 48)),
+        Expr::Counter,
+        Expr::Drop,
+    ]);
+    let mut mask = [0u8; 16];
+    mask[..6].fill(0xff);
+    let want = vec![
+        meta(META_NFPROTO),
+        cmp(EQ, &[10]),
+        meta(META_L4PROTO),
+        cmp(EQ, &[6]),
+        payload(NETWORK, 24, 16),
+        bitwise(&mask),
+        cmp(EQ, &net),
+        counter(),
+        drop_verdict(),
+    ];
+    assert_eq!(got, want);
+}
+
+/// Input rule 5: a /10 mask splits a byte.
+#[test]
+fn a_prefix_that_splits_a_byte_has_a_partial_mask_byte() {
+    let sent = Sent::of(&variants());
+    let link_local = a6([0xfe80, 0, 0, 0, 0, 0, 0, 0]);
+    let (got, set) = sent.rule(&[
+        Expr::Nfproto(V6),
+        Expr::L4proto(58),
+        icmp(&[130, 131, 132, 143]),
+        addr(AddrField::Src, prefix6(link_local, 10)),
+        Expr::Accept,
+    ]);
+    let mut mask = [0u8; 16];
+    mask[0] = 0xff;
+    mask[1] = 0xc0;
+    let want = vec![
+        meta(META_NFPROTO),
+        cmp(EQ, &[10]),
+        meta(META_L4PROTO),
+        cmp(EQ, &[58]),
+        payload(TRANSPORT, 0, 1),
+        lookup("__set%d", set.expect("an anonymous set")),
+        payload(NETWORK, 8, 16),
+        bitwise(&mask),
+        cmp(EQ, &link_local),
+        accept(),
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_named_set_lookup_carries_the_name_and_the_set_id_plus_one() {
+    let sent = Sent::of(&variants());
+    for (family, nfproto, l4, field, set_id, name, offset, len) in [
+        (V4, 2u8, 6u8, AddrField::Src, 0u16, "s_v4", 12u32, 4u32),
+        (V6, 10, 6, AddrField::Src, 1, "s_v6", 8, 16),
+        (V4, 2, 17, AddrField::Dst, 0, "s_v4", 16, 4),
+        (V6, 10, 17, AddrField::Dst, 1, "s_v6", 24, 16),
+    ] {
+        let at = sent
+            .plan
+            .rules()
+            .iter()
+            .position(|r| {
+                r.exprs().contains(&Expr::L4proto(l4))
+                    && r.exprs().contains(&in_set(field, family, set_id))
+            })
+            .expect("a set rule");
+        let (got, _) = sent.nth(at);
+        let want = [
+            meta(META_NFPROTO),
+            cmp(EQ, &[nfproto]),
+            meta(META_L4PROTO),
+            cmp(EQ, &[l4]),
+            payload(NETWORK, offset, len),
+            lookup(name, u32::from(set_id) + 1),
+        ];
+        assert_eq!(got[..want.len()], want, "{name} {field:?}");
+    }
+}
+
+#[test]
+fn one_icmp_type_is_a_comparison() {
+    let sent = Sent::of(&variants());
+    for (family, nfproto, l4, kind) in [(V4, 2u8, 1u8, 8u8), (V6, 10, 58, 128)] {
+        let (got, _) = sent.rule(&[
+            Expr::Nfproto(family),
+            Expr::L4proto(l4),
+            icmp(&[kind]),
+            Expr::Counter,
+            Expr::Accept,
+        ]);
+        let want = vec![
+            meta(META_NFPROTO),
+            cmp(EQ, &[nfproto]),
+            meta(META_L4PROTO),
+            cmp(EQ, &[l4]),
+            payload(TRANSPORT, 0, 1),
+            cmp(EQ, &[kind]),
+            counter(),
+            accept(),
+        ];
+        assert_eq!(got, want, "{family:?}");
+    }
+}
+
+#[test]
+fn several_icmp_types_are_a_lookup_in_the_set_just_before() {
+    let sent = Sent::of(&variants());
+    let cases: [(Family, u8, u8, &[u8]); 2] = [(V4, 2, 1, &[0, 8, 13]), (V6, 10, 58, &[128, 129])];
+    for (family, nfproto, l4, list) in cases {
+        let (got, set) = sent.rule(&[
+            Expr::Nfproto(family),
+            Expr::L4proto(l4),
+            icmp(list),
+            Expr::Counter,
+            Expr::Accept,
+        ]);
+        let want = vec![
+            meta(META_NFPROTO),
+            cmp(EQ, &[nfproto]),
+            meta(META_L4PROTO),
+            cmp(EQ, &[l4]),
+            payload(TRANSPORT, 0, 1),
+            lookup("__set%d", set.expect("an anonymous set")),
+            counter(),
+            accept(),
+        ];
+        assert_eq!(got, want, "{family:?}");
+    }
+}
+
+/// Input rule 4: the hop limit is byte 7 of the IPv6 header.
+#[test]
+fn the_hop_limit_is_compared() {
+    let sent = Sent::of(&variants());
+    let (got, set) = sent.rule(&[
+        Expr::Nfproto(V6),
+        Expr::L4proto(58),
+        icmp(&[133, 134, 135, 136]),
+        Expr::Hoplimit(255),
+        Expr::Accept,
+    ]);
+    let want = vec![
+        meta(META_NFPROTO),
+        cmp(EQ, &[10]),
+        meta(META_L4PROTO),
+        cmp(EQ, &[58]),
+        payload(TRANSPORT, 0, 1),
+        lookup("__set%d", set.expect("an anonymous set")),
+        payload(NETWORK, 7, 1),
+        cmp(EQ, &[255]),
+        accept(),
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn limit_log_and_counter() {
+    let sent = Sent::of(&variants());
+    let want = vec![
+        meta(META_L4PROTO),
+        cmp(EQ, &[6]),
+        payload(TRANSPORT, 2, 2),
+        cmp(EQ, &23u16.to_be_bytes()),
+        limit(),
+        log("SURMA-TEAM-0909090909090909 "),
+    ];
+    assert_eq!(sent.limited(ChainName::TeamIn), want);
+
+    let deny = vec![limit(), log("SURMA-DENIED "), drop_verdict()];
+    assert_eq!(sent.limited(ChainName::Input), deny);
+
+    // The marker rule.
+    assert_eq!(sent.nth(0).0, [counter()]);
+}
+
+#[test]
+fn reject_is_a_tcp_reset_or_port_unreachable() {
+    let sent = Sent::of(&variants());
+    for (l4, dport, expr, kernel) in [
+        (6u8, 25u16, Expr::RejectTcpReset, reject_tcp_reset()),
+        (
+            17,
+            53,
+            Expr::RejectPortUnreachable,
+            reject_port_unreachable(),
+        ),
+    ] {
+        let (got, _) = sent.rule(&[
+            Expr::L4proto(l4),
+            port(PortField::Dst, dport, dport),
+            Expr::Counter,
+            expr,
+        ]);
+        let want = vec![
+            meta(META_L4PROTO),
+            cmp(EQ, &[l4]),
+            payload(TRANSPORT, 2, 2),
+            cmp(EQ, &dport.to_be_bytes()),
+            counter(),
+            kernel,
+        ];
+        assert_eq!(got, want, "{expr:?}");
+    }
+}
+
+fn mask_of(len: u8, bytes: usize) -> Vec<u8> {
+    (0..bytes)
+        .map(|i| match usize::from(len).saturating_sub(i * 8).min(8) {
+            0 => 0,
+            bits => 0xff << (8 - bits),
+        })
+        .collect()
+}
+
+fn address_load(family: Family, field: AddrField) -> Node {
+    match (family, field) {
+        (Family::Ipv4, AddrField::Src) => payload(NETWORK, 12, 4),
+        (Family::Ipv4, AddrField::Dst) => payload(NETWORK, 16, 4),
+        (Family::Ipv6, AddrField::Src) => payload(NETWORK, 8, 16),
+        (Family::Ipv6, AddrField::Dst) => payload(NETWORK, 24, 16),
+    }
+}
+
+/// The table "Plan expression to kernel expressions" of ADR 0002.
+fn kernel_exprs(x: Expr, sets: &[SetDecl], anonymous: Option<u32>) -> Vec<Node> {
+    let word = |key: u32, v: u32| vec![meta(key), cmp(EQ, &v.to_ne_bytes())];
+    match x {
+        Expr::Nfproto(f) => {
+            let n = match f {
+                Family::Ipv4 => 2,
+                Family::Ipv6 => 10,
+            };
+            vec![meta(META_NFPROTO), cmp(EQ, &[n])]
+        }
+        Expr::L4proto(p) => vec![meta(META_L4PROTO), cmp(EQ, &[p])],
+        Expr::Addr { field, prefix } => {
+            let (bytes, full) = match prefix.family {
+                Family::Ipv4 => (4, 32),
+                Family::Ipv6 => (16, 128),
+            };
+            let mut v = vec![address_load(prefix.family, field)];
+            if prefix.len < full {
+                v.push(bitwise(&mask_of(prefix.len, bytes)));
+            }
+            v.push(cmp(EQ, &prefix.addr[..bytes]));
+            v
+        }
+        Expr::AddrInSet {
+            field,
+            family,
+            set_id,
+        } => {
+            let set = sets.iter().find(|s| s.id == set_id).expect("declared");
+            vec![
+                address_load(family, field),
+                lookup(set.name(), u32::from(set_id) + 1),
+            ]
+        }
+        Expr::Port { field, first, last } => {
+            let offset = match field {
+                PortField::Src => 0,
+                PortField::Dst => 2,
+            };
+            let load = payload(TRANSPORT, offset, 2);
+            if first == last {
+                vec![load, cmp(EQ, &first.to_be_bytes())]
+            } else {
+                vec![load, range(first, last)]
+            }
+        }
+        Expr::IcmpType { types } => {
+            let list: Vec<u8> = (0..=255u8)
+                .filter(|t| types[usize::from(t / 8)] & (1 << (t % 8)) != 0)
+                .collect();
+            let load = payload(TRANSPORT, 0, 1);
+            match list[..] {
+                [one] => vec![load, cmp(EQ, &[one])],
+                _ => vec![load, lookup("__set%d", anonymous.expect("a set"))],
+            }
+        }
+        Expr::Hoplimit(n) => vec![payload(NETWORK, 7, 1), cmp(EQ, &[n])],
+        Expr::CtState(m) => vec![ct(), bitwise(&m.to_ne_bytes()), cmp(NEQ, &[0; 4])],
+        Expr::Iif(i) => word(META_IIF, i),
+        Expr::Oif(i) => word(META_OIF, i),
+        Expr::SkUid(u) => word(META_SKUID, u),
+        Expr::Counter => vec![counter()],
+        Expr::Limit => vec![limit()],
+        Expr::Log(p) => vec![log(p.as_str())],
+        Expr::Accept => vec![accept()],
+        Expr::Drop => vec![drop_verdict()],
+        Expr::Jump(c) => vec![immediate(NFT_JUMP, Some(c.as_str()))],
+        Expr::RejectTcpReset => vec![reject_tcp_reset()],
+        Expr::RejectPortUnreachable => vec![reject_port_unreachable()],
+    }
+}
+
+fn assert_every_rule(plan: &Plan, out: &[u8], sets: &[SetDecl], what: &str) {
+    let list = messages(out);
+    assert_eq!(of_type(&list, NEWRULE).len(), plan.rules().len(), "{what}");
+    for (i, rule) in plan.rules().iter().enumerate() {
+        let anonymous = anonymous_before(&list, i);
+        let want: Vec<Node> = rule
+            .exprs()
+            .iter()
+            .flat_map(|x| kernel_exprs(*x, sets, anonymous))
+            .collect();
+        assert_eq!(expressions(&list, i), want, "{what}, rule {i}");
+    }
+}
+
+/// Every rule of every kind of plan, not only the ones picked above.
+#[test]
+fn every_rule_is_sent_as_the_table_says() {
+    for (what, rs) in [
+        ("variants", variants()),
+        ("reference", Rs::vector("reference")),
+        ("audit_mode", Rs::vector("audit_mode")),
+    ] {
+        let sent = Sent::of(&rs);
+        assert_every_rule(&sent.plan, &sent.out, &rs.sets, what);
+    }
+
+    let h = host();
+    let mut plan = Plan::new(DEFAULT_LIMITS, &h);
+    plan.build_failsafe(
+        &h,
+        &Marker {
+            generation: 1,
+            schema: 1,
+            mode: Mode::Enforce,
+            failsafe: true,
+            digest: [0x22; 32],
+        },
+    );
+    let batch = Batch {
+        plan: &plan,
+        sets: &[],
+        elements: &[],
+    };
+    let mut out = Vec::new();
+    encode_batch(&batch, 1, &mut out).unwrap();
+    assert_every_rule(&plan, &out, &[], "failsafe");
 }

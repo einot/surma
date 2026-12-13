@@ -21,9 +21,9 @@ use common::*;
 use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, Limits, Mode, Prefix};
 use surma_ipc::{ApplyError, Backend, StartupReason, Status, TableState};
 use surma_nft::{
-    ApplyFailure, BaseChain, Batch, CHAINS, ChainName, ConfigError, Events, Fatal, Hook, Host,
-    InitError, Kernel, Marker, Millis, NftBackend, Observed, ObservedChain, ObservedSet, Plan,
-    Policy, QueryError,
+    ApplyFailure, BaseChain, Batch, CHAINS, ChainName, ConfigError, Events, Expr, Fatal, Hook,
+    Host, InitError, Kernel, Marker, Millis, NftBackend, Observed, ObservedChain, ObservedSet,
+    Plan, Policy, QueryError,
 };
 
 // ---------------------------------------------------------------------------
@@ -359,23 +359,144 @@ fn new_reads_generation_probes_reads_the_table_and_counts_chains() {
     assert_eq!(b.next_deadline(), None);
 }
 
-/// Spec §25 Kernel features: the full ENFORCE batch of the reference ruleset.
+/// Spec §25 Kernel features, ADR 0002 revision R4: the full ENFORCE batch of
+/// the reference ruleset with one TCP REJECT record appended, a copy of
+/// `sctp-reject` labelled `probe-tcp-reset`.
 #[test]
-fn the_probe_is_the_enforce_batch_of_the_reference_ruleset() {
+fn the_probe_is_the_reference_ruleset_with_a_tcp_reject_appended() {
     let b = start(absent());
     let rs = Rs::vector("reference");
     let h = host();
     let mut plan = Plan::new(DEFAULT_LIMITS, &h);
     plan.build_ruleset(&h, &rs.view());
+    let reference = rows(plan.rules());
 
     let probed = b.kernel().probed.as_ref().unwrap();
     assert_eq!(probed.marker.mode, Mode::Enforce);
-    assert_eq!(probed.marker.digest, vector_digest("reference"));
     assert_eq!(probed.input_policy, Some(Policy::Drop));
-    assert_eq!(probed.rows, rows(plan.rules()));
     assert_eq!(probed.sets.len(), 5);
     assert_eq!(probed.elements.len(), 8);
     assert_eq!(applies(&b), 0, "the probe is not an apply");
+
+    let mut others = probed.rows.clone();
+    let at = others
+        .iter()
+        .position(|r| {
+            r.2.as_deref()
+                .is_some_and(|c| c.starts_with("probe-tcp-reset "))
+        })
+        .expect("the appended record");
+    let added = others.remove(at);
+    // All but the marker rule, whose digest is the probe ruleset's own.
+    assert_eq!(others[1..], reference[1..]);
+
+    let (chain, exprs, _) = reference[at - 1].clone();
+    assert_eq!(
+        reference[at - 1].2.as_deref(),
+        Some("sctp-reject c5a1e9d7b3f20864")
+    );
+    let exprs: Vec<X> = exprs
+        .into_iter()
+        .map(|x| match x {
+            X::E(Expr::L4proto(132)) => X::E(Expr::L4proto(6)),
+            X::E(Expr::RejectPortUnreachable) => X::E(Expr::RejectTcpReset),
+            other => other,
+        })
+        .collect();
+    assert_eq!((added.0, added.1), (chain, exprs));
+}
+
+fn full_length(prefix: &Prefix) -> bool {
+    prefix.len
+        == match prefix.family {
+            Family::Ipv4 => 32,
+            Family::Ipv6 => 128,
+        }
+}
+
+fn type_count(types: &[u8; 32]) -> u32 {
+    types.iter().map(|b| b.count_ones()).sum()
+}
+
+/// The form of spec §25 Kernel features that an expression is.
+fn form(x: &X) -> &'static str {
+    let X::E(e) = x else {
+        return "Log";
+    };
+    match e {
+        Expr::Nfproto(_) => "Nfproto",
+        Expr::L4proto(_) => "L4proto",
+        Expr::Addr { prefix, .. } if full_length(prefix) => "Addr, full length",
+        Expr::Addr { .. } => "Addr, shorter",
+        Expr::AddrInSet {
+            family: Family::Ipv4,
+            ..
+        } => "AddrInSet, IPv4",
+        Expr::AddrInSet {
+            family: Family::Ipv6,
+            ..
+        } => "AddrInSet, IPv6",
+        Expr::Port { first, last, .. } if first == last => "Port, one value",
+        Expr::Port { .. } => "Port, range",
+        Expr::IcmpType { types } if type_count(types) == 1 => "IcmpType, one",
+        Expr::IcmpType { .. } => "IcmpType, several",
+        Expr::Hoplimit(_) => "Hoplimit",
+        Expr::CtState(_) => "CtState",
+        Expr::Iif(_) => "Iif",
+        Expr::Oif(_) => "Oif",
+        Expr::SkUid(_) => "SkUid",
+        Expr::Counter => "Counter",
+        Expr::Limit => "Limit",
+        // Already compared by text, so never here.
+        Expr::Log(_) => "Log",
+        Expr::Accept => "Accept",
+        Expr::Drop => "Drop",
+        Expr::Jump(_) => "Jump",
+        Expr::RejectTcpReset => "RejectTcpReset",
+        Expr::RejectPortUnreachable => "RejectPortUnreachable",
+    }
+}
+
+const FORMS: [&str; 23] = [
+    "Nfproto",
+    "L4proto",
+    "Addr, full length",
+    "Addr, shorter",
+    "AddrInSet, IPv4",
+    "AddrInSet, IPv6",
+    "Port, one value",
+    "Port, range",
+    "IcmpType, one",
+    "IcmpType, several",
+    "Hoplimit",
+    "CtState",
+    "Iif",
+    "Oif",
+    "SkUid",
+    "Counter",
+    "Limit",
+    "Log",
+    "Accept",
+    "Drop",
+    "Jump",
+    "RejectTcpReset",
+    "RejectPortUnreachable",
+];
+
+/// Revision R4: the probe asks the kernel for everything the helper can.
+#[test]
+fn the_probe_holds_every_expression_in_every_form() {
+    let b = start(absent());
+    let probed = b.kernel().probed.as_ref().unwrap();
+    assert!(!probed.sets.is_empty());
+    assert!(!probed.elements.is_empty());
+
+    let held: Vec<&str> = probed.rows.iter().flat_map(|r| &r.1).map(form).collect();
+    let missing: Vec<&str> = FORMS
+        .into_iter()
+        .filter(|name| !held.contains(name))
+        .collect();
+    assert!(missing.is_empty(), "the probe lacks {missing:?}");
 }
 
 fn init_error(kernel: Fake) -> Option<InitError> {
@@ -707,19 +828,53 @@ fn an_ambiguous_outcome_is_fatal_in_every_batch_method() {
     }
 }
 
+/// Spec §19, ADR 0002 revision R1: a request from the peer is never a reason
+/// to exit.
 #[test]
-fn failsafe_enter_without_a_policy_is_fatal_and_sends_nothing() {
+fn failsafe_enter_without_a_policy_is_refused_and_not_fatal() {
     let mut cfg = host_config();
     cfg.failsafe_ssh_from = None;
     let h = Host::new(cfg).unwrap();
     let mut b = NftBackend::new(h, DEFAULT_LIMITS, Fake::new(absent())).unwrap();
-    assert_eq!(b.failsafe_enter(), Err(ApplyError { errno: 0 }));
-    assert_eq!(b.fatal(), Some(Fatal::NoFailsafePolicy));
+    let view = view_of(&mut b);
+    let status = b.status();
+    let calls = b.kernel().calls.len();
+
+    // EOPNOTSUPP.
+    assert_eq!(b.failsafe_enter(), Err(ApplyError { errno: 95 }));
+    assert_eq!(b.kernel().calls.len(), calls);
+    assert_eq!(b.fatal(), None);
+    assert_eq!(view_of(&mut b), view);
+    assert_eq!(b.status(), status);
+
+    assert_eq!(b.commit(&Rs::vector("minimal").view()), Ok(()));
+    assert_eq!(applies(&b), 1);
+}
+
+/// Spec §25 The batch, ADR 0002 revision R8: an incomplete plan never reaches
+/// the kernel.
+#[test]
+fn a_ruleset_beyond_the_limits_is_refused_without_a_kernel_call() {
+    let limits = Limits {
+        max_sets: 1,
+        max_set_elements: 1,
+        max_rules: 1,
+    };
+    let mut b = NftBackend::new(host(), limits, Fake::new(absent())).unwrap();
+    let view = view_of(&mut b);
+    let status = b.status();
+    let calls = b.kernel().calls.len();
+
+    // EMSGSIZE.
     assert_eq!(
-        b.commit(&Rs::vector("minimal").view()),
-        Err(ApplyError { errno: 0 })
+        b.commit(&Rs::vector("reference").view()),
+        Err(ApplyError { errno: 90 })
     );
     assert_eq!(applies(&b), 0);
+    assert_eq!(b.kernel().calls.len(), calls);
+    assert_eq!(b.fatal(), None);
+    assert_eq!(view_of(&mut b), view);
+    assert_eq!(b.status(), status);
 }
 
 #[test]
@@ -1420,6 +1575,28 @@ fn a_waiting_reapply_is_dropped_when_the_difference_goes_away() {
     assert_eq!(applies(&b), 2);
 }
 
+/// ADR 0002 I3: a difference that comes and goes does not reset the backoff.
+#[test]
+fn the_backoff_is_kept_when_a_difference_goes_away_and_returns() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut().apply_default = Err(refused(1));
+    notify(&mut b, 10_000, Some(&rs));
+    assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+    tick(&mut b, 11_000, Some(&rs));
+    assert_eq!(b.next_deadline(), Some(Millis(13_000)));
+
+    b.kernel_mut().table = Ok(minimal_table());
+    notify(&mut b, 11_500, Some(&rs));
+    assert_eq!(b.next_deadline(), None);
+    assert!(!b.status().drift_detected);
+
+    b.kernel_mut().table = Ok(absent());
+    notify(&mut b, 100_000, Some(&rs));
+    assert_eq!(applies(&b), 4);
+    assert_eq!(b.next_deadline(), Some(Millis(104_000)), "not 1 s again");
+}
+
 /// Spec §42: while the target is the failsafe table, the failsafe table is
 /// restored, never the committed ruleset.
 #[test]
@@ -1596,6 +1773,145 @@ fn a_dormant_table_at_startup_is_neither_ready_nor_protected() {
     let s = b.status();
     assert!(s.protected);
     assert!(!s.drift_detected);
+}
+
+// ---------------------------------------------------------------------------
+// `protected` follows the table (spec §19 Status, ADR 0002 revision R2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn protected_falls_with_a_deleted_table_and_returns_with_the_reapply() {
+    let (mut b, rs) = committed_minimal();
+    assert!(b.status().protected);
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut().applies.push_back(Err(refused(1)));
+    notify(&mut b, 10_000, Some(&rs));
+    let s = b.status();
+    assert!(!s.protected);
+    assert_eq!(s.table_state, 2);
+
+    tick(&mut b, 11_000, Some(&rs));
+    assert_eq!(applies(&b), 3);
+    assert!(b.status().protected);
+}
+
+#[test]
+fn a_dormant_table_that_cannot_be_restored_is_not_protected() {
+    let (mut b, rs) = committed_minimal();
+    let mut dormant = minimal_table();
+    dormant.table_flags = 1;
+    b.kernel_mut().table = Ok(dormant);
+    b.kernel_mut().applies.push_back(Err(refused(1)));
+    notify(&mut b, 10_000, Some(&rs));
+    let s = b.status();
+    assert!(!s.protected);
+    assert!(s.drift_detected);
+}
+
+#[test]
+fn without_a_target_a_deleted_table_is_not_protected() {
+    let mut b = start(minimal_table());
+    assert!(b.status().protected);
+    b.kernel_mut().table = Ok(absent());
+    notify(&mut b, 10_000, None);
+    assert!(!b.status().protected);
+    assert_eq!(applies(&b), 0);
+}
+
+#[test]
+fn protected_is_set_by_every_consistent_read() {
+    let mut b = start(minimal_table());
+    let mut dormant = minimal_table();
+    dormant.table_flags = 1;
+    for (now, table, want) in [
+        (10_000, marked(&outdated_marker()), false),
+        (20_000, minimal_table(), true),
+        (30_000, marked("garbage"), false),
+        (40_000, minimal_table(), true),
+        (50_000, dormant, false),
+        (60_000, minimal_table(), true),
+        (70_000, absent(), false),
+        (80_000, minimal_table(), true),
+    ] {
+        b.kernel_mut().table = Ok(table);
+        notify(&mut b, now, None);
+        assert_eq!(b.status().protected, want, "at {now}");
+    }
+    assert_eq!(applies(&b), 0);
+}
+
+#[test]
+fn a_read_that_stays_inconsistent_leaves_protected_as_it_was() {
+    let mut b = start(minimal_table());
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    notify(&mut b, 10_000, None);
+    assert!(b.status().protected);
+
+    let mut b = start(absent());
+    b.kernel_mut().table = Ok(inconsistent(minimal_table()));
+    notify(&mut b, 10_000, None);
+    assert!(!b.status().protected);
+
+    // With a target, where the re-apply that follows is refused.
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    b.kernel_mut().applies.push_back(Err(refused(1)));
+    notify(&mut b, 10_000, Some(&rs));
+    assert!(b.status().protected);
+}
+
+#[test]
+fn startup_complete_does_not_change_protected() {
+    for (table, want) in [
+        (absent(), false),
+        (marked(&outdated_marker()), false),
+        (minimal_table(), true),
+    ] {
+        let mut b = start(table);
+        b.startup_complete(StartupReason::RulesetInvalid);
+        assert_eq!(b.status().protected, want);
+    }
+}
+
+#[test]
+fn a_successful_failsafe_enter_makes_the_host_protected() {
+    for table in [absent(), marked(&outdated_marker())] {
+        let mut b = start(table);
+        assert!(!b.status().protected);
+        b.failsafe_enter().unwrap();
+        assert!(b.status().protected);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Readiness (spec §4, §42; ADR 0002 revision R9)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn readiness_comes_from_a_commit_not_a_failsafe_and_is_never_withdrawn() {
+    let mut b = start(absent());
+    b.failsafe_enter().unwrap();
+    assert!(!b.ready());
+
+    let rs = Rs::vector("minimal");
+    b.commit(&rs.view()).unwrap();
+    assert!(b.ready());
+
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut().apply_default = Err(refused(1));
+    notify(&mut b, 10_000, Some(&rs));
+    assert_eq!(b.table().state, TableState::Absent);
+    assert!(b.ready());
+}
+
+#[test]
+fn startup_complete_makes_ready_over_a_dormant_outdated_table() {
+    let mut dormant = marked(&outdated_marker());
+    dormant.table_flags = 1;
+    let mut b = start(dormant);
+    assert!(!b.ready());
+    b.startup_complete(StartupReason::NoRuleset);
+    assert!(b.ready());
 }
 
 // ---------------------------------------------------------------------------

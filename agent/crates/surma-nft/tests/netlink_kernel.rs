@@ -21,7 +21,10 @@ use std::rc::Rc;
 
 use common::*;
 use surma_ipc::ruleset::{DEFAULT_LIMITS, Limits};
-use surma_nft::{ApplyFailure, Batch, Events, Kernel, NetlinkKernel, Plan, Recv, Socket};
+use surma_nft::{
+    ApplyFailure, BaseChain, Batch, Events, Hook, Kernel, NetlinkKernel, Observed, ObservedChain,
+    ObservedSet, Plan, Policy, QueryError, Recv, Socket,
+};
 
 #[derive(Clone)]
 enum In {
@@ -38,7 +41,11 @@ struct Wire {
     send_error: Option<u16>,
     /// Builds the replies to a batch from the seq of its last NEWRULE.
     reply: Option<fn(u32) -> Vec<In>>,
+    /// Builds the replies to any datagram (the read requests).
+    serve: Option<Serve>,
 }
+
+type Serve = Box<dyn FnMut(&[u8]) -> Vec<In>>;
 
 struct Sock(Rc<RefCell<Wire>>);
 
@@ -52,6 +59,11 @@ impl Socket for Sock {
         if let Some(reply) = w.reply {
             let replies = reply(last_rule_seq(datagram));
             w.inbox.extend(replies);
+        }
+        if let Some(mut serve) = w.serve.take() {
+            let replies = serve(datagram);
+            w.inbox.extend(replies);
+            w.serve = Some(serve);
         }
         Ok(())
     }
@@ -282,4 +294,833 @@ fn nothing_queued_is_no_event() {
 fn an_overflowed_event_socket_is_an_overrun() {
     let (events, _) = drain(vec![In::Fail(105)]);
     assert!(events.overrun);
+}
+
+// ---------------------------------------------------------------------------
+// A kernel that answers read requests (ADR 0002 "Read requests")
+// ---------------------------------------------------------------------------
+
+const GETTABLE: u16 = 1;
+const GETCHAIN: u16 = 4;
+const GETRULE: u16 = 7;
+const GETSET: u16 = 10;
+const GETSETELEM: u16 = 13;
+const GETGEN: u16 = 16;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_MULTI: u16 = 0x2;
+const NLM_F_DUMP_INTR: u8 = 0x10;
+const NLM_F_DUMP: u16 = 0x300;
+const UNSPEC: u8 = 0;
+const SET_ANONYMOUS_CONSTANT: u32 = 0x3;
+const SET_INTERVAL: u32 = 0x4;
+
+/// A request as sent: `msg` is the `NFT_MSG_*` number.
+#[derive(Clone, Debug)]
+struct Req {
+    msg: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+    family: u8,
+    version_and_res_id: [u8; 3],
+    attrs: Vec<(u16, Vec<u8>)>,
+    raw: Vec<u8>,
+}
+
+fn request(datagram: &[u8]) -> Req {
+    let list = messages(datagram);
+    assert_eq!(list.len(), 1, "one request per datagram");
+    let m = &list[0];
+    assert_eq!(m.ty >> 8, 10, "an nf_tables request");
+    Req {
+        msg: m.ty & 0xff,
+        flags: m.flags,
+        seq: m.seq,
+        pid: m.pid,
+        family: m.body[0],
+        version_and_res_id: [m.body[1], m.body[2], m.body[3]],
+        attrs: attrs(&m.body[4..])
+            .into_iter()
+            .map(|(t, v)| (t, v.to_vec()))
+            .collect(),
+        raw: datagram.to_vec(),
+    }
+}
+
+fn requests(r: &Rig) -> Vec<Req> {
+    r.command.borrow().sent.iter().map(|d| request(d)).collect()
+}
+
+/// An object the kernel reports: its family and attributes.
+#[derive(Clone)]
+struct Obj {
+    family: u8,
+    attrs: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+struct Model {
+    /// The answers to GETGEN in turn; the last one repeats.
+    generations: Vec<u32>,
+    /// `None`: there is no `inet surma`.
+    table_flags: Option<u32>,
+    /// The reply to the `inet` chain dump.
+    chains: Vec<Obj>,
+    rules: Vec<Obj>,
+    sets: Vec<Obj>,
+    /// The NEWSETELEM messages of each set, by the set's name without its NUL.
+    elements: Vec<(Vec<u8>, Vec<Obj>)>,
+    /// The reply to the chain dump of every family.
+    all_chains: Vec<Obj>,
+}
+
+fn model() -> Model {
+    Model {
+        generations: vec![7],
+        table_flags: Some(0),
+        ..Model::default()
+    }
+}
+
+fn nul(name: &[u8]) -> Vec<u8> {
+    [name, b"\0"].concat()
+}
+
+/// `base` is (hook number, priority, policy). The kernel does not set
+/// `NLA_F_NESTED` in what it dumps.
+fn chain_obj(family: u8, table: &str, name: &[u8], base: Option<(u32, i32, u32)>) -> Obj {
+    let mut list = vec![str_attr(1, table), attr(3, &nul(name))];
+    if let Some((hook, priority, policy)) = base {
+        let nest = [
+            attr(1, &hook.to_be_bytes()),
+            attr(2, &priority.to_be_bytes()),
+        ]
+        .concat();
+        list.push(attr(4, &nest));
+        list.push(attr(5, &policy.to_be_bytes()));
+        list.push(str_attr(7, "filter"));
+    }
+    Obj {
+        family,
+        attrs: list,
+    }
+}
+
+/// The one-TLV userdata of spec §25.
+fn comment(text: &str) -> Vec<u8> {
+    let mut v = vec![0, u8::try_from(text.len() + 1).unwrap()];
+    v.extend_from_slice(text.as_bytes());
+    v.push(0);
+    v
+}
+
+fn rule_obj(family: u8, table: &str, chain: &str, userdata: Option<Vec<u8>>) -> Obj {
+    let mut list = vec![str_attr(1, table), str_attr(2, chain)];
+    if let Some(u) = userdata {
+        list.push(attr(7, &u));
+    }
+    Obj {
+        family,
+        attrs: list,
+    }
+}
+
+fn set_obj(family: u8, table: &str, name: &[u8], flags: u32) -> Obj {
+    Obj {
+        family,
+        attrs: vec![
+            str_attr(1, table),
+            attr(2, &nul(name)),
+            attr(3, &flags.to_be_bytes()),
+        ],
+    }
+}
+
+/// One NEWSETELEM; each element is (IPv4 key, is an interval end).
+fn elem_obj(family: u8, table: &str, set: &[u8], elements: &[([u8; 4], bool)]) -> Obj {
+    let list: Vec<u8> = elements
+        .iter()
+        .flat_map(|(key, end)| {
+            let mut fields = attr(1, &attr(1, key));
+            if *end {
+                fields.extend(attr(3, &1u32.to_be_bytes()));
+            }
+            attr(1, &fields)
+        })
+        .collect();
+    Obj {
+        family,
+        attrs: vec![str_attr(1, table), attr(2, &nul(set)), attr(3, &list)],
+    }
+}
+
+fn reply_message(msg: u16, flags: u16, seq: u32, object: &Obj) -> Vec<u8> {
+    let mut payload = vec![object.family, 0, 0, 0];
+    for a in &object.attrs {
+        payload.extend_from_slice(a);
+    }
+    nlmsg(nft_type(msg), flags, seq, PORT_ID, &payload)
+}
+
+/// A dump's reply: the objects in one datagram, then `NLMSG_DONE`.
+fn dump(msg: u16, objects: &[Obj], seq: u32) -> Vec<Vec<u8>> {
+    let data: Vec<u8> = objects
+        .iter()
+        .flat_map(|o| reply_message(msg, NLM_F_MULTI, seq, o))
+        .collect();
+    let done = nlmsg(NLMSG_DONE, NLM_F_MULTI, seq, PORT_ID, &0i32.to_le_bytes());
+    if data.is_empty() {
+        vec![done]
+    } else {
+        vec![data, done]
+    }
+}
+
+/// An error reply, echoing the whole request.
+fn errno_reply(q: &Req, errno: i32) -> Vec<u8> {
+    let mut payload = (-errno).to_le_bytes().to_vec();
+    payload.extend_from_slice(&q.raw);
+    nlmsg(NLMSG_ERROR, 0, q.seq, PORT_ID, &payload)
+}
+
+fn answer(m: &Model, q: &Req, generation: u32) -> Vec<Vec<u8>> {
+    match q.msg {
+        GETGEN => {
+            let object = Obj {
+                family: UNSPEC,
+                attrs: vec![attr(1, &generation.to_be_bytes())],
+            };
+            vec![reply_message(NEWGEN, 0, q.seq, &object)]
+        }
+        GETTABLE => match m.table_flags {
+            Some(flags) => {
+                let object = Obj {
+                    family: INET,
+                    attrs: vec![str_attr(1, "surma"), attr(2, &flags.to_be_bytes())],
+                };
+                vec![reply_message(NEWTABLE, 0, q.seq, &object)]
+            }
+            None => vec![errno_reply(q, 2)],
+        },
+        GETCHAIN if q.family == UNSPEC => dump(NEWCHAIN, &m.all_chains, q.seq),
+        GETCHAIN => dump(NEWCHAIN, &m.chains, q.seq),
+        GETRULE => dump(NEWRULE, &m.rules, q.seq),
+        GETSET => dump(NEWSET, &m.sets, q.seq),
+        GETSETELEM => {
+            let asked = q.attrs.iter().find(|(t, _)| *t == 2).map(|(_, v)| v);
+            let found = m
+                .elements
+                .iter()
+                .find(|(name, _)| asked == Some(&nul(name)));
+            match found {
+                Some((_, list)) => dump(NEWSETELEM, list, q.seq),
+                None => vec![errno_reply(q, 2)],
+            }
+        }
+        other => panic!("unexpected request {other}"),
+    }
+}
+
+/// Answers every request from `model`; `tamper` decides what is received.
+fn serve(
+    r: &mut Rig,
+    model: Model,
+    mut tamper: impl FnMut(&Req, Vec<Vec<u8>>) -> Vec<In> + 'static,
+) {
+    let mut asked = 0usize;
+    r.command.borrow_mut().serve = Some(Box::new(move |datagram: &[u8]| {
+        let q = request(datagram);
+        let generation = model.generations[asked.min(model.generations.len() - 1)];
+        if q.msg == GETGEN {
+            asked += 1;
+        }
+        let replies = answer(&model, &q, generation);
+        tamper(&q, replies)
+    }));
+}
+
+fn honest(_: &Req, replies: Vec<Vec<u8>>) -> Vec<In> {
+    replies.into_iter().map(In::Data).collect()
+}
+
+fn read_with(
+    model: Model,
+    tamper: impl FnMut(&Req, Vec<Vec<u8>>) -> Vec<In> + 'static,
+) -> (Result<(), QueryError>, Observed, Rig) {
+    let mut r = rig();
+    serve(&mut r, model, tamper);
+    let mut out = Observed::new();
+    let result = r.kernel.read_table(&mut out);
+    (result, out, r)
+}
+
+fn read(model: Model) -> (Observed, Rig) {
+    let (result, out, r) = read_with(model, honest);
+    assert_eq!(result, Ok(()));
+    (out, r)
+}
+
+/// `inet surma` with a little of everything, among other tables' objects.
+fn surma_model() -> Model {
+    let start = |a: [u8; 4]| (a, false);
+    let end = |a: [u8; 4]| (a, true);
+    let elements = vec![
+        elem_obj(
+            INET,
+            "surma",
+            b"s_v4",
+            &[
+                start([10, 0, 0, 0]),
+                end([10, 0, 0, 2]),
+                start([10, 0, 1, 0]),
+                end([10, 0, 1, 1]),
+            ],
+        ),
+        elem_obj(INET, "other", b"s_v4", &[start([10, 9, 0, 0])]),
+        elem_obj(IP, "surma", b"s_v4", &[start([10, 9, 1, 0])]),
+        elem_obj(INET, "surma", b"s_v4", &[start([255, 255, 255, 255])]),
+    ];
+    Model {
+        chains: vec![
+            chain_obj(INET, "surma", b"surma_meta", None),
+            chain_obj(INET, "surma", b"platform_in", None),
+            chain_obj(INET, "surma", b"input", Some((1, 0, 0))),
+            chain_obj(INET, "surma", b"output", Some((3, 0, 1))),
+            chain_obj(INET, "surma", b"odd", Some((2, -150, 5))),
+            chain_obj(INET, "other", b"input", Some((1, 0, 1))),
+            chain_obj(IP, "surma", b"elsewhere", None),
+        ],
+        rules: vec![
+            rule_obj(INET, "surma", "surma_meta", Some(comment("the marker"))),
+            rule_obj(INET, "surma", "platform_in", None),
+            rule_obj(INET, "surma", "platform_in", Some(comment("c"))),
+            rule_obj(INET, "surma", "input", None),
+            rule_obj(INET, "surma", "input", None),
+            rule_obj(INET, "surma", "input", None),
+            rule_obj(INET, "other", "surma_meta", Some(comment("foreign"))),
+            rule_obj(INET, "other", "input", None),
+            rule_obj(IP, "surma", "platform_in", None),
+        ],
+        sets: vec![
+            set_obj(INET, "surma", b"s_v4", SET_INTERVAL),
+            set_obj(INET, "surma", b"__set0", SET_ANONYMOUS_CONSTANT),
+            set_obj(INET, "other", b"foreign", SET_INTERVAL),
+            set_obj(IP, "surma", b"ip_set", SET_INTERVAL),
+        ],
+        elements: vec![(b"s_v4".to_vec(), elements)],
+        ..model()
+    }
+}
+
+fn seen_chain(name: &str, base: Option<BaseChain>, rules: u32) -> ObservedChain {
+    ObservedChain {
+        name: name.to_string(),
+        base,
+        rules,
+    }
+}
+
+fn base_chain(hook: Hook, priority: i32, policy: Policy) -> Option<BaseChain> {
+    Some(BaseChain {
+        hook,
+        priority,
+        policy,
+    })
+}
+
+fn seen_set(name: &str, anonymous: bool, elements: u32) -> ObservedSet {
+    ObservedSet {
+        name: name.to_string(),
+        anonymous,
+        elements,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// generation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn generation_asks_for_the_generation_and_returns_it() {
+    let mut r = rig();
+    let m = Model {
+        generations: vec![0x0102_0304],
+        ..model()
+    };
+    serve(&mut r, m, honest);
+    assert_eq!(r.kernel.generation(), Ok(0x0102_0304));
+
+    let sent = requests(&r);
+    assert_eq!(sent.len(), 1);
+    let q = &sent[0];
+    assert_eq!((q.msg, q.flags, q.pid), (GETGEN, NLM_F_REQUEST, 0));
+    assert_eq!((q.family, q.version_and_res_id), (UNSPEC, [0; 3]));
+    assert!(q.attrs.is_empty(), "{:?}", q.attrs);
+}
+
+#[test]
+fn an_error_reply_to_getgen_is_that_errno() {
+    let mut r = rig();
+    serve(&mut r, model(), |q, _| vec![In::Data(errno_reply(q, 1))]);
+    assert_eq!(r.kernel.generation(), Err(QueryError { errno: 1 }));
+}
+
+// ---------------------------------------------------------------------------
+// read_table
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_absent_table_is_read_as_nothing() {
+    let m = Model {
+        table_flags: None,
+        ..surma_model()
+    };
+    let mut r = rig();
+    serve(&mut r, m, honest);
+    let mut out = Observed::new();
+    out.present = true;
+    out.table_flags = 1;
+    out.inconsistent = true;
+    out.chains = vec![seen_chain("stale", None, 1)];
+    out.sets = vec![seen_set("stale", false, 1)];
+    out.meta_comments = vec![b"stale".to_vec()];
+    assert_eq!(r.kernel.read_table(&mut out), Ok(()));
+    assert_eq!(out, Observed::new());
+
+    let kinds: Vec<u16> = requests(&r).iter().map(|q| q.msg).collect();
+    assert_eq!(kinds, [GETGEN, GETTABLE, GETGEN]);
+}
+
+#[test]
+fn a_present_table_is_read_in_full_and_only_it() {
+    let m = Model {
+        table_flags: Some(1),
+        ..surma_model()
+    };
+    let (mut out, _) = read(m);
+    assert!(out.present);
+    assert!(!out.inconsistent);
+    assert_eq!(out.table_flags, 1);
+
+    out.chains.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(
+        out.chains,
+        [
+            seen_chain("input", base_chain(Hook::Input, 0, Policy::Drop), 3),
+            seen_chain("odd", base_chain(Hook::Other(2), -150, Policy::Accept), 0),
+            seen_chain("output", base_chain(Hook::Output, 0, Policy::Accept), 0),
+            seen_chain("platform_in", None, 2),
+            seen_chain("surma_meta", None, 1),
+        ]
+    );
+    out.sets.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(
+        out.sets,
+        [seen_set("__set0", true, 0), seen_set("s_v4", false, 3)]
+    );
+    assert_eq!(out.meta_comments, [b"the marker".to_vec()]);
+}
+
+#[test]
+fn read_requests_follow_the_contract() {
+    let (_, r) = read(surma_model());
+    let sent = requests(&r);
+    assert_eq!(sent.len(), 7, "{sent:?}");
+    assert_eq!(sent[0].msg, GETGEN);
+    assert_eq!(sent[1].msg, GETTABLE);
+    assert_eq!(sent[6].msg, GETGEN);
+
+    let mut seqs: Vec<u32> = sent.iter().map(|q| q.seq).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    assert_eq!(seqs.len(), sent.len(), "each request has its own seq");
+
+    for q in &sent {
+        assert_eq!((q.pid, q.version_and_res_id), (0, [0; 3]), "{q:?}");
+        let (family, flags) = match q.msg {
+            GETGEN => (UNSPEC, NLM_F_REQUEST),
+            GETTABLE => (INET, NLM_F_REQUEST),
+            _ => (INET, NLM_F_REQUEST | NLM_F_DUMP),
+        };
+        assert_eq!((q.family, q.flags), (family, flags), "{q:?}");
+    }
+
+    let surma = (1, b"surma\0".to_vec());
+    assert!(sent[0].attrs.is_empty());
+    assert!(sent[6].attrs.is_empty());
+    assert_eq!(sent[1].attrs, std::slice::from_ref(&surma));
+    for msg in [GETCHAIN, GETRULE, GETSET] {
+        assert_eq!(sent.iter().filter(|q| q.msg == msg).count(), 1, "{msg}");
+    }
+    let elements: Vec<&Req> = sent.iter().filter(|q| q.msg == GETSETELEM).collect();
+    assert_eq!(elements.len(), 1, "only the named set of inet surma");
+    assert_eq!(elements[0].attrs, [surma, (2, b"s_v4\0".to_vec())]);
+}
+
+/// Revision R3: the rule and set dumps name the table; the chain dump does
+/// not.
+#[test]
+fn the_rule_and_set_dumps_name_the_table() {
+    let (_, r) = read(surma_model());
+    let sent = requests(&r);
+    let attrs_of = |msg: u16| {
+        sent.iter()
+            .find(|q| q.msg == msg)
+            .map(|q| q.attrs.clone())
+            .expect("the dump")
+    };
+    let surma = vec![(1, b"surma\0".to_vec())];
+    assert_eq!(attrs_of(GETRULE), surma, "NFTA_RULE_TABLE");
+    assert_eq!(attrs_of(GETSET), surma, "NFTA_SET_TABLE");
+    assert!(attrs_of(GETCHAIN).is_empty(), "no NFTA_CHAIN_TABLE");
+}
+
+#[test]
+fn only_an_exact_comment_tlv_in_surma_meta_is_a_comment() {
+    let meta = |userdata| rule_obj(INET, "surma", "surma_meta", userdata);
+    let read_comments = |rules| {
+        let m = Model {
+            chains: vec![chain_obj(INET, "surma", b"surma_meta", None)],
+            rules,
+            ..model()
+        };
+        read(m).0.meta_comments
+    };
+
+    let two_tlvs = [comment("a"), comment("b")].concat();
+    let got = read_comments(vec![
+        meta(Some(comment("first"))),
+        meta(None),
+        meta(Some(two_tlvs)),
+        // Type 1, not a comment.
+        meta(Some(vec![1, 2, b'x', 0])),
+    ]);
+    let none = Vec::new();
+    assert_eq!(
+        got,
+        [b"first".to_vec(), none.clone(), none.clone(), none.clone()]
+    );
+
+    let got = read_comments(vec![
+        // No terminating NUL.
+        meta(Some(vec![0, 2, b'a', b'b'])),
+        // A length beyond the value.
+        meta(Some(vec![0, 5, b'a', 0])),
+        // A length short of the value.
+        meta(Some(vec![0, 2, b'a', 0, 0])),
+        meta(Some(comment("last"))),
+    ]);
+    assert_eq!(got, [none.clone(), none.clone(), none, b"last".to_vec()]);
+}
+
+#[test]
+fn a_dump_marked_interrupted_makes_the_read_inconsistent() {
+    for target in [GETCHAIN, GETRULE, GETSET, GETSETELEM] {
+        // The data datagram, then NLMSG_DONE.
+        for datagram in [0, 1] {
+            let (result, out, _) = read_with(surma_model(), move |q, mut replies| {
+                if q.msg == target {
+                    replies[datagram][6] |= NLM_F_DUMP_INTR;
+                }
+                honest(q, replies)
+            });
+            assert_eq!(result, Ok(()), "request {target}, datagram {datagram}");
+            assert!(out.inconsistent, "request {target}, datagram {datagram}");
+        }
+    }
+}
+
+#[test]
+fn a_changed_generation_makes_the_read_inconsistent() {
+    let m = Model {
+        generations: vec![7, 8],
+        ..surma_model()
+    };
+    assert!(read(m).0.inconsistent);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    WrongSeq,
+    WrongSeqAtTheEnd,
+    WrongType,
+    Truncated,
+    Silence,
+}
+
+fn faulty(fault: Fault, mut replies: Vec<Vec<u8>>) -> Vec<In> {
+    match fault {
+        Fault::WrongSeq => replies[0][8] ^= 0x80,
+        Fault::WrongSeqAtTheEnd => {
+            let last = replies.len() - 1;
+            replies[last][8] ^= 0x80;
+        }
+        Fault::WrongType => {
+            replies[0][4..6].copy_from_slice(&nft_type(DELCHAIN).to_le_bytes());
+        }
+        Fault::Truncated => {
+            let first = replies.remove(0);
+            let mut out = vec![In::Truncated(first)];
+            out.extend(replies.into_iter().map(In::Data));
+            return out;
+        }
+        Fault::Silence => return Vec::new(),
+    }
+    replies.into_iter().map(In::Data).collect()
+}
+
+#[test]
+fn a_reply_that_is_not_the_answer_fails_the_read() {
+    for target in [GETGEN, GETTABLE, GETCHAIN, GETRULE, GETSET, GETSETELEM] {
+        for fault in [
+            Fault::WrongSeq,
+            Fault::WrongSeqAtTheEnd,
+            Fault::WrongType,
+            Fault::Truncated,
+            Fault::Silence,
+        ] {
+            let (result, _, _) = read_with(surma_model(), move |q, replies| {
+                if q.msg == target {
+                    faulty(fault, replies)
+                } else {
+                    honest(q, replies)
+                }
+            });
+            assert!(result.is_err(), "{fault:?} on request {target}");
+        }
+    }
+}
+
+#[test]
+fn a_dump_without_its_end_fails_the_read() {
+    for target in [GETCHAIN, GETRULE, GETSET, GETSETELEM] {
+        let (result, _, _) = read_with(surma_model(), move |q, mut replies| {
+            if q.msg == target {
+                replies.pop();
+            }
+            honest(q, replies)
+        });
+        assert!(result.is_err(), "request {target}");
+    }
+}
+
+/// Spec §25 Reading the table: with an unchanged generation an error reply is a
+/// failed read; with a changed one the read is inconsistent.
+#[test]
+fn an_error_reply_fails_the_read_unless_the_generation_changed() {
+    for (target, errno) in [
+        (GETTABLE, 1),
+        (GETCHAIN, 1),
+        (GETRULE, 1),
+        (GETSET, 2),
+        (GETSETELEM, 2),
+    ] {
+        for changed in [false, true] {
+            let m = Model {
+                generations: if changed { vec![7, 8] } else { vec![7] },
+                ..surma_model()
+            };
+            let (result, out, _) = read_with(m, move |q, replies| {
+                if q.msg == target {
+                    vec![In::Data(errno_reply(q, errno))]
+                } else {
+                    honest(q, replies)
+                }
+            });
+            if changed {
+                assert_eq!(result, Ok(()), "request {target}");
+                assert!(out.inconsistent, "request {target}");
+            } else {
+                let errno = u16::try_from(errno).unwrap();
+                assert_eq!(result, Err(QueryError { errno }), "request {target}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names (spec §25 Reading the table, revision R7)
+// ---------------------------------------------------------------------------
+
+/// Reads a table whose only set has this name. The kernel would answer a
+/// request for any other name with ENOENT, and the generation stays the same.
+fn read_one_set(name: &[u8]) -> (Observed, Vec<Req>) {
+    let m = Model {
+        sets: vec![set_obj(INET, "surma", name, SET_INTERVAL)],
+        ..model()
+    };
+    let (out, r) = read(m);
+    (out, requests(&r))
+}
+
+fn assert_recorded_as_replacement(name: &[u8]) {
+    let (out, sent) = read_one_set(name);
+    assert_eq!(out.sets, [seen_set("\u{FFFD}", false, 0)]);
+    assert!(!out.inconsistent);
+    assert!(sent.iter().all(|q| q.msg != GETSETELEM), "{sent:?}");
+}
+
+#[test]
+fn a_set_name_that_is_not_utf8_is_not_shortened_or_asked_for() {
+    let mut name = vec![b'a'; 254];
+    name.push(0xff);
+    assert_recorded_as_replacement(&name);
+}
+
+#[test]
+fn a_set_name_with_an_interior_nul_is_not_shortened_or_asked_for() {
+    assert_recorded_as_replacement(b"ab\0cd");
+}
+
+#[test]
+fn a_valid_name_with_the_replacement_character_is_kept_and_not_asked_for() {
+    let odd = "a\u{FFFD}b";
+    let plain = "n\u{e4}me";
+    let one = |name: &str| {
+        let element = elem_obj(INET, "surma", name.as_bytes(), &[([10, 0, 0, 0], false)]);
+        (name.as_bytes().to_vec(), vec![element])
+    };
+    let m = Model {
+        sets: vec![
+            set_obj(INET, "surma", odd.as_bytes(), SET_INTERVAL),
+            set_obj(INET, "surma", plain.as_bytes(), SET_INTERVAL),
+        ],
+        elements: vec![one(odd), one(plain)],
+        ..model()
+    };
+    let (mut out, r) = read(m);
+    out.sets.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(
+        out.sets,
+        [seen_set(odd, false, 0), seen_set(plain, false, 1)]
+    );
+
+    let asked: Vec<Vec<u8>> = requests(&r)
+        .into_iter()
+        .filter(|q| q.msg == GETSETELEM)
+        .map(|q| q.attrs[1].1.clone())
+        .collect();
+    assert_eq!(asked, [nul(plain.as_bytes())]);
+}
+
+#[test]
+fn a_chain_name_that_is_not_utf8_is_recorded_as_the_replacement_character() {
+    let m = Model {
+        chains: vec![chain_obj(INET, "surma", b"x\xff", None)],
+        ..model()
+    };
+    let (out, _) = read(m);
+    assert_eq!(out.chains, [seen_chain("\u{FFFD}", None, 0)]);
+}
+
+// ---------------------------------------------------------------------------
+// Bounds (ADR 0002 I5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_read_keeps_at_most_64_chains() {
+    let chains = (0..70)
+        .map(|i| chain_obj(INET, "surma", format!("c{i:02}").as_bytes(), None))
+        .collect();
+    let m = Model { chains, ..model() };
+    assert_eq!(read(m).0.chains.len(), 64);
+}
+
+#[test]
+fn a_read_keeps_at_most_4_comments_of_surma_meta() {
+    let rules = (0..5)
+        .map(|i| {
+            let text = comment(&format!("m{i}"));
+            rule_obj(INET, "surma", "surma_meta", Some(text))
+        })
+        .collect();
+    let m = Model {
+        chains: vec![chain_obj(INET, "surma", b"surma_meta", None)],
+        rules,
+        ..model()
+    };
+    let got = read(m).0.meta_comments;
+    let want: Vec<Vec<u8>> = (0..4).map(|i| format!("m{i}").into_bytes()).collect();
+    assert_eq!(got, want);
+}
+
+// ---------------------------------------------------------------------------
+// foreign_base_chains (spec §25, §42)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn foreign_base_chains_counts_other_tables_on_input_and_output() {
+    const ARP: u8 = 3;
+    const NETDEV: u8 = 5;
+    const BRIDGE: u8 = 7;
+    let based = |family, table, hook| chain_obj(family, table, b"c", Some((hook, 0, 1)));
+    let m = Model {
+        all_chains: vec![
+            // Counted.
+            based(IP, "filter", 1),
+            based(IP6, "filter", 3),
+            based(INET, "other", 1),
+            based(IP, "surma", 3),
+            // Not counted.
+            based(INET, "surma", 1),
+            based(INET, "surma", 3),
+            chain_obj(INET, "other", b"plain", None),
+            based(INET, "other", 2),
+            based(IP, "filter", 0),
+            based(IP, "filter", 4),
+            based(BRIDGE, "filter", 1),
+            based(ARP, "filter", 1),
+            based(NETDEV, "filter", 1),
+        ],
+        ..model()
+    };
+    let mut r = rig();
+    serve(&mut r, m, honest);
+    assert_eq!(r.kernel.foreign_base_chains(), Ok(4));
+
+    let sent = requests(&r);
+    assert_eq!(sent.len(), 1);
+    let q = &sent[0];
+    assert_eq!(
+        (q.msg, q.family, q.flags),
+        (GETCHAIN, UNSPEC, NLM_F_REQUEST | NLM_F_DUMP)
+    );
+    assert!(q.attrs.is_empty(), "{:?}", q.attrs);
+}
+
+/// ADR 0002 I6: three dumps in all, and the last count is used. The nth dump
+/// here lists n chains.
+#[test]
+fn an_interrupted_chain_count_is_repeated_up_to_three_dumps() {
+    for (interrupted, dumps, count) in [(0, 1, 1), (1, 2, 2), (2, 3, 3), (3, 3, 3), (5, 3, 3)] {
+        let mut r = rig();
+        let mut n = 0;
+        serve(&mut r, model(), move |q, _| {
+            n += 1;
+            let chain = chain_obj(IP, "filter", b"input", Some((1, 0, 1)));
+            let mut replies = dump(NEWCHAIN, &vec![chain; n], q.seq);
+            if n <= interrupted {
+                replies[0][6] |= NLM_F_DUMP_INTR;
+            }
+            honest(q, replies)
+        });
+        assert_eq!(r.kernel.foreign_base_chains(), Ok(count), "{interrupted}");
+        assert_eq!(requests(&r).len(), dumps, "{interrupted}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The probe with tiny limits (ADR 0002 I2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_probe_fits_however_small_the_limits_are() {
+    let mut r = rig_with(Limits {
+        max_sets: 1,
+        max_set_elements: 1,
+        max_rules: 1,
+    });
+    r.command.borrow_mut().reply = Some(|seq| vec![ack(seq)]);
+    assert_eq!(run(&mut r, true), Ok(()));
+    assert_eq!(r.command.borrow().sent.len(), 1);
 }

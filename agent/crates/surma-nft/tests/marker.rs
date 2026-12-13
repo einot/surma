@@ -248,6 +248,25 @@ fn a_later_schema_field_with_a_byte_outside_printable_ascii_is_unreadable() {
     }
 }
 
+/// Spec §25, ADR 0002 revision R5: the 112-byte limit binds reading, in every
+/// schema.
+#[test]
+fn a_marker_longer_than_112_bytes_is_unreadable() {
+    let base = format!("surma1 g=42 s=2 m=e f=0 d={}", digest_hex());
+    let want = Marker {
+        schema: 2,
+        ..reference_marker()
+    };
+    let at_limit = format!("{base} x={}", "a".repeat(112 - base.len() - 3));
+    assert_eq!(at_limit.len(), 112);
+    assert_eq!(Marker::parse(at_limit.as_bytes()), Some(want));
+
+    let over = format!("{at_limit}a");
+    assert_eq!(over.len(), 113);
+    assert_unreadable(&over);
+    assert_unreadable(&format!("{base} x={}", "a".repeat(1000)));
+}
+
 /// What follows the digest starts with a space, or the marker is unreadable.
 #[test]
 fn another_schema_appends_only_after_a_space() {
