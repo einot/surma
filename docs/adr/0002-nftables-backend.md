@@ -271,8 +271,8 @@ the reference shape for drift, `restore_count`, `drift_detected`,
   A re-apply the kernel refuses is retried with backoff (1 s doubling to
   64 s) while the drift lasts.
 - Readiness (§4): true once the table was found present with the current
-  schema at startup, a commit has succeeded, or `startup_complete` was
-  called. A failsafe batch alone does not make the helper ready (§19).
+  schema and table flags 0 at startup, a commit has succeeded, or
+  `startup_complete` was called. A failsafe batch alone does not make the helper ready (§19).
 
 #### Two things the trait does not carry
 
@@ -298,7 +298,7 @@ Neither needs a change to `surma-ipc`, so ADR 0001's API stands.
 **Tier 1, any operating system, no privileges** (`cargo test`, macOS and
 CI): plan tests against the translation rules (the `reference`,
 `minimal`, `audit_mode` and `adjacent_elements` vectors, decoded with
-`surma_ruleset::decode`); marker grammar; `AckCollector` and event
+`surma_ipc::ruleset::decode`, the re-export of `surma-ruleset`); marker grammar; `AckCollector` and event
 classification on hand-built netlink datagrams; the backend with a fake
 `Kernel` (target, failsafe marker sources, status fields, readiness,
 drift, rate limit, backoff, fatal); determinism of the encoding; the
@@ -505,8 +505,8 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     until a batch or re-apply succeeds or a later check finds none.
 20. **`restore_count`** counts successful re-applies only.
 21. **`protected`** is true once the table was found present with the
-    current schema at startup or any batch has succeeded since startup,
-    and false before; `STARTUP_COMPLETE` does not change it.
+    current schema and table flags 0 at startup or any batch has succeeded
+    since startup, and false before; `STARTUP_COMPLETE` does not change it.
 22. **Backoff after a refused re-apply**: 1 s doubling to 64 s, reset by
     any successful batch. The rate limit of §42 (one per second) is the
     floor.
@@ -522,6 +522,46 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     nftables generation seen (startup read or `NEWGEN` event);
     `max_sets` is `limits.max_sets`, refused at initialization above
     65535.
+26. **Received `nlmsg_pid` and `nlmsg_flags` are never checked; the sender
+    is authenticated by its source address.** Added 2026-12-13, after the
+    earlier rule ("an ack with pid 0") was found wrong: in Linux v5.15 and
+    v5.14 `netlink_ack()` writes `NETLINK_CB(in_skb).portid`, the requesting
+    socket's own port ID, into the reply's `nlmsg_pid`, and sets
+    `NLM_F_CAPPED` on an acknowledgement (Sources). With that rule, every
+    real commit would have been ambiguous and therefore fatal. The
+    acknowledgement is identified by its error 0, its `nlmsg_seq` and the
+    `nlmsg_seq` of the request header it echoes (which must be equal);
+    the source port ID 0 is checked by the socket layer, because only the
+    kernel can send with it. Not verified against a RHEL 9 kernel source;
+    upstream v5.14 has the same code.
+27. **Self-heal checks the target ruleset first, on every pass.** While
+    the target is a committed ruleset, `service` compares `committed` with
+    it before any kernel call, whether or not a re-apply would follow. The
+    mismatch is a broken invariant whenever it exists; finding it early
+    costs nothing.
+28. **Without a target, the failsafe flag is part of the view** and follows
+    the last marker read (spec §42 already said the view follows events;
+    the T1 brief's "follows the startup marker" was imprecise). A read that
+    stays inconsistent leaves the view unchanged.
+29. **Limits are counted as configured**, duplicates included: the
+    configuration is bounded before it is processed.
+30. **A `/0` failsafe prefix is refused** (`BadPrefix`); a configured empty
+    failsafe list is accepted and gives a failsafe table with no SSH rule.
+    Both are judgement calls: the first refuses a policy that opens SSH to
+    every address, the second never opens anything.
+31. **A table found with non-zero flags at startup** is classified by its
+    marker as usual (so the reload of §42 works), but it neither makes the
+    helper ready nor the host protected, and `drift_detected` is set from
+    initialization: the flags are always compared with 0, never with the
+    startup observation. If the reload is refused, readiness waits for a
+    commit or the start timeout, which is loud rather than silent.
+32. **Every marker byte is printable ASCII**, appended fields included;
+    anything else is unreadable. This binds later schemas too.
+33. **Dump replies must carry the dump request's sequence number**;
+    `nlmsg_pid` is not checked there either (the kernel writes the
+    requester's port ID). Event messages carry the port ID and sequence
+    number of whichever process made the change and are not checked at
+    all.
 
 ## Consequences
 
@@ -595,6 +635,15 @@ probe omits `BATCH_END`. Attributes are written in the order listed.
 | NEWSETELEM | CREATE | SET_ELEM_LIST_TABLE, SET_ELEM_LIST_SET (name), SET_ELEM_LIST_SET_ID, SET_ELEM_LIST_ELEMENTS (each: SET_ELEM_KEY/DATA_VALUE, and SET_ELEM_FLAGS `INTERVAL_END` on an end) |
 | NEWCHAIN | CREATE | CHAIN_TABLE, CHAIN_NAME; base chains also CHAIN_HOOK (HOOK_HOOKNUM `NF_INET_LOCAL_IN`/`LOCAL_OUT`, HOOK_PRIORITY 0), CHAIN_POLICY, CHAIN_TYPE `filter` |
 | NEWRULE | CREATE\|APPEND | RULE_TABLE, RULE_CHAIN, RULE_EXPRESSIONS, RULE_USERDATA (if a comment) |
+
+`RULE_USERDATA`, when present, is exactly one libnftnl udata TLV: a type
+byte 0 (`NFTNL_UDATA_RULE_COMMENT`), a length byte (the text's length plus
+one), the text, and a NUL.
+
+Received messages: the kernel's replies to the command socket carry, in
+`nlmsg_pid`, that socket's own kernel-assigned port ID, and an
+acknowledgement carries `NLM_F_CAPPED` (0x100) in `nlmsg_flags`; neither
+field is checked (assumptions 26, 33).
 
 `SET_ID` is 1, 2, ... in emission order across named and anonymous sets.
 An interval is a start element at its first address and, unless its last
@@ -790,7 +839,7 @@ impl<K: Kernel> surma_ipc::Backend for NftBackend<K> { /* trait methods */ }
 
 pub trait Socket {
     fn send(&mut self, datagram: &[u8]) -> Result<(), u16>;            // errno
-    fn recv(&mut self, buf: &mut [u8], wait: bool) -> Result<Recv, u16>;
+    fn recv(&mut self, buf: &mut [u8], wait: bool) -> Result<Recv, u16>; // kernel-sent datagrams only
 }
 pub enum Recv { Data { len: usize, truncated: bool }, WouldBlock }
 
@@ -849,15 +898,51 @@ Semantics the tests rely on, beyond spec §25 and §42:
   backend read everything, as for lost events.
 - `AckCollector::finish` is `Refused` with the first negative error fed
   (its absolute value, or 0 above 65535) whenever one was fed; otherwise
-  `Ok` exactly when one ack of 0 with `ack_seq` was fed, nothing else was
-  fed, and no errno was fed; otherwise `Ambiguous`.
+  `Ok` exactly when one ack was fed, nothing else was fed, and no errno
+  was fed; otherwise `Ambiguous`. An ack is an `NLMSG_ERROR` of at least
+  16 + 20 bytes with error 0 whose own `nlmsg_seq` is `ack_seq` and whose
+  echoed request header has the same `nlmsg_seq`. `nlmsg_pid` (outer and
+  echoed) and `nlmsg_flags` are never checked (assumption 26). A negative
+  error is a refusal whatever its seq, pid or echo.
+- `Socket::recv` returns only datagrams sent by the kernel (source port
+  ID 0); `surma-nlsock` discards others (assumption 26). Fakes in tests
+  stand for the kernel.
+- `service` first checks, while the target is a committed ruleset, that
+  `committed` is `Some` with the target's generation and digest; otherwise
+  it sets `Fatal::TargetMismatch` and makes no kernel call at all, not even
+  `drain_events` (assumption 27).
+- Without a target, `table().failsafe_active` is the failsafe flag of the
+  last marker read (startup or a later read), false for an absent table or
+  an unreadable marker; a read still inconsistent after four attempts
+  changes nothing in the view (assumption 28).
+- A startup table with `table_flags != 0` gets its view from its marker as
+  any other, but `ready()` and `status().protected` stay false until a
+  batch succeeds (or, for `ready()`, `startup_complete`), and
+  `status().drift_detected` is true from `new` on (assumption 31).
+- `Host::new` counts addresses and failsafe prefixes before removing
+  duplicates; a failsafe prefix of length 0 is `BadPrefix`;
+  `Some(vec![])` is accepted and the failsafe plan's `platform_in` is
+  empty (assumptions 29, 30).
+- `Marker::parse` returns `None` for any byte outside 0x20..=0x7E,
+  including in appended fields of a later schema (assumption 32).
 
 ### `surma-nlsock`
 
 `#![forbid(unsafe_code)]`, `[lints] workspace = true`, dependencies
 `surma-nft` (path) and, on Linux only, `rustix` (D1: `=1.1.6`,
-`default-features = false`, `features = ["net"]`). On other
-operating systems the crate is empty.
+`default-features = false`, `features = ["net"]`). Its one
+dev-dependency is `surma-ipc` (path, a workspace crate), so that its Tier 2
+tests can name `surma_ipc` items (`RulesetView`, `Backend`,
+`ruleset::decode`); dev-dependencies are not part of the helper binary.
+On other operating systems the crate is empty.
+
+`recv` receives with the sender's address and returns only datagrams whose
+sender's port ID is 0 (the kernel); a datagram from any other sender is
+discarded and the receive continues, and a datagram without a netlink
+sender address is a receive error (`EPROTO`, 71). rustix 1.1.6 offers
+`SocketAddrNetlink::try_from(SocketAddrAny)` and `pid()` for this (docs.rs,
+Sources); whether its `recvfrom`/`recvmsg` return the address for a
+netlink socket is for the coder to confirm.
 
 ```rust
 #[cfg(target_os = "linux")]
@@ -886,6 +971,24 @@ impl std::os::fd::AsFd for NetlinkSocket {}
   acks requested with `NLM_F_ACK` and all errors are delivered after the
   commit or abort; a batch without `BATCH_END` is aborted after
   validation; a module autoload replays the batch.
+- Linux v5.15, `net/netlink/af_netlink.c`:
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/net/netlink/af_netlink.c
+  — read through fetches that quoted short excerpts. Taken from it:
+  `netlink_ack()` builds the reply with
+  `__nlmsg_put(skb, NETLINK_CB(in_skb).portid, nlh->nlmsg_seq, NLMSG_ERROR, ...)`;
+  `netlink_sendmsg()` sets `NETLINK_CB(skb).portid = nlk->portid` (so the
+  reply's `nlmsg_pid` is the requester's port ID); `netlink_bind()` with
+  `nl_pid` 0 autobinds, starting from `task_tgid_vnr(current)`;
+  `netlink_recvmsg()` reports the sender's `NETLINK_CB(skb).portid` as the
+  source `nl_pid`; sending to another socket or a group needs
+  `NL_CFG_F_NONROOT_SEND` or `CAP_NET_ADMIN` (`netlink_allowed`); a reply
+  that does not fit the receive buffer is dropped and sets `ENOBUFS`
+  (`netlink_attachskb`, `netlink_overrun`).
+- Linux v5.14, `net/netlink/af_netlink.c`:
+  https://raw.githubusercontent.com/torvalds/linux/v5.14/net/netlink/af_netlink.c
+  — the same `__nlmsg_put` call in `netlink_ack()`; an acknowledgement
+  (error 0) echoes only the request header and sets `NLM_F_CAPPED`. RHEL
+  9's own kernel source was not checked.
 - Linux v5.15, `include/uapi/linux/netfilter/nf_tables.h`:
   https://raw.githubusercontent.com/torvalds/linux/v5.15/include/uapi/linux/netfilter/nf_tables.h
   — message numbers, attribute 1 of every message type being the table
@@ -924,6 +1027,9 @@ impl std::os::fd::AsFd for NetlinkSocket {}
   unprivileged user namespace.
 - The nft datatype numbers for `icmp_type`/`icmpv6_type` set keys and the
   128-byte comment limit of `nft` (libnftnl `NFTNL_UDATA_COMMENT_MAXLEN`).
+- That rustix 1.1.6's `recvfrom`/`recvmsg` return the sender address of a
+  netlink datagram (needed for the source check of assumption 26).
+- The `netlink_ack()` of RHEL 9's kernel (upstream v5.14 was checked).
 - The amount of `unsafe` code in every crate under D1; audits (for
   example cargo-vet records) for rustix; the current RustSec status of the
   crates (`cargo deny` checks it in CI).
