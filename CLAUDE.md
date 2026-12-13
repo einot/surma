@@ -101,28 +101,27 @@ commit and checksums. Never edit them in place.
 
 ## Security audit routing
 
-Two agents do the same security review on different models:
-`security-auditor` (routine) and `senior-security-auditor` (stronger). The
-session chooses between them for every audit:
+Security audits run **before each release** (a milestone shipping or a
+tagged version), not after each change. This is the user's decision of
+2026-12-13. `reviewer` still reviews every change.
 
-1. **Always `senior-security-auditor`** for a change to: the Firewall
-   Helper, the IPC parser, or the ruleset format and its signature
-   verification (`agent/`, `internal/ruleset/`, spec §17-§24); the
-   certificate authority, enrollment or token handling; the guard hooks,
-   `.claude/settings.json` or any agent definition; any dependency, tool,
-   toolchain or CI workflow change (including Dependabot pull requests);
-   and the audit before a milestone ships.
-2. **Escalate on findings.** If `security-auditor` reports any finding of
-   `high` or `critical` severity, or any `needs-validation` disposition,
-   dispatch `senior-security-auditor` on the same diff, without showing it
-   the first audit's findings, and report both sets of findings side by
-   side.
-3. **Random spot-check.** After every routine `security-auditor` audit,
-   draw once with Bash (`echo $((RANDOM % 10))`) and report the number; on
-   `0`, also dispatch `senior-security-auditor` on the same diff. This is a
-   calibration check: if the senior repeatedly finds what the routine
-   auditor missed, the rule in point 1 is too narrow, and the session
-   reports that to the user. Do not choose by feel; use the draw.
+1. **Release audit.** `senior-security-auditor` audits everything that
+   changed since the last release (for the first release, everything), in
+   separate dispatches by area: the Firewall Helper, the IPC parser and the
+   ruleset format with its signature verification (`agent/`,
+   `internal/ruleset/`, spec §17-§24); the certificate authority,
+   enrollment and token handling; the guard hooks, `.claude/settings.json`
+   and agent definitions; dependencies and CI; and anything else that
+   handles untrusted input. Fixes for its findings are audited before the
+   release ships.
+2. **Dependency and CI changes** are also audited when they are made: a
+   new or changed dependency, tool, toolchain or CI workflow, including a
+   Dependabot pull request, goes to `senior-security-auditor` before it
+   merges. A bad one runs on developers' machines and in CI long before a
+   release.
+3. No other change is audited unless the user asks. `security-auditor`,
+   the same review on a weaker model, is used only when the user asks for
+   it.
 
 Neither auditor has Bash (see *Disabled CI coverage*), so neither needs a `supervisor` pairing while that stays true.
 
