@@ -375,6 +375,8 @@ From /var/lib/surma:
 
 The parser SHALL be small and hand-written for exactly these keys, not a general configuration library (§49). The host ID file is writable by the service user; §56 describes what this allows a compromised Network Agent to do.
 
+Whether a failsafe policy is configured is one value, read once. The IPC state machine's check (§19, `UNSUPPORTED`) and the nftables backend's (§25) SHALL both be derived from it: the helper sets the state machine's `failsafe_configured` from the backend's parsed host configuration (`Host::has_failsafe`, ADR 0002), never from a second reading. If they disagreed anyway, the backend refuses rather than exits (§19 Startup and failsafe).
+
 The Network Agent reads everything else (`agent.conf`, its certificate and private key, the saved ruleset) itself after `fork()`.
 
 ### Per-process setup after fork()
@@ -1000,7 +1002,7 @@ Exactly: in IDLE (§23), `STARTUP_COMPLETE` is allowed only if no `STARTUP_COMPL
 
 Exactly:
 
-* If no failsafe policy is configured (§9), both are rejected with `UNSUPPORTED`.
+* If no failsafe policy is configured (§9), both are rejected with `UNSUPPORTED`. The backend does not rely on that check: asked for `FAILSAFE_ENTER` without a failsafe policy, it refuses with `APPLY_FAILED`, detail `EOPNOTSUPP` (95), without touching the kernel, and the helper keeps running. A request from the Network Agent is never a reason to exit (§35), so no disagreement between the two checks can let the Network Agent hold the helper in a restart loop.
 * `FAILSAFE_ENTER` is allowed in IDLE whether or not the failsafe is already active; if it is, the policy is applied again.
 * `FAILSAFE_LEAVE` is allowed in IDLE only while the failsafe is active and this helper process holds a committed ruleset in memory; otherwise it is rejected with `BAD_STATE`.
 * A successful `SYNC_COMMIT` installs the new ruleset's layer chains and so ends the failsafe; the marker records it as inactive. This includes a reload after a service restart (case d of the generation rule, §42), which is also what gives a restarted helper the committed ruleset that `FAILSAFE_LEAVE` needs.
@@ -1015,7 +1017,7 @@ struct Status {                                // 77 bytes; offset in bytes
     active_generation:     u64,        //  0   0 if no ruleset is active
     enforcement_mode:      u8,         //  8   0 = none, ENFORCE = 1, AUDIT = 2
     table_state:           u8,         //  9   PRESENT = 1 | ABSENT = 2 | SCHEMA_OUTDATED = 3
-    protected:             u8,         // 10   0 after STARTUP_COMPLETE without a ruleset
+    protected:             u8,         // 10   table present, current schema, flags 0 (below)
     failsafe_active:       u8,         // 11
     restore_count:         u32,        // 12   re-applies from memory (§42)
     drift_detected:        u8,         // 16
@@ -1031,7 +1033,7 @@ struct Status {                                // 77 bytes; offset in bytes
 }
 ```
 
-The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
+The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. `protected` describes the table now, not the history of the process: it is 1 exactly while the helper's current view of the table (§42) shows it present with the current schema and the observation that set the view, an accepted batch or a consistent read (§25 Reading the table), found its table flags 0. It is therefore 0 while the table is absent, schema-outdated (including after `STARTUP_COMPLETE`, which is accepted only then) or dormant, and it becomes 1 again as soon as a batch succeeds or a read finds the table in place; a re-apply that the kernel keeps refusing leaves it 0. A read that stays inconsistent changes nothing. `protected` does not include `drift_detected`, which reports separately whether the table differs from the target. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
 
 The Network Agent polls `GET_STATUS` (every 30 seconds by default) and reports changes to the controller. The helper never sends unsolicited messages.
 
@@ -1800,7 +1802,7 @@ The marker (§42) is the comment of the only rule in `surma_meta`, a rule whose 
 surma1 g=<G> s=<S> m=<M> f=<F> d=<D>
 ```
 
-`G` is the generation and `S` the helper schema, in decimal without leading zeros (`0` is written `0`; `S` is at least 1); `M` is `e` (ENFORCE) or `a` (AUDIT); `F` is `0` or `1`; `D` is the 32-byte digest as 64 lowercase hex digits. Fields are separated by one space. Every byte of a marker, appended fields included, is printable ASCII (0x20 to 0x7E); any other byte makes it unreadable. A later schema may append fields, each a space and further text; a marker whose `S` is the current schema SHALL have nothing appended. Anything else, including a `surma_meta` chain that is missing or does not hold exactly one rule, a rule without such a comment, or a comment that is not NUL-terminated, makes the marker unreadable. The marker is at most 112 characters.
+`G` is the generation and `S` the helper schema, in decimal without leading zeros (`0` is written `0`; `S` is at least 1); `M` is `e` (ENFORCE) or `a` (AUDIT); `F` is `0` or `1`; `D` is the 32-byte digest as 64 lowercase hex digits. Fields are separated by one space. Every byte of a marker, appended fields included, is printable ASCII (0x20 to 0x7E); any other byte makes it unreadable. A later schema may append fields, each a space and further text; a marker whose `S` is the current schema SHALL have nothing appended. Anything else, including a `surma_meta` chain that is missing or does not hold exactly one rule, a rule without such a comment, or a comment that is not NUL-terminated, makes the marker unreadable. The marker is at most 112 characters in every schema, appended fields included; the limit binds reading as well as writing, so a longer comment is unreadable. (A current-schema marker cannot be longer: its longest form, with the largest generation and schema, is exactly 112 characters.)
 
 ### The batch
 
@@ -1820,7 +1822,9 @@ NEWRULE for each rule: the marker rule, then the rules of each chain in
 BATCH_END
 ```
 
-Only the last `NEWRULE` asks for an acknowledgement (`NLM_F_ACK`). The send buffer is forced at initialization to the largest batch the limits allow; a larger batch is refused with `EMSGSIZE` before it is sent.
+Only the last `NEWRULE` asks for an acknowledgement (`NLM_F_ACK`). The send buffer is forced at initialization to the largest batch the limits allow; a larger batch is refused with `EMSGSIZE` before it is sent. At the default limits (§20: 1024 sets, 65536 elements, 4096 rules) and the largest host configuration (16 controller addresses, 64 failsafe prefixes) that bound is 53,402,244 bytes (about 53.4 MB); §40 records what follows from it.
+
+The backend SHALL NOT pass a plan that does not hold the whole table to the kernel interface. A plan whose capacity was exceeded while it was built (more rules, or more expressions in a rule, than it was sized for) is refused with `EMSGSIZE` (90) before anything is encoded or sent: `APPLY_FAILED` for a commit, `FAILSAFE_ENTER` or `FAILSAFE_LEAVE`, a refused re-apply (retried with backoff, §42) for a re-apply, and a startup error for the probe (Kernel features, below). It is a refusal, not a broken invariant: nothing reached the kernel, and the ruleset comes from outside the helper (§35).
 
 ### Outcome of a batch
 
@@ -1837,19 +1841,27 @@ anything else: a lost reply (ENOBUFS), another    ambiguous
     reply, no acknowledgement
 ```
 
-A reply is an `NLMSG_ERROR` message: its own header, a signed 32-bit error, and a copy of the header of the request it answers (followed, for a negative error, by the rest of that request). The acknowledgement is the reply whose error is 0, whose own `nlmsg_seq` is the sequence number of the last `NEWRULE`, and whose copied header carries the same sequence number. The helper does not check `nlmsg_pid` in any message it receives: the kernel puts the port ID of the receiving socket there, which is the non-zero ID it assigned at `bind()` (§27), not 0. Nor does it check the reply's `nlmsg_flags`: the kernel sets `NLM_F_CAPPED` on an acknowledgement. That a datagram comes from the kernel is established by its source address instead: the socket layer passes on only datagrams whose sender's port ID is 0, the kernel's (§27).
+A reply is an `NLMSG_ERROR` message: its own header, a signed 32-bit error, and a copy of the header of the request it answers (followed, for a negative error, by the rest of that request). The acknowledgement is the reply whose error is 0, whose own `nlmsg_seq` is the sequence number of the last `NEWRULE`, and whose copied header carries the same sequence number. The helper does not check `nlmsg_pid` in any message it receives: the kernel puts the port ID of the receiving socket there, which is the non-zero ID it assigned at `bind()` (§27), not 0. Nor does it check the reply's `nlmsg_flags`: the kernel sets `NLM_F_CAPPED` on an acknowledgement. That a datagram comes from the kernel is established by its source address instead: the socket layer SHALL pass on only datagrams whose sender's port ID is 0, the kernel's, and SHALL discard every other datagram unread (§27).
 
 A refusal means that nothing changed (§42). An ambiguous outcome means the helper cannot know whether the kernel committed: it is a broken invariant (§35). The helper exits non-zero without sending the response, leaving the kernel's rules as they are, and shared fate restarts the unit (§41), whose new helper reads the table as it is (§42 Startup).
 
 ### Reading the table
 
-The helper reads `table inet surma` with a get of the table and dumps of the chains, rules and sets of family `inet`, filtering them to the table in the helper, and a dump of the elements of each of the table's named sets. For each chain it records its name, hook, priority, policy and number of rules; for each set its name, whether it is anonymous and, for named sets, its number of intervals (elements without the interval-end flag); and the comments of the rules in `surma_meta`. If the nftables generation changed during the read, or the kernel marked a dump as interrupted, the read is repeated, at most three more times, and then treated as differing from the target; such a read does not change the helper's view of the table (§42). Every message of a dump's reply, `NLMSG_DONE` included, carries the dump request's sequence number; one that does not is a failed read. As for batch replies, `nlmsg_pid` is not checked. Any other failure to read is a broken invariant, like an ambiguous outcome.
+The helper reads `table inet surma` with a get of the table, a dump of the chains of family `inet`, dumps of the rules and the sets of family `inet` whose requests name the table (`NFTA_RULE_TABLE`, `NFTA_SET_TABLE` = `surma`), and a dump of the elements of each of the table's named sets. The kernel filters rule and set dumps by the named table, so another tool's large table costs the helper nothing to read; it does not filter chain dumps by table (Linux 5.14 and 5.15, ADR 0002 Sources), so the chain dump lists every `inet` chain. A request carries only attributes whose effect on the baseline kernels is established; the chain dump request names no table. The helper still filters every dumped object to family `inet` and table `surma` itself and does not rely on the kernel's filter for correctness, only for cost.
+
+Names. A name that the kernel reports is kept exactly as the kernel's bytes, without the terminating NUL, when those bytes are valid UTF-8 and contain no NUL; it is never shortened or rewritten into another valid name. Any other name is recorded as the single character U+FFFD, which no name the helper creates contains. A read sends a request that names an object only with a name it holds exactly, so it asks for the elements of a named set only if that set's recorded name contains no U+FFFD; the element count of any other named set is recorded as 0. Such an object is another tool's (the helper's names are ASCII), so its name alone already differs from the target.
+
+For each chain it records its name, hook, priority, policy and number of rules; for each set its name, whether it is anonymous and, for named sets, its number of intervals (elements without the interval-end flag); and the comments of the rules in `surma_meta`. If the nftables generation changed during the read, or the kernel marked a dump as interrupted, the read is repeated, at most three more times, and then treated as differing from the target; such a read does not change the helper's view of the table (§42). Every message of a dump's reply, `NLMSG_DONE` included, carries the dump request's sequence number; one that does not is a failed read. As for batch replies, `nlmsg_pid` is not checked. An error reply to any request of a read (for example `ENOENT` for a set, or for the table named in the set dump, that another tool deleted after the table was got) makes the read inconsistent, and so repeated, if the nftables generation changed during the read; with an unchanged generation it is a failed read. Any other failure to read is a broken invariant, like an ambiguous outcome.
+
+A read keeps at most 64 chains, as many sets as `MAX_SETS + 2 * MAX_RULES + 68`, and the comments of at most 4 rules of `surma_meta`; further objects of the table are not recorded, and nothing marks that they were left out. Each bound is above what the helper itself builds, so a table that reaches one already differs from every target (more than nine chains, more sets than any ruleset gives, more than the one marker rule).
 
 The helper counts foreign base chains (§42) from a dump of all chains: base chains on the input or output hook, in families `ip`, `ip6` and `inet`, of tables other than `inet surma`.
 
 ### Kernel features
 
 At initialization, before the IPC loop, the helper proves the nf_tables features it needs by sending a validation-only batch: the full ENFORCE batch for an embedded probe ruleset, without `BATCH_END`. The kernel validates every message and aborts the transaction, so nothing changes and no event is raised. If the kernel refuses any message, the helper does not start. No nftables userspace program is needed at runtime.
+
+The probe SHALL cover everything the helper can ask the kernel for: its batch SHALL contain every kind of plan expression (ADR 0002, Netlink encoding), in each form that selects different kernel expressions or attribute values: an address match of full length and a shorter one, a lookup in a named set of each family, a port equal to one value and a port range, one ICMP type and a list of several, `reject` with a TCP reset and `reject` with ICMPx port-unreachable. The probe ruleset is the shared `reference` vector with one record appended, a TCP `REJECT` in the TEAM layer (ADR 0002 section 7), because `reference` alone has no TCP reset. A probe ruleset that no longer covers all of this is a defect the Tier 1 tests catch.
 
 ---
 
@@ -1901,7 +1913,7 @@ NETLINK_NETFILTER socket   joined to NFNLGRP_NFTABLES at bind() (§42);
 AF_UNIX datagram socket    systemd notifications (§4)
 ```
 
-in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. Both receive with the sender's address and pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender is discarded unread. (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error. After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
+in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread. (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error. After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
 
 ---
 
@@ -2216,6 +2228,8 @@ as appropriate.
 
 The values should be derived from measured application requirements rather than arbitrary small numbers.
 
+The largest single demand of the Firewall Helper is its netlink batch. At the default limits (§20) and the largest host configuration, the bound of §25 (The batch) is 53,402,244 bytes, about 53.4 MB. About 90% of it is the assumption that every record is a `LOG_DROP` matching all 256 ICMP types, which gives each record two kernel rules with an anonymous set each; ordinary rulesets are far smaller. The helper reserves a send buffer of that capacity at initialization, which it touches only as far as a batch fills it, and the command socket's send buffer is forced to the same size (§27); the kernel copies each batch into one buffer of the batch's length when it is sent. The current limits are accepted for Milestone 1a. `MemoryMax=` SHALL NOT be set below what the resource test of §44 (maximum ruleset size) measures for the whole unit at the configured limits, the kernel's copy of the batch included where the kernel charges it to the unit; until that measurement exists, no `MemoryMax=` is set. If the measurement is too large for the hosts Surma targets, the lever is the per-record ICMP type list, which is a ruleset format question, not the batch's encoding. The same test measures the worst-case commit time that `HEARTBEAT_TIMEOUT` must exceed (§41).
+
 The Firewall Helper should additionally enforce protocol-level limits such as:
 
 ```
@@ -2273,7 +2287,10 @@ A schema change changes the fixed parts, never the marker's encoding. Every help
 Helper starts and reads the marker
     ├─ table present, schema matches  → READY=1 (service restart; rules survived),
     │     unless the table's flags are not 0 (dormant): then no READY=1
-    │     until a commit succeeds (§4, §42 Milestone 1a comparison)
+    │     until a SYNC_COMMIT succeeds; a failsafe batch or a re-apply
+    │     does not count, and STARTUP_COMPLETE is refused for a table
+    │     present with the current schema (§4, §19, §42 Milestone 1a
+    │     comparison)
     └─ table absent or schema outdated → wait for the Network Agent
 HELLO
 Network Agent: GET_STATUS
@@ -2327,7 +2344,7 @@ Before it handles anything else, each self-heal pass checks that, while the targ
 
 The helper also counts base chains from other tables on Surma's hooks, because their drops affect Surma's policy (ARCHITECTURE.md §4.2). The helper's single-threaded loop waits on the IPC socket, the event socket and its timers with `poll()` (§53).
 
-Milestone 1a compares with the target: the table's presence and its flags (which must be 0; a dormant table enforces nothing), the marker exactly, each base chain's hook, priority and policy, and the object counts: the set of chain names, the number of rules in each chain, the named sets and the number of intervals in each, and the number of anonymous sets. A helper that has no target compares with the table as it read it at startup, and reports a difference in `drift_detected` without re-applying anything; a helper that found no table at startup reports no drift until it has a target. The table flags are always compared with 0, never with the reference's flags, so a table found with non-zero flags at startup is reported as drift from initialization on, and it does not make the host protected or the helper ready (§4). `drift_detected` stays set from the check that found a difference until a batch succeeds or a later check finds none. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
+Milestone 1a compares with the target: the table's presence and its flags (which must be 0; a dormant table enforces nothing), the marker exactly, each base chain's hook, priority and policy, and the object counts: the set of chain names, the number of rules in each chain, the named sets and the number of intervals in each, and the number of anonymous sets. A helper that has no target compares with the table as it read it at startup, and reports a difference in `drift_detected` without re-applying anything; a helper that found no table at startup reports no drift until it has a target. The table flags are always compared with 0, never with the reference's flags, so a table found with non-zero flags at startup is reported as drift from initialization on, the host is reported unprotected while the flags are not 0 (§19 Status), and the table does not make the helper ready (§4). Readiness, once reached, is never withdrawn; it is reached at startup (table present, current schema, flags 0), by the first successful `SYNC_COMMIT` (the reload included), or by an accepted `STARTUP_COMPLETE` (possible only while the view is absent or schema-outdated, §19), and never by a failsafe batch or a re-apply alone. `drift_detected` stays set from the check that found a difference until a batch succeeds or a later check finds none. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
 
 ### Commit batch
 
@@ -2498,6 +2515,17 @@ kernel error during commit
 batch refused by the kernel → APPLY_FAILED with its errno, table unchanged,
     no re-apply follows
 startup probe refused → the helper does not start (Tier 1, fake kernel)
+startup probe → its batch holds every plan expression in every form
+    (§25 Kernel features; Tier 1)
+another tool's table with many rules and sets → the helper's rule and set
+    dumps carry none of them (requests name inet surma)
+a set in inet surma whose name is not valid UTF-8 → the table is read,
+    no request names the set, the set counts as a difference
+table deleted, or made dormant, and the re-apply refused → GET_STATUS
+    reports protected 0 until a batch succeeds or a read finds the table
+    in place
+worst-case batch at the configured limits → commit time and the unit's
+    memory measured (§40, §41)
 table made dormant, or a base chain's policy changed, by another tool →
     drift detected and the target re-applied
 event socket overflow → the table is read and compared

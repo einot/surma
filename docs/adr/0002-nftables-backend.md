@@ -8,7 +8,8 @@
   modules and the package; D3, the Ubuntu `nftables` package at an exact
   version in CI, for tests only, the version to be told to the user before
   it is added. The rest of the design is the architect's proposal, open to
-  review.
+  review. Revised on 2026-12-13 after the review and security audits of
+  the first implementation: "Revisions after review" (R1-R9, I1-I6).
 - Date: 2026-12-13
 - Scope: Milestone 1a, implementation step 3 of
   `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed
@@ -158,7 +159,9 @@ surma1 g=<generation> s=<schema> m=<e|a> f=<0|1> d=<digest>
 Decimal generation and schema without leading zeros, `e` for ENFORCE and
 `a` for AUDIT, the full 32-byte digest as 64 lowercase hex digits. At most
 112 characters, so it fits the 128-byte comment limit of `nft` with room to
-spare. `surma1` names the marker encoding, which never changes (ADR 0001
+spare. The limit binds every schema and binds reading as well as writing
+(revision R5): `Marker::parse` returns `None` for a text longer than 112
+bytes. `surma1` names the marker encoding, which never changes (ADR 0001
 assumption 55); a later schema may append ` key=value` fields, and a
 current-schema marker with anything appended is unreadable. ARCHITECTURE.md
 §13.1 showed a longer `gen=42 schema=1 ...` form; no helper has shipped, so
@@ -194,15 +197,19 @@ fate restarts the unit, whose new helper reads the table as it really is
 
 A batch longer than the bound computed from the limits at initialization
 is refused with `EMSGSIZE` before it is sent; the send buffer is sized to
-that bound, so the kernel would refuse it the same way.
+that bound, so the kernel would refuse it the same way. The backend itself
+never passes an incomplete `Plan` to the `Kernel` (revision R8): it
+refuses it with `EMSGSIZE` without a kernel call.
 
 ### 6. Reading the table back (spec §25 Reading the table, §42 Startup)
 
 At initialization, before the helper's loop starts, the backend reads the
 nftables generation, runs the feature probe (section 7), reads the table
 and counts other tables' base chains on Surma's hooks. Reading the table is
-a get of the table and dumps of chains, rules, sets and each named set's
-elements, filtered to `inet surma` in the helper. A table whose
+a get of the table, a dump of the `inet` chains, dumps of the rules and sets
+of `inet surma` (the requests name the table, revision R3), and a dump of
+each named set's elements, all filtered again to `inet surma` in the
+helper. Names are handled as revision R7 says. A table whose
 `surma_meta` chain holds exactly one rule with a readable marker is
 classified by the marker's schema; anything else is unreadable (§42 Table
 marker: schema-outdated, generation 0). A read during which the nftables
@@ -217,7 +224,8 @@ here is older than that baseline as far as I can establish, but rather
 than trust version numbers the backend proves the features at startup
 (spec §1): it sends a **validation-only batch**, the full ENFORCE batch for
 an embedded probe ruleset (the canonical bytes of the shared `reference`
-vector, decoded at startup and not verified, since nothing is applied),
+vector with one TCP `REJECT` record appended, revision R4; decoded and
+validated at startup and not verified, since nothing is applied),
 without the `BATCH_END` message. The AUDIT variant uses no expression the
 ENFORCE one lacks. The kernel then validates every message, aborts the
 transaction, and reports an error for anything it cannot apply (a missing
@@ -272,7 +280,14 @@ the reference shape for drift, `restore_count`, `drift_detected`,
   64 s) while the drift lasts.
 - Readiness (§4): true once the table was found present with the current
   schema and table flags 0 at startup, a commit has succeeded, or
-  `startup_complete` was called. A failsafe batch alone does not make the helper ready (§19).
+  `startup_complete` was called; never withdrawn once true. A failsafe
+  batch or a re-apply alone does not make the helper ready (§19).
+- `protected` (§19 Status, revision R2): true exactly while the view is
+  `Present` and the observation that set the view (an accepted batch or a
+  consistent read) found table flags 0.
+- `failsafe_enter` without a failsafe policy (revision R1): `Err(ApplyError
+  { errno: 95 })` (`EOPNOTSUPP`), no kernel call, not fatal, nothing
+  changes.
 
 #### Two things the trait does not carry
 
@@ -283,9 +298,10 @@ the reference shape for drift, `restore_count`, `drift_detected`,
    backend checks that its generation and digest are the target's before
    using it; a mismatch is a broken invariant (fatal).
 2. **A fatal outcome.** An ambiguous batch outcome, a failed read of the
-   table, or a call the configuration rules out (`failsafe_enter` without
-   a failsafe policy) cannot be reported as `APPLY_FAILED`, which promises
-   that nothing changed. The backend sets a fatal flag (`fatal()`); the
+   table, or a target mismatch cannot be reported as `APPLY_FAILED`, which
+   promises that nothing changed. (A `failsafe_enter` without a failsafe
+   policy was fatal in the first version; it is now a refusal, revision
+   R1.) The backend sets a fatal flag (`fatal()`); the
    trait method returns `Err(ApplyError { errno: 0 })` and does nothing
    else, and every later batch method does the same without touching the
    kernel. The loop checks `fatal()` after every `handle` and every
@@ -302,7 +318,10 @@ CI): plan tests against the translation rules (the `reference`,
 classification on hand-built netlink datagrams; the backend with a fake
 `Kernel` (target, failsafe marker sources, status fields, readiness,
 drift, rate limit, backoff, fatal); determinism of the encoding; the
-batch-length bound at the limits.
+batch-length bound at the limits; the expression attributes and set key
+types of "Netlink encoding"; `generation`, `read_table` and
+`foreign_base_chains` of `NetlinkKernel` through a scripted fake `Socket`;
+the probe's coverage (R4).
 
 **Tier 2, Linux, in an unprivileged user and network namespace**: the real
 sockets and kernel. Apply the `reference` ruleset and compare
@@ -442,6 +461,151 @@ signatures) and recorded in `docs/development.md`. Without it, Tier 2 relies
 on our own read-back and on the kernel's validation. Recommendation: install
 it.
 
+## Revisions after review (2026-12-13)
+
+The review and two security audits of the first implementation
+(`agent/crates/surma-nft`, commit e2fc8ee) raised the questions below. Each
+is decided by the architect, with the reason, and written into the spec
+where an implementer and a test author find it. None needs a change to
+`surma-ipc` or a new dependency.
+
+- **R1. One source for "a failsafe policy is configured".** `Machine`
+  gates `FAILSAFE_ENTER` on `Config.failsafe_configured`; the first backend
+  made `failsafe_enter` fatal when `Host` had no failsafe policy. If the two
+  disagreed, the Network Agent could hold the helper in a restart loop by
+  repeating one message, which §35 forbids. Decision: `Host::has_failsafe`
+  becomes public, and the helper SHALL set `Config.failsafe_configured`
+  from it (spec §9 Helper inputs); the backend, asked anyway, refuses with
+  `Err(ApplyError { errno: 95 })` (`EOPNOTSUPP`), makes no kernel call and
+  stays non-fatal (spec §19). `Fatal::NoFailsafePolicy` is removed. Why a
+  refusal and not fatal: nothing reached the kernel, so `APPLY_FAILED`'s
+  promise that nothing changed is true, and a request from the peer must
+  never be a reason to exit.
+- **R2. `protected` follows the table.** The first version set it on the
+  first accepted batch and never cleared it, so `GET_STATUS` could report 1
+  while the table was absent and every re-apply was refused. Decision:
+  `protected` is 1 exactly while the view is `Present` and the observation
+  that set it (accepted batch, or consistent read) found table flags 0
+  (spec §19 Status). It is independent of `drift_detected`. Why: the
+  controller reads `protected` as "Surma's table is in place now"; a value
+  that cannot fall is not a status.
+- **R3. Rule and set dumps name the table.** Every read dumped the rules
+  and sets of all `inet` tables, so another tool's large table could make
+  the single-threaded helper miss heartbeats. Decision: the `GETRULE` dump
+  request carries `NFTA_RULE_TABLE` and the `GETSET` dump request
+  `NFTA_SET_TABLE`, both `surma`, family `inet`; the chain dump request
+  stays as it is (family `inet`, no table attribute); the helper keeps its
+  own filter (spec §25 Reading the table). What I verified, from Linux
+  v5.15 and v5.14 `net/netfilter/nf_tables_api.c` read through summarizing
+  fetches (Sources): `nf_tables_dump_rules_start` sets a table filter when
+  `NFTA_RULE_TABLE` is present and `nf_tables_dump_rules` skips tables
+  whose name differs (`strcmp`), so a missing table gives an empty dump,
+  not an error; `nf_tables_getset` looks the table up from
+  `NFTA_SET_TABLE` before its `NLM_F_DUMP` branch, so a missing table is
+  an error reply (`ENOENT`) and not a dump, and `nf_tables_dump_sets`
+  skips tables other than the one found; `nf_tables_dump_chains` filters
+  by family only and the `GETCHAIN` dump passes no table to it, so the
+  chain dump is not filtered by table. What I could not verify: RHEL 9's
+  own kernel source (upstream v5.14 was read); the exact functions were
+  read through fetches that quoted excerpts, not the full text; whether
+  later kernels filter chain dumps by table (the helper does not rely on
+  it either way). Residual cost: the chain dump still lists every `inet`
+  chain, and `foreign_base_chains` dumps every chain of every family;
+  chains are far fewer than rules and elements in practice, and the
+  rule-by-rule cost that motivated R3 is gone. A time bound on a whole read
+  is not designed here (the crate has no clock); the heartbeat and
+  watchdog of §41 and §4 remain the backstop.
+- **R4. The probe covers TCP reset.** Vector `reference` has no TCP
+  `REJECT` record, so `reject` with `NFT_REJECT_TCP_RST` was never probed.
+  Decision: the probe ruleset is `reference` with one record appended: a
+  copy of its last record (index 11, `sctp-reject`, TEAM layer) with index
+  12, protocol TCP (6), label `probe-tcp-reset` and a `rule_id` used by no
+  other record of the vector, and the header's `n_rules` raised from 12 to
+  13. It stays an embedded hex constant in `surma-nft` that is decoded and
+  validated with `surma_ipc::ruleset::decode`; `testdata/ruleset/vectors.txt`
+  is unchanged, so the Go side is unaffected. The spec now states the
+  coverage rule (spec §25 Kernel features), and a Tier 1 test checks the
+  probe batch against it. Why not change `reference`: it is shared with
+  the Go implementation and the `nft` listing golden, and a coverage rule
+  for the probe should not move a cross-language vector.
+- **R5. The 112-character marker limit binds reading.** `Marker::parse`
+  set no length limit. Decision: a text longer than 112 bytes is
+  unreadable, in every schema (spec §25). Why: one grammar for every
+  reader; a current-schema marker cannot exceed 112 anyway, and a longer
+  comment can only come from another tool or a schema that broke the rule.
+  Consequence accepted: an older helper treats a later helper's over-long
+  marker as unreadable (schema-outdated, generation 0), the same window as
+  any damaged marker (§42 Table marker, §56).
+- **R6. The worst-case batch.** At `DEFAULT_LIMITS` (1024 / 65536 / 4096)
+  and the largest host (16 addresses, 2 ports, 64 failsafe prefixes),
+  `max_batch_len` is 53,402,244 bytes. Recorded in spec §25 The batch and
+  §40, where `MemoryMax=` is decided, and tied to §27's forced send buffer.
+  Decision: the current limits are accepted for Milestone 1a; `MemoryMax=`
+  is set only from the §44 resource measurement at the configured limits,
+  never below it. Why: the figure is an upper bound dominated (about 90%)
+  by every record being a `LOG_DROP` over all 256 ICMP types, the
+  userspace buffer is touched only as far as a batch fills it, and the
+  right lever, if the measurement is too large, is the ruleset format, not
+  this unit.
+- **R7. A name the read cannot hold exactly.** A foreign set name of 254
+  valid bytes and one invalid byte was shortened to a clean 254-byte name;
+  the element dump for that name failed with `ENOENT` and the read was
+  fatal, so the helper could not start while the set existed. Decision
+  (spec §25 Reading the table): a name that is valid UTF-8 with no NUL
+  before its terminating NUL is kept exactly; any other name is recorded
+  as exactly `"\u{FFFD}"`, never shortened; a read
+  names an object in a request only by a name it holds exactly, so it
+  sends no element dump for a named set whose recorded name contains
+  U+FFFD and records 0 elements for it. Why: a read must never ask the
+  kernel about an object under a name the kernel did not give, and another
+  tool's choice of name must not stop the helper.
+- **R8. The backend refuses an incomplete plan.** Only the encoder refused
+  a `Plan` whose capacity was exceeded. Decision: the backend checks before
+  every `Kernel::apply` and `Kernel::probe` and refuses with `EMSGSIZE`
+  (90) without a kernel call: `Err(ApplyError { errno: 90 })` from
+  `commit`, `failsafe_enter` and `failsafe_leave`, nothing changed and not
+  fatal; a refused re-apply with backoff in `service`;
+  `InitError::Probe(ApplyFailure::Refused { errno: 90 })` from `new`
+  (spec §25 The batch). Why: the typed `Kernel` boundary is where the
+  backend's guarantees are tested; a fake kernel must never see a plan that
+  the real encoder would refuse, and the outcome must not depend on which
+  `Kernel` is behind it.
+- **R9. Carried forward.** The source-port rule is now a SHALL in spec §25
+  (Outcome of a batch) and §27. The dormant-table wording is settled in
+  assumption 31 and spec §42: readiness comes from the startup table, the
+  first successful commit or an accepted `STARTUP_COMPLETE`, never from a
+  failsafe batch or a re-apply, and is never withdrawn; `protected` follows
+  R2.
+
+Choices the first implementation made where the documents were silent,
+reviewed and **accepted** (none rejected):
+
+- **I1.** `encode_batch` bounds the batch by the limits and host its `Plan`
+  was built with (`Plan::new`), not by `DEFAULT_LIMITS`. The plan is the
+  only place both are known.
+- **I2.** `max_batch_len` raises limits below 16 sets, 32 elements and 32
+  rules to those values, so that the startup probe always fits the send
+  buffer. A helper configured with tiny limits must still be able to probe.
+  The probe of R4 (5 sets, 8 elements, 13 rules) fits.
+- **I3.** When a later check finds no difference, the waiting retry is
+  dropped, but the doubled backoff delay is kept until a batch succeeds. A
+  difference that comes and goes therefore cannot reset the backoff and
+  make the helper fight another tool at the rate limit.
+- **I4.** A probe constant that fails to decode yields
+  `InitError::Probe(ApplyFailure::Ambiguous)`: nothing was probed, so
+  whether the kernel supports the features is unknown. Reaching it needs a
+  damaged build; no test can produce it.
+- **I5.** A read keeps at most 64 chains, `MAX_SETS + 2 * MAX_RULES + 68`
+  sets and 4 `surma_meta` comments, with no overflow flag (spec §25
+  Reading the table). Each bound is above what the helper builds, so
+  reaching it is already a difference from every target. Known blind spot,
+  accepted for Milestone 1a: a helper without a target compares with its
+  startup read, and a change confined to objects beyond a bound is not
+  seen; Milestone 1b's rule-by-rule comparison replaces this.
+- **I6.** `foreign_base_chains` repeats a chain dump that the kernel marks
+  interrupted up to three times in all, then uses the last count. The
+  count is informational and has no target to restore.
+
 ## Assumptions
 
 Each item is a value or rule chosen here, not fixed before by the spec,
@@ -504,9 +668,12 @@ Each item is a value or rule chosen here, not fixed before by the spec,
 19. **`drift_detected`** is true from the check that found a difference
     until a batch or re-apply succeeds or a later check finds none.
 20. **`restore_count`** counts successful re-applies only.
-21. **`protected`** is true once the table was found present with the
-    current schema and table flags 0 at startup or any batch has succeeded
-    since startup, and false before; `STARTUP_COMPLETE` does not change it.
+21. **`protected`** (superseded by revision R2 on 2026-12-13; the first
+    version was "true once the table was found present with the current
+    schema and table flags 0 at startup or any batch has succeeded since
+    startup", which could report 1 for a deleted table). Now: true exactly
+    while the view is `Present` and the last batch or consistent read that
+    set it found table flags 0; `STARTUP_COMPLETE` does not change it.
 22. **Backoff after a refused re-apply**: 1 s doubling to 64 s, reset by
     any successful batch. The rate limit of §42 (one per second) is the
     floor.
@@ -554,7 +721,13 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     helper ready nor the host protected, and `drift_detected` is set from
     initialization: the flags are always compared with 0, never with the
     startup observation. If the reload is refused, readiness waits for a
-    commit or the start timeout, which is loud rather than silent.
+    successful commit (or, if the marker is of another schema or
+    unreadable, an accepted `STARTUP_COMPLETE`) or the start timeout,
+    which is loud rather than silent. A failsafe batch does not make the
+    helper ready; it does make the host protected (R2), because the
+    failsafe table it builds is present with flags 0. (Wording settled by
+    revision R9: the first version said both "until a batch succeeds" and,
+    for `ready()`, a commit or `startup_complete`.)
 32. **Every marker byte is printable ASCII**, appended fields included;
     anything else is unreadable. This binds later schemas too.
 33. **Dump replies must carry the dump request's sequence number**;
@@ -562,6 +735,35 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     requester's port ID). Event messages carry the port ID and sequence
     number of whichever process made the change and are not checked at
     all.
+34. **`EOPNOTSUPP` (95)** is the detail of the refusal of R1. Any errno
+    would do; this one names the cause. Added 2026-12-13.
+35. **`protected` ignores drift** (R2). A table whose base-chain policy
+    another tool changed is reported `protected` 1 and `drift_detected` 1;
+    the controller sees both. Folding drift into `protected` would make the
+    two fields say the same thing.
+36. **The non-representable-name sentinel is exactly `"\u{FFFD}"`** (R7)
+    rather than a lossy conversion of the whole name: it is bounded (3
+    bytes), cannot collide with a helper name (those are `[a-z0-9_]` or
+    the fixed chain names), and two such names comparing equal costs only
+    a missed difference between two foreign objects, which already differ
+    from every target. A valid name that itself contains U+FFFD gets no
+    element dump either (its element count is 0); it is foreign for the
+    same reason.
+37. **An error reply during a read whose generation changed is an
+    inconsistent read**, not a failed one (spec §25). The first
+    implementation already did this; it is now written down, because R3
+    makes `ENOENT` the normal reply to a set dump whose table was deleted
+    between the get and the dump.
+38. **The probe's extra record** (R4) is a copy of `sctp-reject` with
+    protocol TCP: the smallest change to a record the vector already
+    validates that yields `RejectTcpReset`. Its label and `rule_id` are
+    free choices.
+39. **`EMSGSIZE` (90)** is the detail of the refusal of R8, the same as the
+    encoder's for an over-long batch, so that the outcome does not depend
+    on which layer noticed.
+40. **The chain dump request names no table** (R3): an attribute whose
+    effect on the baseline kernels is not established is not sent, even if
+    it is ignored there.
 
 ## Consequences
 
@@ -674,6 +876,63 @@ Expressions (all loads into `NFT_REG_1`):
 `ct state` bits: invalid 1, established 2, related 4 (nftables'
 `NF_CT_STATE_*_BIT`).
 
+Expression attributes (normative, added 2026-12-13 so that Tier 1 can pin
+them). `NFTA_RULE_EXPRESSIONS` is a nested list of `NFTA_LIST_ELEM`, one
+per kernel expression, each holding `NFTA_EXPR_NAME` (the name below,
+NUL-terminated) and a nested `NFTA_EXPR_DATA` with exactly the attributes
+listed, in this order. Nested attributes carry `NLA_F_NESTED` (0x8000) in
+their type. "u32" and "u64" are big-endian; "data(v)" is a nested
+attribute holding one `NFTA_DATA_VALUE` with the raw bytes `v`.
+
+| Kernel expression | `NFTA_EXPR_DATA` |
+|---|---|
+| `meta` | META_DREG u32 1, META_KEY u32 key |
+| `cmp` | CMP_SREG u32 1, CMP_OP u32 (EQ 0 / NEQ 1), CMP_DATA data(value) |
+| `payload` | PAYLOAD_DREG u32 1, PAYLOAD_BASE u32 (network 1 / transport 2), PAYLOAD_OFFSET u32, PAYLOAD_LEN u32 |
+| `bitwise` | BITWISE_SREG u32 1, BITWISE_DREG u32 1, BITWISE_LEN u32 n, BITWISE_MASK data(mask, n bytes), BITWISE_XOR data(n zero bytes) |
+| `range` | RANGE_SREG u32 1, RANGE_OP u32 0 (EQ), RANGE_FROM_DATA data(first, 2 bytes BE), RANGE_TO_DATA data(last, 2 bytes BE) |
+| `lookup` | LOOKUP_SET string (set name, or `__set%d`), LOOKUP_SREG u32 1, LOOKUP_SET_ID u32 |
+| `ct` | CT_DREG u32 1, CT_KEY u32 0 (STATE) |
+| `counter` | COUNTER_BYTES u64 0, COUNTER_PACKETS u64 0 |
+| `limit` | LIMIT_RATE u64 5, LIMIT_UNIT u64 60, LIMIT_BURST u32 5, LIMIT_TYPE u32 0 (PKTS), LIMIT_FLAGS u32 0 |
+| `log` | LOG_PREFIX string (the prefix, NUL-terminated); no LOG_GROUP |
+| `immediate` | IMMEDIATE_DREG u32 0 (VERDICT), IMMEDIATE_DATA nested { DATA_VERDICT nested { VERDICT_CODE u32, VERDICT_CHAIN string only for a jump } } |
+| `reject` (TCP reset) | REJECT_TYPE u32 1 (TCP_RST) |
+| `reject` (ICMPx) | REJECT_TYPE u32 2 (ICMPX_UNREACH), REJECT_ICMP_CODE 1 byte 1 (ICMPX_PORT_UNREACH) |
+
+Values in `cmp` data: `Nfproto` one byte (2 / 10); `L4proto` one byte;
+addresses 4 or 16 bytes in network order (a shorter prefix: the network
+address, after a `bitwise` whose mask has the prefix's bits set); ports 2
+bytes big-endian; ICMP type and hop limit one byte; `ct state` mask and the
+`NEQ` value 0, `iif`, `oif` and `skuid` 4 bytes in host order. A named-set
+lookup carries the set's name and the set ID `SetDecl.id + 1`; an
+anonymous-set lookup carries `__set%d` and the set ID of the anonymous
+set emitted just before the rule. Verdict codes: `NF_ACCEPT` 1, `NF_DROP`
+0, `NFT_JUMP` −3 (0xFFFFFFFD) with the chain's name. Named-set key types:
+`ipv4_addr` 7 with key length 4, `ipv6_addr` 8 with 16; anonymous ICMP
+sets: `icmp_type` 14, `icmpv6_type` 29 (the latter for a rule that matches
+`meta l4proto icmpv6`), key length 1, elements one byte each with no
+interval flag. The four nftables datatype numbers are nftables'
+`include/datatype.h`; 14 and 29 remain in Not verified.
+
+Read requests (all with `NLM_F_REQUEST`, `nlmsg_pid` 0, each its own
+sequence number, each its own datagram):
+
+| Request | Flags | Family | Attributes | Reply |
+|---|---|---|---|---|
+| GETGEN | — | `UNSPEC` | none | NEWGEN with GEN_ID u32 |
+| GETTABLE | — | `inet` | TABLE_NAME `surma` | NEWTABLE (TABLE_FLAGS u32), or an error, `ENOENT` for an absent table |
+| GETCHAIN (table read) | `NLM_F_DUMP` | `inet` | none | NEWCHAIN… then `NLMSG_DONE` |
+| GETRULE | `NLM_F_DUMP` | `inet` | RULE_TABLE `surma` | NEWRULE… then `NLMSG_DONE` |
+| GETSET | `NLM_F_DUMP` | `inet` | SET_TABLE `surma` | NEWSET… then `NLMSG_DONE`, or an error (`ENOENT`) |
+| GETSETELEM | `NLM_F_DUMP` | `inet` | SET_ELEM_LIST_TABLE `surma`, SET_ELEM_LIST_SET name | NEWSETELEM… then `NLMSG_DONE`, or an error |
+| GETCHAIN (foreign count) | `NLM_F_DUMP` | `UNSPEC` | none | NEWCHAIN… then `NLMSG_DONE` |
+
+`read_table` starts and ends with GETGEN; between them it gets the table
+(and stops there if it is absent), then dumps chains, rules and sets, then
+the elements of each named set it may name (R7). The order of the dumps is
+not part of the contract.
+
 The nft datatype numbers for the set key types and the `ct state` bits
 come from nftables, not the kernel; the kernel stores the key type without
 interpreting it. The coder confirms them against nftables' `datatype.h`
@@ -708,7 +967,10 @@ pub struct HostConfig {                // what the bootstrap read (§9)
     pub failsafe_ssh_from: Option<Vec<ruleset::Prefix>>,
 }
 pub struct Host { /* private */ }      // validated and normalized
-impl Host { pub fn new(config: HostConfig) -> Result<Host, ConfigError>; }
+impl Host {
+    pub fn new(config: HostConfig) -> Result<Host, ConfigError>;
+    pub fn has_failsafe(&self) -> bool; // failsafe_ssh_from was Some (R1)
+}
 pub enum ConfigError { NoControllerAddress, TooManyAddresses, BadAddress,
     ZeroPort, TooManyFailsafePrefixes, BadPrefix, LimitsTooLarge }
 // BadAddress: an IPv4 address with a non-zero byte after the first four.
@@ -822,7 +1084,7 @@ pub trait Kernel {
     fn drain_events(&mut self) -> Result<Events, QueryError>;
 }
 
-pub enum Fatal { Ambiguous, Query { errno: u16 }, TargetMismatch, NoFailsafePolicy }
+pub enum Fatal { Ambiguous, Query { errno: u16 }, TargetMismatch } // NoFailsafePolicy removed (R1)
 pub enum InitError { Config(ConfigError), Query { errno: u16 }, Probe(ApplyFailure) }
 
 pub struct NftBackend<K: Kernel> { /* private */ }
@@ -916,9 +1178,68 @@ Semantics the tests rely on, beyond spec §25 and §42:
   an unreadable marker; a read still inconsistent after four attempts
   changes nothing in the view (assumption 28).
 - A startup table with `table_flags != 0` gets its view from its marker as
-  any other, but `ready()` and `status().protected` stay false until a
-  batch succeeds (or, for `ready()`, `startup_complete`), and
-  `status().drift_detected` is true from `new` on (assumption 31).
+  any other, `status().drift_detected` is true from `new` on, and
+  (assumption 31, R9): `ready()` stays false until `commit` returns `Ok`
+  or `startup_complete` is called, never because of `failsafe_enter`,
+  `failsafe_leave` or a re-apply, and once true it stays true;
+  `status().protected` follows R2.
+- `status().protected` (R2) is true exactly while `table().state` is
+  `Present` and the accepted batch or consistent read that last set the
+  view found table flags 0: true after any `Ok` from `commit`,
+  `failsafe_enter` or `failsafe_leave` and after a successful re-apply;
+  set from the read by every consistent read in `service` (false for an
+  absent table, a table whose marker is unreadable or of another schema,
+  or flags not 0); unchanged by a read that stays inconsistent, by a
+  refused batch and by `startup_complete`.
+- `failsafe_enter` on a backend whose `Host` has no failsafe policy (R1)
+  returns `Err(ApplyError { errno: 95 })`, makes no kernel call, leaves
+  `fatal()` `None` and changes nothing; later calls work as usual.
+- The backend never passes an incomplete plan to `Kernel::apply` or
+  `Kernel::probe` (R8). `commit`, `failsafe_enter` and `failsafe_leave`
+  with a plan that overflowed its capacity return `Err(ApplyError { errno:
+  90 })`, make no kernel call, leave `fatal()` `None` and change nothing;
+  in `service` such a re-apply counts as refused (backoff); in `new` it is
+  `InitError::Probe(ApplyFailure::Refused { errno: 90 })` and `probe` is
+  not called. A plan overflows, for example, when `NftBackend::new` was
+  given limits smaller than the ruleset later committed.
+- The probe batch (R4) contains, among its plan rules, every `Expr`
+  variant; `Addr` with a full-length and a shorter prefix; `Port` with
+  `first == last` and with `first < last`; `IcmpType` with one type and
+  with several; `AddrInSet` for both families; and both `RejectTcpReset`
+  and `RejectPortUnreachable`. Its `Batch` carries the probe ruleset's
+  named sets and elements.
+- `Marker::parse` returns `None` for any text longer than 112 bytes (R5).
+- `NetlinkKernel::read_table` (R3, R7): the GETRULE and GETSET dump
+  requests carry the table name as in "Read requests" above; objects of
+  other families or tables in any dump are still ignored; a name (the
+  attribute without its one terminating NUL) that is not valid UTF-8 or
+  contains a NUL is recorded as exactly `"\u{FFFD}"`; no GETSETELEM is
+  sent for an anonymous set or for a named set whose recorded name
+  contains U+FFFD, and such a set's `elements` is 0; an error reply to any
+  request of the read gives `Ok` with `inconsistent == true` if the two
+  GETGEN replies differ, and `Err(QueryError { errno })` otherwise.
+- `NetlinkKernel::read_table` records at most 64 chains, `max_sets + 2 *
+  max_rules + 68` sets and 4 `meta_comments` (I5). A rule counts in
+  `rules` of the recorded chain whose name equals its `NFTA_RULE_CHAIN`;
+  `meta_comments` holds, for each rule of `surma_meta` in dump order, the
+  comment text (without its NUL) if the rule's userdata is exactly one
+  type-0 TLV whose length byte equals the rest and whose text ends with a
+  NUL, and an empty vector otherwise. A base chain's policy is `Drop` only
+  for `NF_DROP` (0), and `Accept` for any other value or none; hook 1 is
+  `Input`, hook 3 `Output`, any other `Other(n)`. A set is anonymous if
+  `NFT_SET_ANONYMOUS` (1) is set in its flags; `elements` counts the
+  elements without `NFT_SET_ELEM_INTERVAL_END`. A dump reply message whose
+  `nlmsg_seq` is not the request's, a reply of an unexpected type, a
+  truncated datagram, or no reply (the receive returns `WouldBlock`) is a
+  failed read, `Err`; `NLM_F_DUMP_INTR` (0x10) on any dump message makes
+  the read inconsistent.
+- `NetlinkKernel::generation` sends GETGEN and returns `NFTA_GEN_ID`; an
+  error reply is `Err(QueryError { errno })` with its errno.
+- `NetlinkKernel::foreign_base_chains` counts the chains of one
+  `UNSPEC` chain dump that have `NFTA_CHAIN_HOOK` with hook 1 or 3, whose
+  family is `inet` (1), `ip` (2) or `ip6` (10), and that are not of table
+  `surma` in family `inet`; a dump marked interrupted is repeated, three
+  dumps in all, and the last count is used (I6).
 - `Host::new` counts addresses and failsafe prefixes before removing
   duplicates; a failsafe prefix of length 0 is `BadPrefix`;
   `Some(vec![])` is accepted and the failsafe plan's `platform_in` is
@@ -998,6 +1319,28 @@ impl std::os::fd::AsFd for NetlinkSocket {}
   https://raw.githubusercontent.com/torvalds/linux/v5.15/include/uapi/linux/netfilter/nfnetlink.h
   — `NFNLGRP_NFTABLES` 7, `NFNL_SUBSYS_NFTABLES` 10, the batch messages,
   `nfgenmsg`.
+- Linux v5.15 and v5.14, `net/netfilter/nf_tables_api.c` (revision R3,
+  read 2026-12-13):
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/net/netfilter/nf_tables_api.c,
+  https://raw.githubusercontent.com/torvalds/linux/v5.14/net/netfilter/nf_tables_api.c
+  — read through summarizing fetches that quoted short excerpts, not the
+  full text. Taken from it, for both versions: `nf_tables_dump_rules_start`
+  allocates a filter when `nla[NFTA_RULE_TABLE] || nla[NFTA_RULE_CHAIN]`;
+  `nf_tables_dump_rules` skips a table when
+  `ctx && ctx->table && strcmp(ctx->table, table->name) != 0`, and
+  `nf_tables_getrule` starts the dump without looking the table up (no
+  error for a missing table); `nf_tables_getset` calls
+  `nft_table_lookup(net, nla[NFTA_SET_TABLE], ...)` when the attribute is
+  present, before its `NLM_F_DUMP` branch, and returns the lookup's error;
+  `nf_tables_dump_sets` skips with `if (ctx->table && ctx->table != table)`;
+  `nf_tables_dump_chains` filters only with
+  `if (family != NFPROTO_UNSPEC && family != table->family)`. For v5.15
+  also: `nf_tables_getsetelem` looks up the table from
+  `NFTA_SET_ELEM_LIST_TABLE` and the set from `NFTA_SET_ELEM_LIST_SET`
+  before dumping and returns the lookup's error.
+- Linux v5.15, `include/uapi/linux/netfilter/nf_tables.h` (the expression
+  attribute numbers of "Netlink encoding", re-read 2026-12-13 through a
+  fetch that listed the enumerator values).
 - crates.io API (versions, checksums, dates, licenses, dependencies) for
   rustix, linux-raw-sys, bitflags, nftnl, nftnl-sys, mnl, nix, libc,
   rustables, e.g. https://crates.io/api/v1/crates/rustix/versions and
@@ -1034,3 +1377,11 @@ impl std::os::fd::AsFd for NetlinkSocket {}
   example cargo-vet records) for rustix; the current RustSec status of the
   crates (`cargo deny` checks it in CI).
 - How `nft` 1.0.x prints every expression; the Tier 2 golden settles it.
+- RHEL 9's own `nf_tables_api.c` (R3; upstream v5.14 was read), and
+  whether kernels after the baseline filter chain dumps by table.
+- nftables' `datatype.h` could not be fetched on 2026-12-13 (the
+  netfilter.org git web asks for JavaScript); `icmp_type` 14 and
+  `icmpv6_type` 29 are still unconfirmed, as before.
+- Whether the kernel charges a netlink batch's buffer and the nf_tables
+  objects it creates to the unit's memory cgroup (R6, spec §40); the §44
+  resource measurement settles what `MemoryMax=` must allow.
