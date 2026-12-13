@@ -1,0 +1,930 @@
+# ADR 0002: The Firewall Helper's nftables backend
+
+- Status: Proposed, with the user's decisions made. Decisions D1, D2 and
+  D3 were **accepted by the user on 2026-12-13**: D1 option A, the
+  helper's own nf_tables encoder plus `rustix` =1.1.6 (this replaces the
+  choice of `nftnl-rs` recorded earlier in ARCHITECTURE.md §0.1 and §23.1
+  and spec §49); D2, the CI job that uses `sudo` for the sysctl, the
+  modules and the package; D3, the Ubuntu `nftables` package at an exact
+  version in CI, for tests only, the version to be told to the user before
+  it is added. The rest of the design is the architect's proposal, open to
+  review.
+- Date: 2026-12-13
+- Scope: Milestone 1a, implementation step 3 of
+  `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed
+  operations to netlink batches), tested in the namespace harness (§44)")
+- Spec sections: §1, §25, §27, §42, §44, §49 and §57 of
+  `docs/linux-agent-security-spec.md`; ARCHITECTURE.md §0.1, §8.4 step 6,
+  §13.1, §13.2 and §23.1
+- Builds on: ADR 0001 (the `Backend` trait, the failsafe contract, the
+  marker rules of assumptions 36, 54-56); it changes none of them
+- Implemented by: `agent/crates/surma-nft` and `agent/crates/surma-nlsock`
+  (both new)
+
+## Context
+
+ADR 0001 left the Firewall Helper's kernel side to this unit: the
+`surma-ipc` state machine calls a `Backend` it does not implement, and no
+code touches nftables. The documents disagreed about how rules reach the
+kernel:
+
+- ARCHITECTURE.md §0.1 ("Helper netlink library: nftnl-rs (over libnftnl
+  and libmnl)"), §23.1 ("atomic netlink apply (nftnl-rs)") and spec §49
+  chose Mullvad's `nftnl` crate, a wrapper over two C libraries.
+- Spec §25 allowed "a library or direct kernel API" and forbade only
+  invoking `nft` or a shell. Read literally, it admitted `libnftables`, the
+  library behind `nft`, whose interface takes nftables script text, while
+  ARCHITECTURE.md §0.1 says rulesets are "never nftables text".
+- The workspace sets `unsafe_code = "forbid"`, and `nftnl` cannot be built
+  or tested without libnftnl and libmnl installed, so none of it could be
+  built on the development machine (macOS, arm64).
+- Spec §44 compared `nft -j list` output with golden JSON, which needs the
+  `nft` program in CI; nothing recorded that as a tool dependency.
+
+The trait contract, the marker, the failsafe and the self-heal are already
+specified (§19, §42; ADR 0001). What was missing: the crates and their
+boundary, the exact translation from a verified ruleset to kernel objects,
+the batch, what counts as success, how the table is read back after a
+restart, what drift Milestone 1a detects, the behaviour on each kernel
+error, the kernel features required, and how all of it is tested.
+
+## Decision
+
+### 1. Rules reach the kernel only as netlink messages the helper builds
+
+The helper builds nf_tables netlink messages from typed data and sends them
+on a `NETLINK_NETFILTER` socket. No nftables script text exists anywhere in
+the helper: it does not run `nft`, does not link `libnftables`, and does not
+generate or parse nft syntax. `nft` appears only in CI, as an
+out-of-process test oracle (decision D3). Spec §25 now says so; the
+ARCHITECTURE.md §13.1 listing is documentation, not an input.
+
+Why: the property worth having is that nothing between the signed records
+and the kernel interprets a language. libnftables would put an nft parser
+(and its `include` handling) inside the privileged process; script text
+would re-open the injection surface that fixed-format records closed. This
+also matches what ARCHITECTURE.md §0.1 and §8.1 already said; only spec §25
+was looser.
+
+### 2. Crates and the boundary with `surma-ipc` (the socket layer per D1: `rustix`)
+
+```
+surma-ruleset   (unchanged)   records, validation, signatures
+      ▲
+surma-ipc       (unchanged)   wire format, state machine, Backend trait
+      ▲
+surma-nft       (new, pure)   translation, marker, netlink codec, the
+                              backend (implements surma_ipc::Backend)
+      ▲
+surma-nlsock    (new, Linux)  the two NETLINK_NETFILTER sockets; the only
+                              crate with an external dependency (rustix, D1)
+```
+
+`surma-nft` is `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, no
+I/O, no clock and no dependency except `surma-ipc` (which re-exports
+`surma-ruleset`). It builds and is tested on any operating system. It has
+three layers, each public so that it can be tested on its own:
+
+1. **Plan**: `RulesetView` (or the failsafe policy) plus the host's fixed
+   configuration → a typed `Plan` of chains, rules and expressions at the
+   level of nft semantics (spec §25 Translation). Deterministic.
+2. **Backend**: `NftBackend<K: Kernel>` implements `surma_ipc::Backend`,
+   keeps the view, the reconciliation target, the status counters and the
+   self-heal. It talks to the kernel only through the typed `Kernel` trait,
+   so its logic is tested with a fake.
+3. **Codec**: `NetlinkKernel<C: Socket, E: Socket>` implements `Kernel`
+   by encoding a `Plan` into one batch, classifying the replies
+   (`AckCollector`), dumping and decoding the table, and classifying
+   events. It talks to the kernel through the raw byte `Socket` trait.
+
+`surma-nlsock` implements `Socket` for Linux. On other operating systems it
+compiles to an empty library, so the workspace builds and tests everywhere.
+It is the whole of the helper's netlink I/O: open, bind, set buffer sizes,
+send one datagram, receive one datagram.
+
+`surma-ipc` does not change. The `Backend` trait can be implemented
+correctly as it stands; two things it cannot express are handled on the
+concrete type instead (section 9, "Two things the trait does not carry").
+
+### 3. Translation (spec §25 Translation)
+
+One table, `inet surma`, flags 0. Nine chains, always all nine, in this
+order: `surma_meta`, `platform_in`, `platform_out`, `tenant_in`,
+`tenant_out`, `team_in`, `team_out`, and the base chains `input` (filter,
+hook input, priority 0) and `output` (filter, hook output, priority 0). The
+fixed rules of the base chains, the record-to-rule rules and the failsafe
+layer chains are listed in spec §25; ARCHITECTURE.md §13.1 shows the
+result for the shared `reference` vector. The points that were decisions:
+
+- **Expansion instead of sets in the fixed parts.** Each controller address
+  and port pair gets its own self-preservation rule, in a fixed order
+  (IPv4 before IPv6, addresses ascending, ports ascending). The fixed parts
+  use no named sets, so no controller-chosen set name can collide with
+  them.
+- **ICMP type lists.** One type is a comparison; several are an anonymous
+  constant set (`__set%d`, the kernel picks the number), created in the
+  batch immediately before its rule. This is how `nft` itself does it.
+- **LOG_DROP is two kernel rules.** In nftables a `limit` that is exceeded
+  ends the rule without a verdict and evaluation continues with the next
+  rule. `limit ... log ... drop` in one rule would therefore let every
+  packet above the log rate through to later rules and layers: fail open.
+  The first rule logs at the limited rate with no verdict; the second
+  drops unconditionally. The base chains' default deny keeps the single
+  rule of §13.1, because the chain policy drops what it lets through.
+- **Explicit family checks.** Every address, ICMP or ICMPv6 match is
+  preceded by `meta nfproto`, and every protocol other than ANY by
+  `meta l4proto`, because payload offsets mean nothing without them in an
+  `inet` table.
+- **DHCPv4 is IPv4 only.** §13.1 showed `udp sport 67 udp dport 68 accept`
+  without a family; it now carries `meta nfproto ipv4`.
+- **Adjacent prefixes are merged** into one interval when a set is
+  encoded. Membership is unchanged; it avoids relying on how a given
+  kernel's interval set treats an end and a start at the same key.
+
+### 4. Comments, log prefixes and the marker (spec §25, §42)
+
+Comments are rule userdata in the TLV form `nft` uses (one attribute of
+type 0, the text, a NUL), so that `nft list` shows them. A rule's comment
+is `<label> <rule_id as 16 lowercase hex>`, or the hex alone when the label
+is empty. A LOG_DROP rule logs with the prefix
+`SURMA-<PLATFORM|TENANT|TEAM>-<rule_id hex> `.
+
+The marker is the comment of the one rule in `surma_meta`:
+
+```
+surma1 g=<generation> s=<schema> m=<e|a> f=<0|1> d=<digest>
+```
+
+Decimal generation and schema without leading zeros, `e` for ENFORCE and
+`a` for AUDIT, the full 32-byte digest as 64 lowercase hex digits. At most
+112 characters, so it fits the 128-byte comment limit of `nft` with room to
+spare. `surma1` names the marker encoding, which never changes (ADR 0001
+assumption 55); a later schema may append ` key=value` fields, and a
+current-schema marker with anything appended is unreadable. ARCHITECTURE.md
+§13.1 showed a longer `gen=42 schema=1 ...` form; no helper has shipped, so
+this is the first fixed encoding.
+
+### 5. The batch and its outcome (spec §25 The batch, Outcome)
+
+Every commit, failsafe batch and re-apply is one batch, in the order
+NEWTABLE, DELTABLE, NEWTABLE, named sets with their elements, the nine
+chains, then the rules chain by chain (each anonymous set just before its
+rule), in one `sendmsg()`. Only the last command message carries
+`NLM_F_ACK`.
+
+The kernel's batch handler (net/netfilter/nfnetlink.c,
+`nfnetlink_rcv_batch`, Sources) processes the whole batch inside
+`sendmsg()`, keeps going after an error so that every error is reported,
+aborts the transaction on any error or on a failed commit, and then
+delivers the errors and the requested acks. Two consequences shaped the
+rule:
+
+- an ack of 0 for a message does **not** mean the batch was committed (an
+  aborted batch still acks the messages that asked for it);
+- any negative error **does** mean that nothing was committed.
+
+So: any negative error is a refusal (`APPLY_FAILED`, the first errno seen),
+even if later replies were lost; success needs exactly one ack of 0, for
+the last command message, and nothing else, with nothing lost. Anything
+else is **ambiguous**: the helper cannot tell whether the kernel committed.
+An ambiguous outcome is a broken invariant (§35): the backend records it as
+fatal, the helper's loop exits without sending the response, and shared
+fate restarts the unit, whose new helper reads the table as it really is
+(§42 Startup). The kernel's rules are never touched on the way out.
+
+A batch longer than the bound computed from the limits at initialization
+is refused with `EMSGSIZE` before it is sent; the send buffer is sized to
+that bound, so the kernel would refuse it the same way.
+
+### 6. Reading the table back (spec §25 Reading the table, §42 Startup)
+
+At initialization, before the helper's loop starts, the backend reads the
+nftables generation, runs the feature probe (section 7), reads the table
+and counts other tables' base chains on Surma's hooks. Reading the table is
+a get of the table and dumps of chains, rules, sets and each named set's
+elements, filtered to `inet surma` in the helper. A table whose
+`surma_meta` chain holds exactly one rule with a readable marker is
+classified by the marker's schema; anything else is unreadable (§42 Table
+marker: schema-outdated, generation 0). A read during which the nftables
+generation changed, or that the kernel marks interrupted, is repeated up to
+three times and then counts as a difference.
+
+### 7. Kernel features and versions (spec §1, §25 Kernel features)
+
+The supported baseline is unchanged: Linux 5.15, or a distribution kernel
+with the features backported (RHEL 9's 5.14). Every kernel feature used
+here is older than that baseline as far as I can establish, but rather
+than trust version numbers the backend proves the features at startup
+(spec §1): it sends a **validation-only batch**, the full ENFORCE batch for
+an embedded probe ruleset (the canonical bytes of the shared `reference`
+vector, decoded at startup and not verified, since nothing is applied),
+without the `BATCH_END` message. The AUDIT variant uses no expression the
+ENFORCE one lacks. The kernel then validates every message, aborts the
+transaction, and reports an error for anything it cannot apply (a missing
+expression module, interval sets, userdata), so nothing changes and no
+event is raised. A refusal is a startup error.
+
+No nftables userspace is needed at runtime. `nft` 1.0 or later should list
+Surma's table (Ubuntu 22.04 ships 1.0.2), but this is untested; CI pins one
+version as its oracle (D3; the version is not yet chosen).
+
+### 8. Drift detection in Milestone 1a (spec §42)
+
+After the events of a change that touched `inet surma` (or after the
+event socket overflowed), the backend reads the table and compares it with
+the reference: the reconciliation target's expected shape, or, for a
+helper that has no target yet, the table as it was read at startup. It
+compares:
+
+- presence of the table, and its flags (0: a dormant table enforces
+  nothing);
+- the marker, exactly;
+- each base chain's hook, priority and policy;
+- object counts: the chain names, the rules in each chain, the named sets
+  and the elements in each (counted as intervals), and the number of
+  anonymous sets.
+
+The base-chain properties and the table flags were not in §42 before. Both
+are cheap to read, and without them another tool could disable the whole
+policy (`policy accept`, or a dormant table) while every count and the
+marker stayed equal. Rule-by-rule comparison remains Milestone 1b.
+
+### 9. The backend's state and behaviour
+
+`NftBackend` keeps, and updates in the same step as the kernel accepts a
+batch: the view (`TableView`), the reconciliation target (none, the
+committed ruleset identified by generation and digest, or the failsafe
+table with its marker), the committed ruleset's generation, digest and mode,
+the reference shape for drift, `restore_count`, `drift_detected`,
+`foreign_base_chains`, `kernel_generation`, readiness and `protected`.
+
+- `commit` and `failsafe_leave` build the plan from the given ruleset and
+  apply it; `failsafe_enter` builds the failsafe plan with the marker of
+  §42 Failsafe batch (committed ruleset, else the failsafe target, else the
+  view, reading the old digest from the last observed marker). `Ok` and
+  `Err` follow the trait's contract exactly.
+- `service(now, committed)` is the self-heal entry point the helper's loop
+  calls when the event socket is readable or `next_deadline()` has passed.
+  It drains events, recounts foreign base chains when another table's
+  chains changed, re-reads the table when ours was touched, sets the drift
+  flag, and re-applies the target if one exists, at most once per second.
+  A re-apply the kernel refuses is retried with backoff (1 s doubling to
+  64 s) while the drift lasts.
+- Readiness (§4): true once the table was found present with the current
+  schema at startup, a commit has succeeded, or `startup_complete` was
+  called. A failsafe batch alone does not make the helper ready (§19).
+
+#### Two things the trait does not carry
+
+1. **The committed records for a re-apply.** The trait hands `commit` a
+   borrowed view of the machine's buffer; the backend cannot keep it. A
+   third copy of the ruleset would break the two-buffer rule of §18. The
+   loop therefore passes `machine.committed()` to `service`, and the
+   backend checks that its generation and digest are the target's before
+   using it; a mismatch is a broken invariant (fatal).
+2. **A fatal outcome.** An ambiguous batch outcome, a failed read of the
+   table, or a call the configuration rules out (`failsafe_enter` without
+   a failsafe policy) cannot be reported as `APPLY_FAILED`, which promises
+   that nothing changed. The backend sets a fatal flag (`fatal()`); the
+   trait method returns `Err(ApplyError { errno: 0 })` and does nothing
+   else, and every later batch method does the same without touching the
+   kernel. The loop checks `fatal()` after every `handle` and every
+   `service`, and exits non-zero without sending the response.
+
+Neither needs a change to `surma-ipc`, so ADR 0001's API stands.
+
+### 10. Testing (spec §44)
+
+**Tier 1, any operating system, no privileges** (`cargo test`, macOS and
+CI): plan tests against the translation rules (the `reference`,
+`minimal`, `audit_mode` and `adjacent_elements` vectors, decoded with
+`surma_ruleset::decode`); marker grammar; `AckCollector` and event
+classification on hand-built netlink datagrams; the backend with a fake
+`Kernel` (target, failsafe marker sources, status fields, readiness,
+drift, rate limit, backoff, fatal); determinism of the encoding; the
+batch-length bound at the limits.
+
+**Tier 2, Linux, in an unprivileged user and network namespace**: the real
+sockets and kernel. Apply the `reference` ruleset and compare
+`nft list table inet surma` with `testdata/nftables/reference.nft`; read
+the table back; a batch the kernel refuses (an encoded batch in which the
+test renames one expression, `counter` to `counteX`, sent on the real
+socket) is classified as refused and leaves the table unchanged; the probe
+passes on the CI kernel; deletion or alteration by `nft` (including a
+dormant table and a changed policy) is detected and restored; the failsafe
+sequences of §44. A refused probe is a Tier 1 test with the fake kernel. These tests are `#[ignore]`d so that `cargo test`
+skips them, and a CI job runs them with `--include-ignored` inside
+`unshare -Urn` (D2).
+
+**Tier 3, later units**: packet-path tests across two namespaces (a
+platform DROP cuts an established connection; a team DROP does not), and
+boot tests in virtual machines on the baseline kernels (§44). CI's runner
+kernel is newer than the baseline, so the baseline is not covered by this
+unit.
+
+Byte-level golden batches (`testdata/nftables/*.batch.hex`) are adopted only
+after Tier 2 has passed on the same encoding: before that, a golden would
+only pin whatever the encoder produces.
+
+## Decisions for the user
+
+**D1. How the helper opens its netlink sockets, and which dependency that
+adds.** *Accepted by the user on 2026-12-13: option A.* This replaces the
+choice of `nftnl-rs` (option B below) that ARCHITECTURE.md §0.1 and §23.1
+and spec §49 recorded before this ADR. The options considered and the
+reasons for rejecting B, C and D are kept below. `std` cannot open an `AF_NETLINK` socket and the
+workspace forbids `unsafe`, so some crate must. Options, with the facts I
+could establish from crates.io on 2026-12-13 (every version below was public
+for at least a week):
+
+- **A. Hand-written codec in `surma-nft` (no dependency) plus `rustix` for
+  the socket. Recommended; chosen.**
+  - `rustix` **1.1.6**, published 2026-10-27, checksum
+    `e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa`,
+    license `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`,
+    Bytecode Alliance, actively maintained (1.1.5 2026-09-16, 1.1.6
+    2026-10-27). Used with `default-features = false, features = ["net"]`.
+    On Linux x86_64 and aarch64 it makes system calls directly (its
+    `linux_raw` backend), so its `libc` and `errno` dependencies are not
+    built.
+  - Transitive: `bitflags` **2.13.2** (2026-09-10,
+    `3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06`,
+    MIT OR Apache-2.0); `linux-raw-sys` **0.12.1** (2025-12-23,
+    `32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53`,
+    same license as rustix).
+  - `unsafe`: rustix is a system-call layer and is full of it (inline
+    assembly, raw pointers); linux-raw-sys is generated bindings. I could
+    not establish counts.
+  - It provides everything the socket needs: `socket`, `bind` with a
+    netlink address and group mask, `sendmsg`/`recvmsg`,
+    `SO_SNDBUFFORCE`/`SO_RCVBUFFORCE`, receive timeouts. It does not
+    provide `NETLINK_CAP_ACK` or `NETLINK_ADD_MEMBERSHIP`; the design needs
+    neither (the event group is joined through `bind`).
+  - Pinned as `rustix = { version = "=1.1.6", default-features = false,
+    features = ["net"] }` in `[workspace.dependencies]`, a Linux-only
+    dependency of `surma-nlsock`; the three checksums in `Cargo.lock`.
+  - Consequences: our code stays free of `unsafe` and of C; the
+    nf_tables encoding is ours to get right (mitigated by the kernel's own
+    validation, the probe, Tier 2 and the `nft` oracle); and rustix becomes
+    the obvious choice for the helper's other system calls (capabilities,
+    `prctl`, `poll`, `socketpair`, `recvmsg` with descriptors), which later
+    units would still put to you one by one.
+- **B. The status quo in the documents: `nftnl`.** `nftnl` **0.9.4**
+  (2026-08-11,
+  `6f6d338cb46ff5b5614179474ce3775cf309f241ab512056a24428a13a89c671`,
+  MIT OR Apache-2.0, Mullvad, maintained) depends on `nftnl-sys` **0.6.4**
+  (2025-11-26,
+  `cffa28b4c81eea6a8a4fd454634d425e1a559250a50a926de4517dd9607fe9a4`),
+  `bitflags`, `log` and `nix` (^0.31.2), and needs a socket layer: `mnl`
+  **0.3.1** (2026-02-10,
+  `528ab362254419b09757228dc96e0d834e75392c52870d759df2274753007065`)
+  with `mnl-sys` (not checked). It links the C libraries libnftnl and
+  libmnl from the distribution, which `Cargo.lock` and `cargo-deny` cannot
+  pin or check, and its FFI is `unsafe`. It cannot be built on the
+  development machine. Expression coverage against §25 is not verified.
+- **C. `nix` for the socket.** `nix` **0.31.4** (2026-11-17,
+  `2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7`, MIT),
+  with `bitflags`, `cfg-if`, `libc` (with `extra_traits`) and
+  `cfg_aliases` (build). Same role as rustix, through libc, more `unsafe`
+  wrappers and one more crate. `nix` 0.32.0 (2026-11-14) exists; I did not
+  check its dependencies.
+- **D. `libc` alone, in one crate allowed to use `unsafe`.** `libc` is
+  already in `Cargo.lock` (0.2.189, 2026-07-21,
+  `3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2`,
+  pulled in by `cpufeatures`). About 150 lines of our own FFI, and an
+  exception to `unsafe_code = "forbid"` for that crate. No new crate, but
+  we would own and audit the unsafe code ourselves.
+- **Not options:** `rustables` (0.9.0) is GPL-3.0-or-later, which
+  `deny.toml` does not allow and which does not fit proprietary
+  distribution. `nftables` and similar crates drive the `nft` program
+  (forbidden by §25). `neli` and the `netlink-*` crates were not
+  evaluated in depth: they would replace only the socket layer that
+  rustix covers, with more crates.
+
+Recommendation: **A**; the user chose A. Why B, C and D were rejected: B
+puts C code that `Cargo.lock` and `cargo-deny` cannot pin or check into the
+privileged process, uses `unsafe` FFI, and cannot be built on the
+development machine; C does the same job as A through libc, with more
+`unsafe` wrappers and one more crate; D would make us write, own and audit
+`unsafe` FFI ourselves and need an exception to `unsafe_code = "forbid"`.
+
+Not new dependencies under A beyond the three crates named: the user's
+decision covers `rustix` =1.1.6 (default features off, feature `net`),
+`bitflags` 2.13.2 and `linux-raw-sys` 0.12.1, pinned as above. Any other
+crate, version or feature still needs its own decision.
+
+**D2. A CI job that uses `sudo` once.** *Accepted by the user on
+2026-12-13:* the job may use `sudo` to set
+`kernel.apparmor_restrict_unprivileged_userns=0`, to load the nf_tables
+modules and to install the package of D3; the tests themselves run without
+root inside `unshare -Urn`. The analysis follows. Ubuntu 24.04 restricts
+unprivileged user namespaces through AppArmor
+(`kernel.apparmor_restrict_unprivileged_userns`, Sources), so `unshare
+-Urn` fails on the `ubuntu-24.04` runner unless the job first runs `sudo
+sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. The job also
+loads the nf_tables modules with `sudo modprobe`, because I could not
+establish that the kernel autoloads them from inside a user namespace. The
+tests themselves then run without root. Alternative: run the tests as root
+in a fresh network namespace (`sudo unshare -n`), which needs no sysctl
+change but tests a root process. Recommendation: the sysctl and `unshare
+-Urn`, which keeps the tests in the helper's real privilege model.
+
+**D3. `nft` in CI as a test oracle.** *Accepted by the user on
+2026-12-13:* CI may install the Ubuntu `nftables` package at an exact
+version, for tests only. **Condition:** the exact version has not been
+chosen, and it must be told to the user before it is added to CI. The
+analysis follows. Tier 2 compares
+`nft list table inet surma` with a listing written by hand from the spec,
+which catches encoder errors that our own decoder would share. It needs the
+`nftables` package from the Ubuntu archive, installed in CI at an exact
+version (`apt-get install nftables=<version>`, verified by apt's archive
+signatures) and recorded in `docs/development.md`. Without it, Tier 2 relies
+on our own read-back and on the kernel's validation. Recommendation: install
+it.
+
+## Assumptions
+
+Each item is a value or rule chosen here, not fixed before by the spec,
+`CLAUDE.md`, an earlier ADR or the user. Each is open to challenge.
+
+1. **Two crates, split at the I/O boundary**, rather than one Linux-only
+   crate. It keeps every decision testable on macOS.
+2. **The `Kernel` trait is typed, not bytes.** The backend's logic, where
+   the security properties live, is tested without nf_tables encodings.
+3. **The base chains have priority 0 (`filter`)** and type `filter`, as
+   §13.1 showed.
+4. **Loopback is `meta iif 1` / `meta oif 1`.** Linux gives the loopback
+   device index 1 in every network namespace; matching the index avoids a
+   name lookup.
+5. **Fixed-part order and limits:** at most 16 controller addresses and 64
+   failsafe prefixes; addresses and prefixes sorted (IPv4 first, then by
+   address, then by length) and deduplicated; ports sorted and
+   deduplicated. The bootstrap's configuration is refused at startup if it
+   exceeds these or contains a prefix with host bits set.
+6. **The failsafe rules** are `meta nfproto, meta l4proto tcp, saddr,
+   tcp dport 22, counter, accept`, comment `failsafe-ssh`, in
+   `platform_in`; the other layer chains are empty. §25.3 shows the same
+   policy with the matches in another order.
+7. **REJECT** is a TCP reset for TCP and ICMPx port-unreachable otherwise.
+   ARCHITECTURE.md §4.3 says "ICMP unreachable or a TCP reset" without the
+   code.
+8. **Log rate** is 5 packets per minute with a burst of 5, for every
+   LOG_DROP rule and for the default deny; no log level is set (the
+   kernel's default). §13.1 used 5/minute for the default deny only.
+9. **Counters** go on every rule built from a record (on the drop rule of
+   a LOG_DROP pair), on the failsafe rules and on the marker rule, not on
+   the other fixed rules. §20 requires them only on record rules.
+10. **The AUDIT default deny** is `limit, log "SURMA-WOULD-DROP "` with no
+    verdict, ahead of the chain's `accept` policy.
+11. **Comment and prefix texts:** `<label> <hex>`; `SURMA-<LAYER>-<hex> `
+    with the layer in capitals; the marker grammar of section 4.
+12. **NEWSETELEM messages carry at most 256 intervals**, so that the
+    nested element list stays far below the 64 KiB attribute limit.
+13. **Only the last command message asks for an ack**, so that a large
+    batch never fills the receive buffer with acks.
+14. **An ambiguous outcome, a failed read and a target mismatch are fatal**
+    (controlled termination, §35), not `APPLY_FAILED`. A persistent cause
+    would make the unit restart repeatedly; the rules stay in the kernel
+    throughout, and the logs and the controller see it.
+15. **The startup probe refuses to start the helper** if the kernel refuses
+    it, rather than starting and failing every commit.
+16. **The command socket blocks with a 2-second receive timeout** for
+    dumps; a timeout is a failed read. The event socket is non-blocking.
+    The receive buffer for dumps is 64 KiB; a truncated datagram is a
+    failed read.
+17. **Inconsistent reads are retried three times**, then count as a
+    difference, which (with a target) causes a rate-limited re-apply. At
+    startup, where there is nothing to compare with, a read that stays
+    inconsistent is a startup error rather than an unreadable marker,
+    because an unreadable marker would admit any signed ruleset (§19 case
+    b with generation 0).
+18. **The drift reference without a target** is the table read at
+    startup. A helper that started with no table has no reference and
+    reports no drift until it has a target.
+19. **`drift_detected`** is true from the check that found a difference
+    until a batch or re-apply succeeds or a later check finds none.
+20. **`restore_count`** counts successful re-applies only.
+21. **`protected`** is true once the table was found present with the
+    current schema at startup or any batch has succeeded since startup,
+    and false before; `STARTUP_COMPLETE` does not change it.
+22. **Backoff after a refused re-apply**: 1 s doubling to 64 s, reset by
+    any successful batch. The rate limit of §42 (one per second) is the
+    floor.
+23. **Events are filtered by table**: attribute 1 of every nf_tables
+    message type is the table name (checked for every type the backend
+    reads, Sources). Events about other tables only trigger a recount of
+    foreign base chains when they create or delete a chain or a table.
+24. **The failsafe is implemented now** although it is enabled only in
+    Milestone 1b (ADR 0001 assumption 24): the trait requires it, and a
+    stub would have to return `APPLY_FAILED` for a batch that was never
+    sent.
+25. **Status fields not fixed by §19**: `kernel_generation` is the last
+    nftables generation seen (startup read or `NEWGEN` event);
+    `max_sets` is `limits.max_sets`, refused at initialization above
+    65535.
+
+## Consequences
+
+- The spec now pins the table byte-for-byte in principle (translation plus
+  ADR 0002's encoding), and the Tier 2 listing golden pins it in practice.
+- Another process with `CAP_NET_ADMIN` can still do anything to Surma's
+  table. New observations: it can create `inet surma` with the
+  `NFT_TABLE_F_OWNER` flag (Linux 5.12 and later), after which Surma's
+  batches are refused with `EPERM` (reported as `APPLY_FAILED` and drift);
+  and it can write a marker with a huge generation, which, while the helper
+  has no target, makes every ruleset `bad_generation`. Neither is new in
+  kind (§56: such a process can delete the table); both are recorded.
+- The 1a drift check reads the whole table after every change to it,
+  including the helper's own batches. That is one dump per commit, and one
+  per foreign change to the table, bounded by the limits.
+
+## Open items outside this unit
+
+Not designed here; recorded so that they are not lost.
+
+1. `nftables_version` in `EnrollRequest` and `AgentStatus` (ARCHITECTURE.md
+   §9.3): the helper runs no nftables userspace, so there is no version to
+   report. Report the kernel release instead, or drop the field (a
+   `.proto` change).
+2. Packaging: `modules-load.d` lists only `nf_tables` and `nfnetlink`
+   (spec §39). The expressions used here also need `nft_ct`, `nft_limit`,
+   `nft_log`, `nft_reject_inet` and a log backend (`nf_log_syslog`, or
+   `nf_log_ipv4`/`nf_log_ipv6` on older kernels), on kernels where they are
+   modules. The list should be derived from the probe.
+3. The helper's event loop (§53, step 4 of §57): `poll()` on the event
+   socket and `next_deadline()`, `service()` with `machine.committed()`,
+   `READY=1` from `ready()`, and exit without a response when `fatal()`.
+4. `NFT_TABLE_F_OWNER` with `NFT_TABLE_F_PERSIST` (newer kernels than the
+   baseline) would stop other tools from changing Surma's table at all.
+   Worth evaluating when the baseline moves.
+5. A marker field with the table's expected counts would let a restarted
+   helper detect drift before it has a target (Milestone 1b, with the
+   rule-by-rule comparison).
+6. A forged marker with a huge generation blocks every ruleset while the
+   helper has no target (Consequences). Whether the controller's recovery
+   procedure (`docs/controller-recovery-design.md`) should recognise it is
+   for that document.
+7. Packet-path tests and boot tests on the baseline kernels (Tier 3).
+8. Rust fuzzing remains off (`CLAUDE.md`); the codec's decoders of kernel
+   replies are candidates once it is on.
+
+## Netlink encoding
+
+Normative for the codec; constants are those of the kernel UAPI headers at
+tag v5.15 (`include/uapi/linux/netlink.h`, `netfilter.h`,
+`netfilter/nfnetlink.h`, `netfilter/nf_tables.h`), which win over anything
+written here. Integers in netlink headers are host order; nf_tables
+attribute integers are big-endian unless the UAPI says otherwise; data
+values are raw bytes (addresses and ports in network order; `ct state`,
+`iif`, `oif`, `skuid` as host-order `u32`).
+
+Messages: type `(NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_*`, flags
+`NLM_F_REQUEST` plus those below, `nlmsg_pid` 0, sequence numbers
+consecutive from the batch's first (the codec's counter; golden tests use
+1), each followed by `nfgenmsg { family, NFNETLINK_V0, res_id 0 }`. The
+batch is framed by `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END`
+(family `AF_UNSPEC`, `res_id = NFNL_SUBSYS_NFTABLES` big-endian), and the
+probe omits `BATCH_END`. Attributes are written in the order listed.
+
+| Message | Flags | Attributes |
+|---|---|---|
+| NEWTABLE | CREATE | TABLE_NAME `surma`, TABLE_FLAGS 0 |
+| DELTABLE | — | TABLE_NAME `surma` |
+| NEWSET (named) | CREATE | SET_TABLE, SET_NAME, SET_FLAGS `INTERVAL`, SET_KEY_TYPE (nft's `ipv4_addr` 7 / `ipv6_addr` 8), SET_KEY_LEN 4/16, SET_ID |
+| NEWSET (anonymous) | CREATE | SET_TABLE, SET_NAME `__set%d`, SET_FLAGS `ANONYMOUS\|CONSTANT`, SET_KEY_TYPE (nft's `icmp_type` / `icmpv6_type`), SET_KEY_LEN 1, SET_ID |
+| NEWSETELEM | CREATE | SET_ELEM_LIST_TABLE, SET_ELEM_LIST_SET (name), SET_ELEM_LIST_SET_ID, SET_ELEM_LIST_ELEMENTS (each: SET_ELEM_KEY/DATA_VALUE, and SET_ELEM_FLAGS `INTERVAL_END` on an end) |
+| NEWCHAIN | CREATE | CHAIN_TABLE, CHAIN_NAME; base chains also CHAIN_HOOK (HOOK_HOOKNUM `NF_INET_LOCAL_IN`/`LOCAL_OUT`, HOOK_PRIORITY 0), CHAIN_POLICY, CHAIN_TYPE `filter` |
+| NEWRULE | CREATE\|APPEND | RULE_TABLE, RULE_CHAIN, RULE_EXPRESSIONS, RULE_USERDATA (if a comment) |
+
+`SET_ID` is 1, 2, ... in emission order across named and anonymous sets.
+An interval is a start element at its first address and, unless its last
+address is all ones, an end element at last + 1.
+
+Expressions (all loads into `NFT_REG_1`):
+
+| Plan expression | Kernel expressions |
+|---|---|
+| `Nfproto(f)` | meta `NFPROTO` → cmp eq u8 (`NFPROTO_IPV4` 2 / `IPV6` 10) |
+| `L4proto(p)` | meta `L4PROTO` → cmp eq u8 |
+| `Addr` (full length) | payload network (v4 saddr 12/daddr 16 len 4; v6 saddr 8/daddr 24 len 16) → cmp eq |
+| `Addr` (shorter) | the same payload → bitwise (mask, xor 0) → cmp eq network address |
+| `AddrInSet` | the same payload → lookup (set name and set ID) |
+| `Port` | payload transport (sport 0 / dport 2, len 2) → cmp eq (first = last) or range eq first..last |
+| `IcmpType` | payload transport 0 len 1 → cmp eq (one type) or lookup in the rule's anonymous set |
+| `Hoplimit(n)` | payload network 7 len 1 → cmp eq |
+| `CtState(m)` | ct `STATE` → bitwise (mask m, xor 0, len 4) → cmp neq 0 |
+| `Iif(i)` / `Oif(i)` | meta `IIF` / `OIF` → cmp eq u32 |
+| `SkUid(u)` | meta `SKUID` → cmp eq u32 |
+| `Counter` | counter (0 bytes, 0 packets) |
+| `Limit` | limit rate 5, unit 60, burst 5, type `PKTS`, flags 0 |
+| `Log(p)` | log prefix p (NUL-terminated) |
+| `Accept` / `Drop` / `Jump(c)` | immediate to `NFT_REG_VERDICT`: `NF_ACCEPT` / `NF_DROP` / `NFT_JUMP` with chain c |
+| `RejectTcpReset` | reject type `NFT_REJECT_TCP_RST` |
+| `RejectPortUnreachable` | reject type `NFT_REJECT_ICMPX_UNREACH`, code `NFT_REJECT_ICMPX_PORT_UNREACH` |
+
+`ct state` bits: invalid 1, established 2, related 4 (nftables'
+`NF_CT_STATE_*_BIT`).
+
+The nft datatype numbers for the set key types and the `ct state` bits
+come from nftables, not the kernel; the kernel stores the key type without
+interpreting it. The coder confirms them against nftables' `datatype.h`
+and `ct.h` at the version CI pins, and records the source in a comment.
+
+## Public API for tests
+
+The minimal interface the tests may rely on. The implementation may add
+private and public items; tests use only these. Everything not listed is
+unspecified.
+
+### `surma-nft`
+
+Crate properties: `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`,
+`[lints] workspace = true`, sole dependency the path dependency on
+`surma-ipc`, no features.
+
+```rust
+pub const HELPER_SCHEMA: u16 = 1;
+pub const MAX_CONTROLLER_ADDRESSES: usize = 16;
+pub const MAX_FAILSAFE_PREFIXES: usize = 64;
+
+pub struct Millis(pub u64);            // monotonic milliseconds; Copy, Ord
+
+pub struct Address { pub family: ruleset::Family, pub addr: [u8; 16] }
+
+pub struct HostConfig {                // what the bootstrap read (§9)
+    pub controller_addresses: Vec<Address>,
+    pub stream_port: u16,
+    pub enrollment_port: u16,
+    pub agent_uid: u32,
+    pub failsafe_ssh_from: Option<Vec<ruleset::Prefix>>,
+}
+pub struct Host { /* private */ }      // validated and normalized
+impl Host { pub fn new(config: HostConfig) -> Result<Host, ConfigError>; }
+pub enum ConfigError { NoControllerAddress, TooManyAddresses, BadAddress,
+    ZeroPort, TooManyFailsafePrefixes, BadPrefix, LimitsTooLarge }
+// BadAddress: an IPv4 address with a non-zero byte after the first four.
+// BadPrefix: a failsafe prefix longer than its family allows, or with
+// host bits or (IPv4) bytes after the fourth set. LimitsTooLarge:
+// limits.max_sets above 65535 (returned by NftBackend::new as
+// InitError::Config). Checked in this order: addresses (none, too many,
+// bad), ports, failsafe prefixes (too many, bad).
+
+pub enum ChainName { Meta, PlatformIn, PlatformOut, TenantIn, TenantOut,
+    TeamIn, TeamOut, Input, Output }
+impl ChainName { pub const fn as_str(self) -> &'static str; }
+pub const CHAINS: [ChainName; 9];      // the order of spec §25
+
+pub enum AddrField { Src, Dst }
+pub enum PortField { Src, Dst }
+pub enum Policy { Accept, Drop }
+
+pub enum Expr {
+    Nfproto(ruleset::Family),
+    L4proto(u8),
+    Addr { field: AddrField, prefix: ruleset::Prefix },
+    AddrInSet { field: AddrField, family: ruleset::Family, set_id: u16 },
+    Port { field: PortField, first: u16, last: u16 },
+    IcmpType { types: [u8; 32] },      // bitmap as in RuleRecord
+    Hoplimit(u8),
+    CtState(u32),                      // matches if any bit is set
+    Iif(u32),
+    Oif(u32),
+    SkUid(u32),
+    Counter,
+    Limit,                             // 5/minute, burst 5
+    Log(LogPrefix),
+    Accept,
+    Drop,
+    Jump(ChainName),
+    RejectTcpReset,
+    RejectPortUnreachable,
+}
+pub struct LogPrefix { /* private */ }
+impl LogPrefix { pub fn as_str(&self) -> &str; }
+
+pub struct PlanRule { /* private */ }
+impl PlanRule {
+    pub fn chain(&self) -> ChainName;
+    pub fn exprs(&self) -> &[Expr];
+    pub fn comment(&self) -> Option<&str>;
+}
+
+pub struct Marker {
+    pub generation: u64,
+    pub schema: u16,
+    pub mode: ruleset::Mode,
+    pub failsafe: bool,
+    pub digest: [u8; 32],
+}
+pub struct MarkerText { /* private */ }
+impl MarkerText { pub fn as_str(&self) -> &str; }
+impl Marker {
+    pub fn encode(&self) -> MarkerText;
+    pub fn parse(text: &[u8]) -> Option<Marker>;   // None: unreadable
+}
+
+pub struct Plan { /* private, preallocated */ }
+impl Plan {
+    pub fn new(limits: ruleset::Limits, host: &Host) -> Plan;
+    pub fn build_ruleset(&mut self, host: &Host, ruleset: &RulesetView<'_>);
+    pub fn build_failsafe(&mut self, host: &Host, marker: &Marker);
+    pub fn marker(&self) -> &Marker;
+    pub fn policy(&self, chain: ChainName) -> Option<Policy>; // base chains
+    pub fn rules(&self) -> &[PlanRule];   // batch order: CHAINS order, then rule order
+    pub fn capacity(&self) -> usize;      // rules it can hold; never grows
+}
+
+pub struct Batch<'a> {
+    pub plan: &'a Plan,
+    pub sets: &'a [ruleset::SetDecl],       // empty for the failsafe
+    pub elements: &'a [ruleset::SetElement],
+}
+
+pub enum ApplyFailure { Refused { errno: u16 }, Ambiguous }
+pub struct QueryError { pub errno: u16 }    // 0 if there was none
+
+pub enum Hook { Input, Output, Other(u32) }
+pub struct BaseChain { pub hook: Hook, pub priority: i32, pub policy: Policy }
+pub struct ObservedChain { pub name: String, pub base: Option<BaseChain>, pub rules: u32 }
+pub struct ObservedSet { pub name: String, pub anonymous: bool, pub elements: u32 }
+pub struct Observed {
+    pub present: bool,
+    pub table_flags: u32,
+    pub chains: Vec<ObservedChain>,
+    pub sets: Vec<ObservedSet>,          // elements: intervals, named sets only
+    pub meta_comments: Vec<Vec<u8>>,     // userdata comment text of each rule in surma_meta, in kernel order
+    pub inconsistent: bool,
+}
+impl Observed { pub fn new() -> Observed; } // absent, everything empty
+
+pub struct Events {
+    pub surma_touched: bool,
+    pub foreign_chains_touched: bool,
+    pub overrun: bool,
+    pub generation: Option<u32>,
+}
+
+pub trait Kernel {
+    fn generation(&mut self) -> Result<u32, QueryError>;
+    fn probe(&mut self, batch: &Batch<'_>) -> Result<(), ApplyFailure>;
+    fn apply(&mut self, batch: &Batch<'_>) -> Result<(), ApplyFailure>;
+    fn read_table(&mut self, out: &mut Observed) -> Result<(), QueryError>;
+    fn foreign_base_chains(&mut self) -> Result<u16, QueryError>;
+    fn drain_events(&mut self) -> Result<Events, QueryError>;
+}
+
+pub enum Fatal { Ambiguous, Query { errno: u16 }, TargetMismatch, NoFailsafePolicy }
+pub enum InitError { Config(ConfigError), Query { errno: u16 }, Probe(ApplyFailure) }
+
+pub struct NftBackend<K: Kernel> { /* private */ }
+impl<K: Kernel> NftBackend<K> {
+    pub fn new(host: Host, limits: ruleset::Limits, kernel: K) -> Result<Self, InitError>;
+    pub fn service(&mut self, now: Millis, committed: Option<&RulesetView<'_>>);
+    pub fn next_deadline(&self) -> Option<Millis>;
+    pub fn ready(&self) -> bool;
+    pub fn fatal(&self) -> Option<Fatal>;
+    pub fn kernel(&self) -> &K;
+    pub fn kernel_mut(&mut self) -> &mut K;
+}
+impl<K: Kernel> surma_ipc::Backend for NftBackend<K> { /* trait methods */ }
+
+pub trait Socket {
+    fn send(&mut self, datagram: &[u8]) -> Result<(), u16>;            // errno
+    fn recv(&mut self, buf: &mut [u8], wait: bool) -> Result<Recv, u16>;
+}
+pub enum Recv { Data { len: usize, truncated: bool }, WouldBlock }
+
+pub struct AckCollector { /* private */ }
+impl AckCollector {
+    pub fn new(first_seq: u32, ack_seq: u32) -> AckCollector;
+    pub fn feed(&mut self, datagram: &[u8]);
+    pub fn feed_errno(&mut self, errno: u16);
+    pub fn finish(self) -> Result<(), ApplyFailure>;
+}
+pub fn classify_events(datagram: &[u8], into: &mut Events);
+
+pub fn max_batch_len(limits: ruleset::Limits, host: &Host) -> usize;
+pub fn encode_batch(batch: &Batch<'_>, first_seq: u32, out: &mut Vec<u8>) -> Result<(), ApplyFailure>;
+
+pub struct NetlinkKernel<C: Socket, E: Socket> { /* private */ }
+impl<C: Socket, E: Socket> NetlinkKernel<C, E> {
+    pub fn new(command: C, events: E, limits: ruleset::Limits, host: &Host) -> Self;
+}
+impl<C: Socket, E: Socket> Kernel for NetlinkKernel<C, E> {}
+```
+
+Every public enum and plain struct above derives `Clone, Debug, PartialEq,
+Eq` (and `Copy` where its fields allow); `Plan`, `NftBackend`,
+`NetlinkKernel` and `AckCollector` derive nothing that is not needed.
+`String` and `Vec` are `alloc`'s.
+
+Semantics the tests rely on, beyond spec §25 and §42:
+
+- `NftBackend::new` calls, in order, `generation`, `probe` (once, with the
+  probe batch, in ENFORCE), `read_table` (up to four times while the
+  result is `inconsistent`), `foreign_base_chains`, and returns
+  `InitError` if any fails; a read still inconsistent after the fourth
+  attempt is `InitError::Query { errno: 0 }`. It makes no other kernel
+  call. The view it starts with: an absent table is `Absent`; a table
+  whose `meta_comments` is exactly one readable marker is `Present` (that
+  marker's schema is `HELPER_SCHEMA`) or `SchemaOutdated` (another
+  schema), with the marker's generation, digest and failsafe flag; any
+  other present table is `SchemaOutdated` with generation 0, an all-zero
+  digest and the failsafe inactive.
+- `commit`, `failsafe_enter` and `failsafe_leave` call `apply` exactly
+  once, unless the backend is fatal (then never). `table`, `status` and
+  `startup_complete` make no kernel call.
+- `service` calls `drain_events` once; `foreign_base_chains` once if the
+  events report `foreign_chains_touched` or `overrun`; `read_table` once
+  (or up to four times while the result is `inconsistent`) if they report
+  `surma_touched` or `overrun`, or a retry is due; and `apply` at most once.
+- `next_deadline` is `Some` exactly while a re-apply is waiting for the
+  rate limit or the backoff.
+- The drift comparison matches chains and named sets by name, in any
+  order; anonymous sets are compared by count only, whatever their names.
+  A chain or set name the target does not have, or a missing one, is a
+  difference.
+- `classify_events` only ever sets fields: it never clears one, so calls
+  accumulate. A datagram it cannot parse sets `overrun`, which makes the
+  backend read everything, as for lost events.
+- `AckCollector::finish` is `Refused` with the first negative error fed
+  (its absolute value, or 0 above 65535) whenever one was fed; otherwise
+  `Ok` exactly when one ack of 0 with `ack_seq` was fed, nothing else was
+  fed, and no errno was fed; otherwise `Ambiguous`.
+
+### `surma-nlsock`
+
+`#![forbid(unsafe_code)]`, `[lints] workspace = true`, dependencies
+`surma-nft` (path) and, on Linux only, `rustix` (D1: `=1.1.6`,
+`default-features = false`, `features = ["net"]`). On other
+operating systems the crate is empty.
+
+```rust
+#[cfg(target_os = "linux")]
+pub struct NetlinkSocket { /* private */ }
+#[cfg(target_os = "linux")]
+impl NetlinkSocket {
+    /// Blocking, 2-second receive timeout, send buffer forced to `send_buffer`.
+    pub fn command(send_buffer: usize) -> Result<NetlinkSocket, u16>;
+    /// Non-blocking, joined to NFNLGRP_NFTABLES.
+    pub fn events() -> Result<NetlinkSocket, u16>;
+}
+#[cfg(target_os = "linux")]
+impl surma_nft::Socket for NetlinkSocket {}
+#[cfg(target_os = "linux")]
+impl std::os::fd::AsFd for NetlinkSocket {}
+```
+
+## Sources
+
+- Linux v5.15, `net/netfilter/nfnetlink.c`, `nfnetlink_rcv_batch`,
+  `nfnl_err_add`, `nfnl_err_deliver`:
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/net/netfilter/nfnetlink.c
+  — read through a summarizing fetch, not quoted in full. Taken from it:
+  the batch is processed in the sender's context; processing continues
+  after an error; any error, and a failed commit, aborts the transaction;
+  acks requested with `NLM_F_ACK` and all errors are delivered after the
+  commit or abort; a batch without `BATCH_END` is aborted after
+  validation; a module autoload replays the batch.
+- Linux v5.15, `include/uapi/linux/netfilter/nf_tables.h`:
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/include/uapi/linux/netfilter/nf_tables.h
+  — message numbers, attribute 1 of every message type being the table
+  name, set flags, meta keys, payload bases, reject types,
+  `NFT_USERDATA_MAXLEN` 256, `NFT_TABLE_F_OWNER`.
+- Linux v5.15, `include/uapi/linux/netfilter/nfnetlink.h`:
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/include/uapi/linux/netfilter/nfnetlink.h
+  — `NFNLGRP_NFTABLES` 7, `NFNL_SUBSYS_NFTABLES` 10, the batch messages,
+  `nfgenmsg`.
+- crates.io API (versions, checksums, dates, licenses, dependencies) for
+  rustix, linux-raw-sys, bitflags, nftnl, nftnl-sys, mnl, nix, libc,
+  rustables, e.g. https://crates.io/api/v1/crates/rustix/versions and
+  https://crates.io/api/v1/crates/rustix/1.1.6/dependencies.
+- rustix 1.1.6 `src/net/sockopt.rs` and the docs.rs page of
+  `rustix::net::netlink`:
+  https://raw.githubusercontent.com/bytecodealliance/rustix/v1.1.6/src/net/sockopt.rs,
+  https://docs.rs/rustix/1.1.6/rustix/net/netlink/index.html
+  — the forced buffer sizes exist; `NETLINK_CAP_ACK` and
+  `NETLINK_ADD_MEMBERSHIP` do not; `SocketAddrNetlink` and `NETFILTER`
+  exist behind the `net` feature.
+- Ubuntu's restriction of unprivileged user namespaces, secondhand:
+  https://github.com/actions/runner-images/issues/10443 and
+  https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007
+  — I found no GitHub statement of the runner image's current setting.
+- `NFT_TABLE_F_PERSIST`, secondhand (patch discussion):
+  https://patchwork.kernel.org/project/netdevbpf/patch/20240129145807.8773-3-fw@strlen.de
+  — the flag exists from 2024; I did not establish the release.
+
+## Not verified
+
+- Whether the kernel delivers every reply of a batch before `sendmsg()`
+  returns in all cases (the design depends on it; Tier 2 tests it).
+- That a batch without `BATCH_END` reports validation errors on 5.14 and
+  5.15 kernels (the probe depends on it).
+- That the kernel autoloads nf_tables expression modules from inside an
+  unprivileged user namespace.
+- The nft datatype numbers for `icmp_type`/`icmpv6_type` set keys and the
+  128-byte comment limit of `nft` (libnftnl `NFTNL_UDATA_COMMENT_MAXLEN`).
+- The amount of `unsafe` code in every crate under D1; audits (for
+  example cargo-vet records) for rustix; the current RustSec status of the
+  crates (`cargo deny` checks it in CI).
+- How `nft` 1.0.x prints every expression; the Tier 2 golden settles it.

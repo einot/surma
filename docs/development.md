@@ -140,3 +140,24 @@ rustup was installed from the version-pinned archive
 (`https://static.rust-lang.org/rustup/archive/1.29.1/x86_64-apple-darwin/rustup-init`)
 after checking its published SHA-256, with `--no-modify-path`. Add
 `~/.cargo/bin` to `PATH` to use `cargo` directly.
+
+### macOS arm64 development machine (installed 2026-12-13)
+
+1. rustup: `rustup-init` 1.29.3, downloaded from
+   `https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-apple-darwin/rustup-init`
+   and checked against SHA-256
+   `63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f`. It
+   was run with `-y --default-toolchain none --profile minimal`, followed by
+   `rustup set auto-self-update disable`.
+2. Rust toolchain: the one pinned in `rust-toolchain.toml` (1.98.1, with
+   `clippy` and `rustfmt`), installed with `rustup toolchain install`.
+3. `cargo-deny` 0.20.2: the release archive
+   `https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-apple-darwin.tar.gz`,
+   checked against SHA-256
+   `fe67d82a10d8597a3549364cb733a3f9cc1bfff9031b7ae46384a9f2a72090c3`; the
+   binary was copied to `~/.cargo/bin`.
+
+Limit of these checks: each checksum was obtained from the same place as
+the file it checks, and rustup does not verify signatures. A server that
+was compromised at the time of the first download would therefore not have
+been detected.
