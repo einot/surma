@@ -1142,7 +1142,7 @@ Every valid ruleset has exactly one encoding:
 
 ### Limits
 
-The helper's compiled-in limits are `MAX_SETS = 1024`, `MAX_SET_ELEMENTS = 65536` and `MAX_RULES = 4096`. These values are provisional until they are measured against the heartbeat timeout (§41).
+The helper's compiled-in limits are `MAX_SETS = 1024`, `MAX_SET_ELEMENTS = 65536` and `MAX_RULES = 4096`. These values are provisional until they are measured against the heartbeat timeout (§41). On 2026-12-13 the worst-case ruleset at these limits was still being processed after three minutes on a virtual machine with 6 GiB, and then exhausted its memory (§40). A release SHALL NOT ship with them until the user has decided how the cost is bounded (ADR 0002, T3).
 
 ### Validation
 
@@ -1788,6 +1788,8 @@ action               ACCEPT: accept; DROP: drop; REJECT: reject with tcp reset
 
 A `LOG_DROP` record becomes two rules with the same matches: first `limit 5/minute, log "SURMA-<LAYER>-<rule_id> "` with no verdict, then `counter, drop`. A single rule would fail open: a `limit` that is exceeded ends the rule and evaluation continues with the next one.
 
+Every `limit 5/minute` in this section has a burst of 5 packets. The helper sends the burst explicitly, and `nft` 1.0.9 lists it as `limit rate 5/minute burst 5 packets`.
+
 Each set becomes a named set of its `SetDecl.name`, keyed by the address type of its family, with the interval flag. Its elements are the prefixes in order; adjacent prefixes are merged into one interval. Anonymous sets (for ICMP types) are constant and created immediately before their rule.
 
 The failsafe table (§42 Failsafe batch) has the same fixed parts, its default deny always built as in ENFORCE, and in `platform_in` one rule per failsafe prefix S, in the address order above: `meta nfproto, meta l4proto tcp, <ip|ip6> saddr S, tcp dport 22, counter, accept`, comment `failsafe-ssh`. Its other layer chains are empty, and it has no named sets.
@@ -1822,7 +1824,7 @@ NEWRULE for each rule: the marker rule, then the rules of each chain in
 BATCH_END
 ```
 
-Only the last `NEWRULE` asks for an acknowledgement (`NLM_F_ACK`). The send buffer is forced at initialization to the largest batch the limits allow; a larger batch is refused with `EMSGSIZE` before it is sent. At the default limits (§20: 1024 sets, 65536 elements, 4096 rules) and the largest host configuration (16 controller addresses, 64 failsafe prefixes) that bound is 53,402,244 bytes (about 53.4 MB); §40 records what follows from it.
+Only the last `NEWRULE` asks for an acknowledgement (`NLM_F_ACK`). The send buffer is forced at initialization to the largest batch the limits allow; a larger batch is refused with `EMSGSIZE` before it is sent. At the default limits (§20: 1024 sets, 65536 elements, 4096 rules) and the largest host configuration (16 controller addresses, 64 failsafe prefixes) that bound is 53,402,244 bytes (about 53.4 MB); §40 records what follows from it. The length of the batch is not its main cost: the kernel's memory and time grow with the number of objects in it, and the worst case at the default limits exhausted a 6 GiB virtual machine (§40).
 
 The backend SHALL NOT pass a plan that does not hold the whole table to the kernel interface. A plan whose capacity was exceeded while it was built (more rules, or more expressions in a rule, than it was sized for) is refused with `EMSGSIZE` (90) before anything is encoded or sent: `APPLY_FAILED` for a commit, `FAILSAFE_ENTER` or `FAILSAFE_LEAVE`, a refused re-apply (retried with backoff, §42) for a re-apply, and a startup error for the probe (Kernel features, below). It is a refusal, not a broken invariant: nothing reached the kernel, and the ruleset comes from outside the helper (§35).
 
@@ -1913,7 +1915,7 @@ NETLINK_NETFILTER socket   joined to NFNLGRP_NFTABLES at bind() (§42);
 AF_UNIX datagram socket    systemd notifications (§4)
 ```
 
-in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. The send buffer is set with `SO_SNDBUFFORCE` (with `SO_SNDBUF` only where the forced option is refused with `EPERM`, as in a test harness without `CAP_NET_ADMIN` in the initial user namespace) and read back; if it cannot carry the largest batch, initialization fails (ADR 0002 N4). Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread, at most 64 per receive call, after which the call returns as if nothing were queued (ADR 0002 N5). (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error. After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
+in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. The send buffer is set with `SO_SNDBUFFORCE` (with `SO_SNDBUF` only where the forced option is refused with `EPERM`, as in a test harness without `CAP_NET_ADMIN` in the initial user namespace) and read back; if it cannot carry the largest batch, initialization fails (ADR 0002 N4). Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread, at most 64 per receive call, after which the call returns as if nothing were queued (ADR 0002 N5). The bound is a number of datagrams, not a time. (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error. After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
 
 ---
 
@@ -2228,7 +2230,16 @@ as appropriate.
 
 The values should be derived from measured application requirements rather than arbitrary small numbers.
 
-The largest single demand of the Firewall Helper is its netlink batch. At the default limits (§20) and the largest host configuration, the bound of §25 (The batch) is 53,402,244 bytes, about 53.4 MB. About 90% of it is the assumption that every record is a `LOG_DROP` matching all 256 ICMP types, which gives each record two kernel rules with an anonymous set each; ordinary rulesets are far smaller. The helper reserves a send buffer of that capacity at initialization, which it touches only as far as a batch fills it, and the command socket's send buffer is forced to the same size (§27); the kernel copies each batch into one buffer of the batch's length when it is sent. The current limits are accepted for Milestone 1a. `MemoryMax=` SHALL NOT be set below what the resource test of §44 (maximum ruleset size) measures for the whole unit at the configured limits, the kernel's copy of the batch included where the kernel charges it to the unit; until that measurement exists, no `MemoryMax=` is set. If the measurement is too large for the hosts Surma targets, the lever is the per-record ICMP type list, which is a ruleset format question, not the batch's encoding. The same test measures the worst-case commit time that `HEARTBEAT_TIMEOUT` must exceed (§41).
+The largest single demand of the Firewall Helper's own memory is its netlink batch. At the default limits (§20) and the largest host configuration, the bound of §25 (The batch) is 53,402,244 bytes, about 53.4 MB. About 90% of it is the assumption that every record is a `LOG_DROP` matching all 256 ICMP types, which gives each record two kernel rules with an anonymous set each; ordinary rulesets are far smaller. The helper reserves a send buffer of that capacity at initialization, which it touches only as far as a batch fills it, and the command socket's send buffer is forced to the same size (§27); the kernel copies each batch into one buffer of the batch's length when it is sent. `MemoryMax=` SHALL NOT be set below what the resource test of §44 (maximum ruleset size) measures for the whole unit at the configured limits, the kernel's copy of the batch included where the kernel charges it to the unit; until that measurement exists, no `MemoryMax=` is set. The same test measures the worst-case commit time that `HEARTBEAT_TIMEOUT` must exceed (§41).
+
+The kernel's own cost of a batch can be far larger than the batch. On 2026-12-13 the worst-case batch at the default limits ran for about three minutes inside `sendmsg()` on Linux 6.8 and then exhausted the memory of a 6 GiB virtual machine. Two costs are known from the kernel source and were measured separately on Linux 6.8 (ADR 0002, T2 and T4):
+
+* **Memory.** When a batch commits and any process in the network namespace listens to nf_tables events, the kernel allocates one message buffer for every rule, set and chain the batch creates or deletes and for every set element it creates, and frees none until all are allocated. The helper's own event socket (§42) is such a listener. An interval counts as up to two elements, and each ICMP type in a list as one. Measured: 50,000 intervals took about 850 MiB with a listener and 66 MiB without, so about 8 KiB for each object.
+* **Time.** Each rule with an anonymous set (§25: a list of several ICMP types) makes the kernel walk all the changes queued so far in the batch, so the time grows with the number of such rules times the number of objects. Measured: 2000, 4000 and 8000 such rules took 0.18, 0.80 and 3.8 s, and 4000 of them beside 50,000 intervals 9.5 s; with one shared named set instead, none took more than 0.07 s.
+
+Calculated from these figures, not measured: the worst case at the default limits has about 2.2 million objects and would need about 17 GiB for the buffers alone; 65536 intervals would need about 1 GiB. Linux 5.15 allocates the same buffers and makes the same walk according to its source, but nothing was measured on it.
+
+According to the kernel source these buffers are not charged to the unit's memory cgroup, and a limit of 4 GiB did not contain the worst-case batch. `MemoryMax=` therefore cannot be relied on to protect the host: when memory runs out, the kernel may kill any process on it. While the batch runs, the helper answers no heartbeat, and other programs' nftables changes have to wait. The limits of §20 therefore have to bound the number of kernel objects, not only the bytes of the batch. Which limits and which encoding achieve this is open (ADR 0002, T3, for the user to decide); until it is decided, the limits of §20 SHALL NOT be shipped.
 
 The Firewall Helper should additionally enforce protocol-level limits such as:
 
@@ -2255,7 +2266,7 @@ Failure is detected in three ways:
 
 The survivor SHALL exit immediately with a non-zero status and SHALL NOT change firewall state while exiting. The unit uses `Restart=always`, `StartLimitIntervalSec=0` and `KillMode=control-group` (§4), so the whole service is torn down and started fresh.
 
-A long nftables commit must not trip the heartbeat. `HEARTBEAT_TIMEOUT` SHALL be larger than the worst-case measured commit time at the configured limits.
+A long nftables commit must not trip the heartbeat. `HEARTBEAT_TIMEOUT` SHALL be larger than the worst-case measured commit time at the configured limits. At the default limits the worst case ran for three minutes without finishing (§40), far beyond the example timeout of 5 s. It follows from the rules above, but has not been tested, that a commit which outlasts the timeout restarts the service, and that the reload of the same ruleset can restart it again.
 
 The Network Agent must never assume that an operation was applied merely because it was sent.
 
@@ -2344,7 +2355,7 @@ Before it handles anything else, each self-heal pass checks that, while the targ
 
 The helper also counts base chains from other tables on Surma's hooks, because their drops affect Surma's policy (ARCHITECTURE.md §4.2). The helper's single-threaded loop waits on the IPC socket, the event socket and its timers with `poll()` (§53).
 
-Milestone 1a compares with the target: the table's presence and its flags (which must be 0; a dormant table enforces nothing), the marker exactly, each base chain's hook, priority and policy, and the object counts: the set of chain names, the number of rules in each chain, the named sets and the number of intervals in each, and the number of anonymous sets. A helper that has no target compares with the table as it read it at startup, and reports a difference in `drift_detected` without re-applying anything; a helper that found no table at startup reports no drift until it has a target. The table flags are always compared with 0, never with the reference's flags, so a table found with non-zero flags at startup is reported as drift from initialization on, the host is reported unprotected while the flags are not 0 (§19 Status), and the table does not make the helper ready (§4). Readiness, once reached, is never withdrawn; it is reached at startup (table present, current schema, flags 0), by the first successful `SYNC_COMMIT` (the reload included), or by an accepted `STARTUP_COMPLETE` (possible only while the view is absent or schema-outdated, §19), and never by a failsafe batch or a re-apply alone. `drift_detected` stays set from the check that found a difference until a batch succeeds or a later check finds none. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
+Milestone 1a compares with the target: the table's presence and its flags (which must be 0; a dormant table enforces nothing), the marker exactly, each base chain's hook, priority and policy, and the object counts: the set of chain names, the number of rules in each chain, the named sets and the number of intervals in each, and the number of anonymous sets. A helper that has no target compares with the table as it read it at startup, and reports a difference in `drift_detected` without re-applying anything. A helper that has no target and found no table at startup has nothing to compare with and makes no comparison: `drift_detected` stays 0 until it has a target, whatever table appears and whatever that table's flags are. `table_state` and `protected` report such a table. Wherever a comparison is made, the table flags are compared with 0, never with the reference's flags, so a table found with non-zero flags at startup is reported as drift from initialization on, the host is reported unprotected while the flags are not 0 (§19 Status), and the table does not make the helper ready (§4). Readiness, once reached, is never withdrawn; it is reached at startup (table present, current schema, flags 0), by the first successful `SYNC_COMMIT` (the reload included), or by an accepted `STARTUP_COMPLETE` (possible only while the view is absent or schema-outdated, §19), and never by a failsafe batch or a re-apply alone. `drift_detected` stays set from the check that found a difference until a batch succeeds or a later check finds none. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
 
 ### Commit batch
 
@@ -2512,8 +2523,11 @@ service restart with the table present and the reload refused or not
     active) until a commit succeeds
 helper schema upgrade → table rebuilt from the saved ruleset
 kernel error during commit
-batch refused by the kernel → APPLY_FAILED with its errno, table unchanged,
-    no re-apply follows
+batch refused by the kernel over a committed table → APPLY_FAILED with its
+    errno, table and target unchanged; a later check finds no difference
+    and no re-apply follows
+no table at startup and no target, then another tool creates the table
+    with non-zero flags → drift_detected 0, protected 0, nothing applied
 startup probe refused → the helper does not start (Tier 1, fake kernel)
 startup probe → its batch holds every plan expression in every form
     (§25 Kernel features; Tier 1)
@@ -2524,8 +2538,11 @@ a set in inet surma whose name is not valid UTF-8 → the table is read,
 table deleted, or made dormant, and the re-apply refused → GET_STATUS
     reports protected 0 until a batch succeeds or a read finds the table
     in place
-worst-case batch at the configured limits → commit time and the unit's
-    memory measured (§40, §41)
+worst-case batch at the configured limits → commit time, the unit's
+    memory and the host's kernel memory measured, with the helper's event
+    socket open (§40, §41)
+send buffer that cannot carry the largest batch → initialization fails;
+    a datagram of exactly the requested size is accepted (§27)
 table made dormant, or a base chain's policy changed, by another tool →
     drift detected and the target re-applied
 event socket overflow → the table is read and compared
@@ -2561,8 +2578,8 @@ The controller-side test entries (recompile, alert, attribution, resend limits, 
 ### Test harness
 
 * The nftables backend is tested in three tiers (ADR 0002). Tier 1 runs everywhere with `cargo test`, without privileges: the translation (§25) checked against expected plans written from this spec for the shared ruleset vectors, the marker grammar, the classification of batch replies and events on hand-built netlink messages, and the backend's state (target, failsafe marker, status, readiness, drift, rate limit, fatal outcomes) against a fake kernel. Tier 2 needs Linux and runs the real sockets and kernel; its tests are marked ignored so that a plain `cargo test` skips them. Tier 3 (packet paths across two namespaces, and the boot tests below on the baseline kernels) belongs to later units.
-* Tier 2 runs in an unprivileged user and network namespace (`unshare -Urn`). This gives `CAP_NET_ADMIN` over a private network namespace with its own nf_tables state, so the tests themselves run without root. It requires CI hosts that allow unprivileged user namespaces; Ubuntu 24.04 restricts them by default, so the CI job uses `sudo` only to lift the restriction (`kernel.apparmor_restrict_unprivileged_userns=0`), load the nf_tables modules and install the `nftables` package below, and then runs the tests without root inside `unshare -Urn` (ADR 0002 D2, accepted by the user on 2026-12-13). Inside a user namespace `SO_SNDBUFFORCE` is refused, so the worst-case batch cannot be sent there without a further change; ADR 0002 N1 puts the choice to the user.
-* Golden tests compare `nft list table inet surma`, printed by the `nft` of the Ubuntu `nftables` package that CI installs at an exact version for tests only, with the expected listing in `testdata/nftables/` for each reference ruleset (ADR 0002 D3, accepted by the user on 2026-12-13). The exact version has not been chosen; it must be told to the user before it is added. The expected listing is written from this spec. If it and the helper's output disagree, the disagreement is resolved in the spec; neither side is edited to match the other.
+* Tier 2 runs in a private network namespace with its own nf_tables state. `sudo unshare -n` creates the namespace, and the tests run in it as a non-root user whose only capability is an ambient `CAP_NET_ADMIN` in the initial user namespace, given by `setpriv` (ADR 0002 N1, option b, chosen by the user on 2026-12-13; it replaces `unshare -Urn`). This is the helper's own privilege state (§13) as far as these tests need it, so `SO_SNDBUFFORCE` works as in production. The command and its preconditions are in `docs/development.md` (Tier 2 tests). The same command runs in CI and in a virtual machine on a developer's machine. Every Tier 2 test first checks that `lo` is the only network interface it sees and otherwise refuses to run, because the tests flush the nftables ruleset.
+* Golden tests compare `nft list table inet surma`, printed by the `nft` of the Ubuntu `nftables` package that CI installs at an exact version for tests only, with the expected listing in `testdata/nftables/` for each reference ruleset (ADR 0002 D3, accepted by the user on 2026-12-13). The user approved these versions on 2026-12-13: `nftables` and `libnftables1` 1.0.9-1ubuntu0.2, `libnftnl11` 1.2.6-2build1. The expected listing is written from this spec. If it and the helper's output disagree, the disagreement is resolved in the spec; neither side is edited to match the other. The first run (2026-12-13) found one such disagreement, the burst of a `limit`, and §25 (Translation) now settles it: the rules were right and the expected listing was wrong (ADR 0002, T1).
 * cargo-fuzz targets cover the IPC parser, the record decoders and the Network Agent's handling of controller messages.
 * The Go controller and the Rust agent share test vectors for the canonical encoding and signatures (§19, §20).
 
@@ -2721,7 +2738,9 @@ bitflags       2.13.2   transitive, through rustix
 linux-raw-sys  0.12.1   transitive, through rustix
 ```
 
-Each is pinned to that exact version with its checksum in `Cargo.lock`; ADR 0002 records the checksums. Any other crate, version or feature for this purpose needs a new decision by the user.
+Each is pinned to that exact version with its checksum in `Cargo.lock`; ADR 0002 records the checksums. `Cargo.lock` also holds `errno` 0.3.15, `windows-sys` 0.61.2 and `windows-link` 0.2.1, because Cargo locks the dependencies of every platform; the user approved these entries on 2026-12-13 (ADR 0002 N2). They are not built for the two targets Surma ships (x86_64 and aarch64 Linux). Any other crate, version or feature for this purpose needs a new decision by the user.
+
+`cargo-deny` checks only those two targets, so it does not check these three entries. A build for another target, under Miri, or with `--cfg=rustix_use_libc` would compile `errno` unchecked. Surma SHALL NOT ship such a build, and a change that introduces one, for tests included, SHALL first extend the targets or the check in `agent/deny.toml`.
 
 Options rejected (ADR 0002 gives the details): `nftnl` 0.9.4 over the C libraries libnftnl and libmnl (C code in the privileged process, pinned only by the distribution, and not buildable on a host without them); `nix` 0.31.4 (the same role as rustix through libc, with more crates); `libc` alone (our own `unsafe` FFI, needing an exception to `unsafe_code = "forbid"`).
 

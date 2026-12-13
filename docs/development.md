@@ -64,6 +64,145 @@ Fuzz the Go ruleset decoder:
 go test ./internal/ruleset -run '^$' -fuzz FuzzDecode -fuzztime 5m
 ```
 
+## Tier 2 tests (real kernel)
+
+The Firewall Helper's netlink code is tested against a real Linux kernel
+(`docs/linux-agent-security-spec.md` §44, ADR 0002 section 10). These tests
+are marked ignored, so a plain `cargo test` skips them. Run them before
+opening a pull request that touches `agent/`. On macOS that takes a virtual
+machine.
+
+### Check the Linux-only code on macOS
+
+`surma-nlsock` is empty on macOS, so check it for the Linux targets. This
+needs no linker and no virtual machine:
+
+```bash
+rustup target add --toolchain 1.98.1 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+```
+
+```bash
+cd agent && cargo clippy --locked --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
+```
+
+### The virtual machine
+
+The user approved this setup on 2026-12-13. The virtual machine is a Lima
+instance named `surma-test`, running the Ubuntu 24.04 cloud image of
+2026-10-17 for arm64. The image's SHA-256 below matches the published
+`SHA256SUMS`; the signature of that file was not verified.
+
+1. Save this as a file outside the repository, with the path of your
+   checkout filled in:
+
+   ```yaml
+   vmType: vz
+   cpus: 4
+   memory: 6GiB
+   disk: 30GiB
+   images:
+     - location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
+       arch: aarch64
+       digest: "sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+   mounts:
+     - location: "/path/to/Surma"
+       writable: false
+   containerd:
+     system: false
+     user: false
+   ssh:
+     loadDotSSHPubKeys: false
+     forwardAgent: false
+   portForwards:
+     - guestIP: "0.0.0.0"
+       guestPortRange: [1, 65535]
+       proto: any
+       ignore: true
+   ```
+
+2. Create it and open a shell in it:
+
+   ```bash
+   limactl start --name=surma-test /path/to/surma-test.yaml
+   ```
+
+   ```bash
+   limactl shell surma-test
+   ```
+
+3. In the virtual machine, install the packages from Ubuntu's archive
+   snapshot of 2026-12-06, so that the versions cannot drift:
+
+   ```bash
+   sudo apt update --snapshot 20261206T000000Z
+   ```
+
+   ```bash
+   sudo apt install --no-install-recommends --snapshot 20261206T000000Z \
+     gcc gcc-13=13.3.0-6ubuntu2~24.04.1 libc6-dev=2.39-0ubuntu8.12 \
+     binutils=2.42-4ubuntu2.11 nftables=1.0.9-1ubuntu0.2 \
+     libnftables1=1.0.9-1ubuntu0.2 libnftnl11=1.2.6-2build1
+   ```
+
+4. Install rustup 1.29.3 and the pinned toolchain:
+
+   ```bash
+   curl -fsSL --proto '=https' --tlsv1.2 -o rustup-init \
+     https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init
+   echo "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282  rustup-init" | sha256sum --check --strict
+   chmod +x rustup-init
+   ./rustup-init -y --default-toolchain none --profile minimal
+   . "$HOME/.cargo/env"
+   rustup set auto-self-update disable
+   rustup toolchain install 1.98.1 --profile minimal
+   ```
+
+### Run the tests
+
+Run these in the virtual machine, in `agent/` of the mounted checkout. The
+mount is read-only, so the build output goes elsewhere. Build first, because
+the test namespace has no network:
+
+```bash
+export CARGO_TARGET_DIR="$HOME/surma-target"
+```
+
+```bash
+cargo test --locked --no-run -p surma-nlsock
+```
+
+```bash
+sudo unshare -n -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+  --inh-caps=+net_admin --ambient-caps=+net_admin -- \
+  env "PATH=$PATH" "HOME=$HOME" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+  cargo test --locked --offline -p surma-nlsock -- --include-ignored \
+  --skip the_worst_case_batch_is_accepted_by_the_kernel
+```
+
+`unshare -n` creates a private network namespace as root. `setpriv` then
+runs the tests as your own user with one capability, `CAP_NET_ADMIN`, which
+is close to how the Firewall Helper itself runs.
+
+Keep the `--skip`. The test it leaves out applies a ruleset at the default
+limits, which exhausts the virtual machine's memory and stops it responding
+(spec §40; ADR 0002, T2). It can run again once the limits have been decided
+(ADR 0002, T3).
+
+### What the tests need from the host
+
+- **Only `lo` in a new network namespace.** Every test refuses to run if it
+  sees another interface, because the tests flush the nftables ruleset. If a
+  tunnel module (`ipip`, `sit`, `ip_gre`, `ip6_tunnel`) is loaded on the host,
+  the kernel adds a fallback device to each new namespace, and every test
+  fails. Do not weaken the check; fix the host.
+- **The nf_tables modules, and `nf_log_syslog`.** The helper's startup probe
+  uses `log`, which needs a log backend. In the virtual machine the kernel
+  loaded all of them itself. If one is missing, the probe is refused and most
+  tests fail.
+- **The default `net.core.rmem_default`** (212992). The event overflow test
+  has to fill a socket's receive buffer. With a much larger default it fails
+  at its own precondition, "the event socket overflowed".
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull
@@ -75,7 +214,15 @@ request, in two jobs:
   `govulncheck`.
 - **Rust:** formatting, clippy with warnings as errors, tests (including the
   shared vectors), and `cargo-deny` (RustSec advisories, licenses, duplicate
-  versions, crates.io only; policy in `agent/deny.toml`).
+  versions, crates.io only; policy in `agent/deny.toml`). `cargo-deny` checks
+  the two Linux targets Surma ships, so it skips `errno`, `windows-sys` and
+  `windows-link`, which are only in `Cargo.lock` for other platforms. Before
+  adding a build that compiles them (another target, Miri, or
+  `--cfg=rustix_use_libc`), extend that check (spec §49).
+
+The Tier 2 tests do not run in CI yet. Their job will use the command above,
+with the `nftables`, `libnftables1` and `libnftnl11` versions above installed
+from the Ubuntu archive.
 
 Supply-chain rules for the workflow:
 

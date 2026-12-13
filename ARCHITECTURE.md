@@ -1838,7 +1838,7 @@ in the kernel all the same.
             ip saddr @m_load_balancers_v4 tcp dport 8443 counter accept comment "app-https-lb 0d9e3b7a61c24f85"
             udp dport 60000-61000 counter accept comment "mosh 5a4b3c2d1e0f9a8b"
             ip6 saddr 2001:db8:46::/48 icmpv6 type echo-request counter accept comment "ping6 7e21c4f9a0b3d6e8"
-            tcp dport 23 limit rate 5/minute log prefix "SURMA-TEAM-3b6f8d2e1c0a9475 " comment "telnet 3b6f8d2e1c0a9475"
+            tcp dport 23 limit rate 5/minute burst 5 packets log prefix "SURMA-TEAM-3b6f8d2e1c0a9475 " comment "telnet 3b6f8d2e1c0a9475"
             tcp dport 23 counter drop comment "telnet 3b6f8d2e1c0a9475"
         }
         chain team_out {
@@ -1883,7 +1883,7 @@ in the kernel all the same.
             icmpv6 type { destination-unreachable, packet-too-big,
                           time-exceeded, parameter-problem,
                           echo-request } accept
-            limit rate 5/minute log prefix "SURMA-DENIED " drop
+            limit rate 5/minute burst 5 packets log prefix "SURMA-DENIED " drop
             # anything not logged is dropped by the chain policy
         }
 

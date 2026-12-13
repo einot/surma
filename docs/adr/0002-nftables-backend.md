@@ -11,8 +11,13 @@
   review. Revised on 2026-12-13 after the review and security audits of
   the first implementation: "Revisions after review" (R1-R9, I1-I6).
   Revised again on 2026-12-13 while preparing `surma-nlsock` and the
-  Tier 2 tests: "Revisions for `surma-nlsock`" (N1-N7); N1, N2 and N3
-  each leave a question for the user.
+  Tier 2 tests: "Revisions for `surma-nlsock`" (N1-N7). The user decided
+  N1 (option b), N2 (approved) and the versions for D3 on 2026-12-13; N3
+  is deferred to the unit that needs it. Revised again on 2026-12-13 after
+  the first run on a real kernel: "Revisions after the first kernel run"
+  (T1-T8, with the measurements of T4 added the same day). **T3 is open:
+  the user has to decide how to bound the kernel's cost of a batch before
+  the current limits can ship.**
 - Date: 2026-12-13
 - Scope: Milestone 1a, implementation step 3 of
   `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed
@@ -238,8 +243,8 @@ expression module, interval sets, userdata), so nothing changes and no
 event is raised. A refusal is a startup error.
 
 No nftables userspace is needed at runtime. `nft` 1.0 or later should list
-Surma's table (Ubuntu 22.04 ships 1.0.2), but this is untested; CI pins one
-version as its oracle (D3; the version is not yet chosen).
+Surma's table (Ubuntu 22.04 ships 1.0.2), but only 1.0.9 is tested: it is
+the version pinned as the test oracle (D3).
 
 ### 8. Drift detection in Milestone 1a (spec §42)
 
@@ -328,8 +333,8 @@ types of "Netlink encoding"; `generation`, `read_table` and
 `foreign_base_chains` of `NetlinkKernel` through a scripted fake `Socket`;
 the probe's coverage (R4).
 
-**Tier 2, Linux, in an unprivileged user and network namespace**: the real
-sockets and kernel. Apply the `reference` ruleset and compare
+**Tier 2, Linux, in a private network namespace, as a non-root user with
+only `CAP_NET_ADMIN`** (N1, option b): the real sockets and kernel. Apply the `reference` ruleset and compare
 `nft list table inet surma` with `testdata/nftables/reference.nft`; read
 the table back; a batch the kernel refuses (an encoded batch in which the
 test renames one expression, `counter` to `counteX`, sent on the real
@@ -337,8 +342,9 @@ socket) is classified as refused and leaves the table unchanged; the probe
 passes on the CI kernel; deletion or alteration by `nft` (including a
 dormant table and a changed policy) is detected and restored; the failsafe
 sequences of §44. A refused probe is a Tier 1 test with the fake kernel. These tests are `#[ignore]`d so that `cargo test`
-skips them, and a CI job runs them with `--include-ignored` inside
-`unshare -Urn` (D2; but see N1 for the send buffer).
+skips them, and a CI job (not written yet) and the developer's virtual
+machine run them with `--include-ignored` as N1 says
+(`docs/development.md`, Tier 2 tests).
 
 Added to Tier 2 on 2026-12-13 (revision N6), from the security audits:
 membership at the first and last address of a merged interval and just
@@ -406,7 +412,7 @@ for at least a week):
     features = ["net"] }` in `[workspace.dependencies]`, a Linux-only
     dependency of `surma-nlsock`; the three checksums in `Cargo.lock`.
     (Corrected 2026-12-13 by N2: the lock file records six new entries,
-    three of them for other platforms only.)
+    three of them for other platforms only, which the user approved.)
   - Consequences: our code stays free of `unsafe` and of C; the
     nf_tables encoding is ours to get right (mitigated by the kernel's own
     validation, the probe, Tier 2 and the `nft` oracle); and rustix becomes
@@ -474,14 +480,19 @@ change but tests a root process. Recommendation: the sysctl and `unshare
 -Urn`, which keeps the tests in the helper's real privilege model.
 (Found after the decision, 2026-12-13: inside a user namespace the
 helper's forced send buffer is refused, so `unshare -Urn` is not the
-helper's real privilege model in that respect; see N1, which puts a
-question to the user.)
+helper's real privilege model in that respect; see N1.)
+
+*Changed by the user on 2026-12-13 (N1, option b):* the job creates the
+namespace with `sudo unshare -n` and runs the tests as a non-root user with
+only an ambient `CAP_NET_ADMIN`, instead of `unshare -Urn`. The AppArmor
+sysctl is therefore no longer needed.
 
 **D3. `nft` in CI as a test oracle.** *Accepted by the user on
 2026-12-13:* CI may install the Ubuntu `nftables` package at an exact
-version, for tests only. **Condition:** the exact version has not been
-chosen, and it must be told to the user before it is added to CI. The
-analysis follows. Tier 2 compares
+version, for tests only, on the condition that the user is told the
+version first. *Versions decided by the user on 2026-12-13:*
+`nftables=1.0.9-1ubuntu0.2`, `libnftables1=1.0.9-1ubuntu0.2`,
+`libnftnl11=1.2.6-2build1`. The analysis follows. Tier 2 compares
 `nft list table inet surma` with a listing written by hand from the spec,
 which catches encoder errors that our own decoder would share. It needs the
 `nftables` package from the Ubuntu archive, installed in CI at an exact
@@ -569,7 +580,11 @@ where an implementer and a test author find it. None needs a change to
   and the largest host (16 addresses, 2 ports, 64 failsafe prefixes),
   `max_batch_len` is 53,402,244 bytes. Recorded in spec §25 The batch and
   §40, where `MemoryMax=` is decided, and tied to §27's forced send buffer.
-  Decision: the current limits are accepted for Milestone 1a; `MemoryMax=`
+  **Withdrawn in part on 2026-12-13, by the architect's own decision: the
+  acceptance of the limits below, which was also the architect's, looked
+  only at the size of the batch, not at what the kernel builds from it. The
+  user has not ruled on the withdrawal; what replaces the limits is the
+  user's decision (T3).** Original decision: the current limits are accepted for Milestone 1a; `MemoryMax=`
   is set only from the §44 resource measurement at the configured limits,
   never below it. Why: the figure is an upper bound dominated (about 90%)
   by every record being a `LOG_DROP` over all 256 ICMP types, the
@@ -638,11 +653,12 @@ reviewed and **accepted** (none rejected):
 ## Revisions for `surma-nlsock` (2026-12-13)
 
 Found by the architect while preparing `surma-nlsock` and the Tier 2
-tests, from the kernel and rustix sources (Sources). N1, N2 and N3 are
-questions for the user; the rest are decided here and open to review.
+tests, from the kernel and rustix sources (Sources). N1 and N2 were
+questions for the user and are decided; N3 is deferred; the rest are
+decided here and open to review.
 
-- **N1. The forced send buffer is not available inside `unshare -Urn`
-  (question for the user).** `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` check
+- **N1. The forced send buffer is not available inside `unshare -Urn`.**
+  *Decided by the user on 2026-12-13: option (b).* `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` check
   `capable(CAP_NET_ADMIN)`, which is the capability in the *initial* user
   namespace (Linux v5.15 `net/core/sock.c`, `sock_setsockopt`), while
   nf_tables and netlink check `ns_capable()` against the network
@@ -652,8 +668,8 @@ questions for the user; the rest are decided here and open to review.
   at `net.core.wmem_max` (212,992 bytes by default, a host-wide sysctl), far
   below the 53,402,244-byte worst case. Decided here: the socket layer
   falls back to `SO_SNDBUF` only on `EPERM` and verifies the size it got
-  (N4), so it is correct in either environment and fails closed. Not
-  decided, for the user: how Tier 2 gets a large enough buffer. (a) Keep
+  (N4), so it is correct in either environment and fails closed. The
+  question put to the user was how Tier 2 gets a large enough buffer. (a) Keep
   D2 and let the CI job also run `sudo sysctl -w
   net.core.wmem_max=67108864` (a fourth use of `sudo`, which D2 does not
   cover); the tests then exercise the fallback, never the forced path.
@@ -670,9 +686,13 @@ questions for the user; the rest are decided here and open to review.
   smallest bound (assumption I2's floor, about 0.4 MB by the architect's
   estimate) is close to what plain `SO_SNDBUF` gives under the default
   `wmem_max` (425,952 usable bytes), so under D2 as accepted, without (a),
-  the Tier 2 job cannot be relied on.
-- **N2. `Cargo.lock` gains six entries, not three (question for the
-  user).** Cargo resolves target-specific dependencies "as-if all
+  the Tier 2 job cannot be relied on. The first run used option (b) and
+  confirmed that `setpriv` is present on Ubuntu 24.04 and that the forced
+  buffer works there. A consequence: no test reaches the `SO_SNDBUF`
+  fallback of N4, because `SO_SNDBUFFORCE` no longer fails with `EPERM`.
+- **N2. `Cargo.lock` gains six entries, not three.** *Approved by the user
+  on 2026-12-13: `errno` 0.3.15, `windows-sys` 0.61.2 and `windows-link`
+  0.2.1.* Cargo resolves target-specific dependencies "as-if all
   platforms are enabled" (Cargo reference, Resolver, Sources), so the lock
   file records rustix's dependencies for every platform, although none of
   the extra ones is built for Linux on x86_64 or aarch64 (rustix's
@@ -690,11 +710,13 @@ questions for the user; the rest are decided here and open to review.
   all `MIT OR Apache-2.0`, besides the three approved crates. They depend
   on nothing but each other and `libc`, which is already in the lock file
   (0.2.189 satisfies both requirements on it). `cargo deny` checks
-  only the Linux targets of `deny.toml` and does not see them. They need
-  the user's decision before the coder adds rustix: D1's decision named
-  three crates, and `CLAUDE.md` lets no agent add a dependency the user has
-  not approved. There is no alternative short of patching the
-  dependency graph, which would be worse.
+  only the Linux targets of `deny.toml` and does not see them (T6). They
+  needed the user's decision because D1's decision named three crates.
+  There is no alternative short of patching the dependency graph, which
+  would be worse. Checked by the session on 2026-12-13: the downloaded
+  archives of rustix, bitflags and linux-raw-sys match their checksums in
+  `Cargo.lock` and their unpacked sources, and only rustix's `net` feature
+  is on. Not done: comparing the archives with the upstream git tags.
 - **N3. `std::os::fd::AsFd` cannot be implemented with the approved
   features (question for the user, deferred).** With `default-features =
   false` rustix is `no_std` and uses its own copies of `OwnedFd`,
@@ -728,7 +750,12 @@ questions for the user; the rest are decided here and open to review.
   continues, but one call discards at most 64 such datagrams: after the
   64th it returns `Recv::WouldBlock` without receiving again. Otherwise a
   process with `CAP_NET_ADMIN` could keep the single-threaded helper in one
-  call indefinitely. On the event socket the rest stays queued and is read
+  call indefinitely. The bound is a number of datagrams, not a time: with
+  `wait` set, each receive may block for up to the 2-second timeout, so a
+  sender that spaces its datagrams just under 2 seconds apart can hold one
+  call for about 128 seconds. That is accepted: the sender needs
+  `CAP_NET_ADMIN`, and the missed heartbeats then restart the unit (§41)
+  while the rules stay in the kernel. On the event socket the rest stays queued and is read
   on the next pass; on the command socket a missing reply then makes the
   read failed or the batch ambiguous, which ends the helper (§35) and
   restarts the unit. Only a process with `CAP_NET_ADMIN` in the helper's
@@ -743,6 +770,177 @@ questions for the user; the rest are decided here and open to review.
   Sources): they return it whenever the address length is not 0, and
   `netlink_recvmsg()` always writes a `sockaddr_nl` with the sender's port
   ID.
+
+## Revisions after the first kernel run (2026-12-13)
+
+The session ran the Tier 2 tests for the first time on Ubuntu 24.04
+(Linux 6.8.0-147, arm64, 6 GiB of memory, nft 1.0.9) with the harness of N1
+option (b). `sockets` passed 11 of 11, `apply` 8 of 10, `failsafe` 4 of 6
+and `self_heal` 0 of 9. Every one of these failures was the listing
+comparison of T1, and the assertions after it have not run yet. The
+worst-case test of `limits` did not finish (T2). T3 is a question for the
+user; the rest are decided here and open to review.
+
+- **T1. The expected listing was wrong about the burst.** `nft` 1.0.9
+  prints `limit rate 5/minute burst 5 packets`; the listing in
+  `testdata/nftables/reference.nft` had `limit rate 5/minute`. The rules
+  are right: assumption 8 and "Netlink encoding" fix the burst at 5 and
+  the helper sends it. The kernel would also store 5 for an absent or zero
+  burst (Linux v5.15 and v6.8 `nft_limit.c`), so no other encoding of the
+  same rule would be listed differently. The listing was a prediction of
+  how `nft` prints, and the prediction was wrong. Decision: both `limit`
+  lines of `reference.nft` gain ` burst 5 packets`; spec §25 states the
+  burst; ARCHITECTURE.md §13.1 shows it. No code changes.
+- **T2. Why the worst-case batch exhausts the host.** Both of the
+  session's hypotheses are right: both mechanisms are in the source of
+  Linux v6.8 and of the v5.15 baseline (Sources), and T4 measured each of
+  them on 6.8. They act one after the other.
+  1. *Time, while the batch is processed.* The kernel queues one
+     transaction per rule, set and set element. When a rule binds an
+     anonymous set, `__nft_set_trans_bind` (v5.15: `nft_set_trans_bind`)
+     walks the whole queue and never stops early. `nft_set_lookup_byid`
+     walks it again to find the set, because the name `__set%d` matches
+     nothing. The time therefore grows with the number of rules that have
+     an anonymous set times the length of the queue. Named sets cost
+     neither walk: they are found by name, and binding returns at once.
+  2. *Memory, at commit.* If any socket in the network namespace listens
+     to `NFNLGRP_NFTABLES`, the kernel allocates one notification for every
+     transaction, set elements included. It merges and sends them only
+     after the last one has been allocated. Each is
+     `nlmsg_new(NLMSG_GOODSIZE)`, which with 4 KiB pages is slightly more
+     than one page and so takes an 8 KiB block. The helper's own event
+     socket is always such a listener.
+
+  The test batch has 8192 rules, each with an anonymous set of 256 types,
+  and 65536 intervals of two elements each: about 2.25 million
+  transactions. At the 8 KiB for each object that T4 measured, that is
+  about 17 GiB of notifications, and 65536 intervals without any ICMP type
+  list are about 1 GiB. Both are calculations.
+
+  What supports this for the failed run itself: the one stack sample is in
+  the first walk; slab memory grew roughly with the square root of time,
+  as a quadratic cost predicts; and the out-of-memory report names an
+  order-1 allocation with the flags that `kmalloc_reserve()` adds for a
+  socket buffer, which is what this notification asks for. What is
+  inferred, not observed: that the batch had reached its commit when
+  memory ran out. The times of T4 scale to 3.5 to 5 minutes for the walks
+  of this batch, and memory ran out after about 3, so the estimate neither
+  proves nor excludes it.
+
+  In production, as far as the source and the failed run show. These buffers and the transactions are plain `GFP_KERNEL`
+  allocations, not charged to a memory cgroup (on v5.15 neither are the
+  rules, sets and elements), which is why `MemoryMax=` did not contain
+  them. The out-of-memory killer can therefore hit any process on the
+  host. The batch also holds the nf_tables commit lock throughout, so other
+  firewall tools wait, and the helper misses its heartbeat (§41). Nothing
+  fails open in the kernel: the old rules stay until the commit. But the
+  host may stop responding or lose other processes. Since the rules come
+  from the controller's signed rulesets, this needs no attacker on the
+  host, only a large or badly chosen policy.
+- **T3. How to bound this (question for the user).** Counting 8 KiB for
+  each object created or deleted:
+
+  | Option | Effect | Cost |
+  |---|---|---|
+  | A. The event socket leaves the nf_tables group just before each batch and rejoins right after it, then the helper reads the whole table | Removes the memory cost of T2, unless another program on the host listens (for example `nft monitor`) | Still one atomic batch. Changes by others during the batch raise no event, so the read after rejoining is mandatory, not optional. If rejoining fails the helper must exit (§35). `bind()` joins the helper's seccomp allowlist |
+  | B. ICMP type lists become constant named sets, one per distinct list, shared by the rules that use it, with names the ruleset format cannot produce (an upper-case letter) | Removes the quadratic time for the rules of a ruleset; only the four fixed rules keep anonymous sets. Halves the elements of a `LOG_DROP` pair | Still one atomic batch, no format change. Changes the translation (§25), the drift counts and the probe. Does not bound the worst case: 4096 different lists are still 1 million elements |
+  | C. Lower limits, with a new limit on the total number of ICMP types in lists | The only option that bounds the worst case on every host | Still one atomic batch. A ruleset over the limit is refused whole and the old one stays. Format change: Go, Rust, the vectors and the limits the agent reports. Larger policies do not compile |
+  | D. The helper refuses a batch with more than a fixed number of objects (`EMSGSIZE`) | Bounds the worst case without a format change | Fail-closed, the old rules stay. But the controller learns of it only from a refused commit, for a ruleset it thought valid |
+  | E. Build the new table in several batches and switch to it in a last small one | Bounds memory per batch at any size | Only the switch is atomic. A crash leaves parts to clean up, and the marker, the drift check and the failsafe all need a new design. Not for Milestone 1a |
+
+  Recommendation: A, B and C together. C is what makes the bound hold on
+  every host; A makes the usual cost small; B makes the time linear. As
+  figures for C: `MAX_SET_ELEMENTS` 16384 and at most 4096 ICMP types in
+  lists in one ruleset, with `MAX_SETS` 1024 and `MAX_RULES` 4096
+  unchanged. Rechecked against T4 on 2026-12-13: the figures stay, the
+  memory estimate rises from 0.5 to about 0.6 GiB. With B, a ruleset at
+  those limits that replaces another one at them has about 60,000 objects,
+  and T4 measured up to 9.9 KiB of peak use for each object, everything
+  included. That peak occurs only if another program listens; with A and
+  no other listener the estimate is about 0.1 GiB. Without A the helper
+  itself listens, so the higher figure is the normal one. Without B, the
+  times of T4 scale to about 5 s for the same ruleset, the example
+  `HEARTBEAT_TIMEOUT` of §41; with B they stay well under 1 s. These are
+  estimates for a shape that was not measured: T4 loaded about 41,000
+  objects, with simpler rules and over no old table. The worst case at the
+  adopted limits has to be measured through the helper before a release
+  (spec §44). Not recommended: leaving the limits as they are.
+- **T4. The measurements.** Taken by the session on 2026-12-13 on Ubuntu
+  24.04, Linux 6.8.0-147, arm64, 4 CPUs, 6 GiB, with `nft -f` as root in a
+  private network namespace. Intervals are single, non-adjacent addresses
+  (two elements each); rules match two ICMPv6 types; the listener is `nft
+  monitor`. Both predictions made from T2 beforehand held: about 780 MiB
+  more with the listener at 50,000 intervals, and four times the time for
+  twice the rules with anonymous sets.
+
+  | Load, no listener | Anonymous set per rule | One shared named set |
+  |---|---|---|
+  | 2000 rules | 0.180 s | 0.012 s |
+  | 4000 rules | 0.795 s | 0.018 s |
+  | 8000 rules | 3.784 s | 0.034 s |
+  | 50,000 intervals and 4000 rules | 9.524 s | 0.067 s |
+  | 50,000 intervals, no rules | 0.053 s | |
+
+  (System time.)
+
+  | Load | Largest drop in available memory, no listener | With a listener |
+  |---|---|---|
+  | 50,000 intervals | 66 MiB (one run, sampled every 0.05 s) | 852, 852, 845 MiB |
+  | 16,384 intervals and 8192 rules, named set | 88, 37, 49 MiB | 389, 396, 388 MiB |
+
+  All runs but the one marked were sampled without pause. The listener adds
+  about 8 KiB for each object in both loads. Not measured: the worst-case
+  batch with the listener removed, the helper's own batches, Linux 5.15,
+  and x86_64.
+- **T5. What Tier 2 needs from the host.** Written down in
+  `docs/development.md`: a new network namespace that contains only `lo`
+  (a loaded tunnel module adds fallback devices to it, and the guard then
+  refuses to run, which is the safe outcome), the nf_tables modules with a
+  log backend (`nf_log_syslog`) for the probe's `log`, and the default
+  `net.core.rmem_default` for the overflow test. In the virtual machine no
+  module had to be loaded by hand. Each missing precondition makes tests
+  fail, never pass.
+- **T6. `cargo-deny` and the three lock-only crates.** Its `targets` are
+  the two targets Surma ships, so it checks what is shipped and skips
+  `errno`, `windows-sys` and `windows-link`. `errno` would be compiled only
+  for another target, under Miri, or with `--cfg=rustix_use_libc`, and
+  Surma builds none of these. Decision: no change to `deny.toml` now; spec
+  §49 requires the check to be extended before such a build is added.
+  Rejected: checking every platform now, which would fail or need
+  exceptions for crates that are never compiled.
+- **T7. More Tier 2 tests.** Added: `FAILSAFE_ENTER` after a restart, then
+  the table deleted; `FAILSAFE_ENTER` over a schema-outdated table; a
+  commit the kernel refuses, through the backend; a refused re-apply; and
+  the two sides of N4 that the harness can reach (a size the kernel cannot
+  give fails with `ENOBUFS`, and a datagram of exactly the requested size
+  is accepted). Every refusal is the kernel's own, produced in two ways:
+  - *Over an intact committed table.* `NetlinkKernel` takes any `Socket`,
+    so the test wraps the real command socket in one that, when armed,
+    renames the first `counter` expression of the outgoing batch to
+    `counteX`. The kernel refuses the unknown expression with `ENOENT` (2),
+    which the first run observed for the same change, and aborts the batch.
+    An aborted batch raises no event, so a self-heal pass right after it
+    would read nothing and the check could not fail. The test therefore
+    adds and deletes an empty chain in `inet surma` first: the pass then
+    reads a table equal to the target. If the refused commit had changed
+    the target or the reference, the pass would re-apply or stop.
+  - *Over a table another socket owns* (`NFT_TABLE_F_OWNER`): the kernel
+    answers `EPERM`. Ownership cannot be added to an existing table, so
+    this cannot be used over Surma's intact table, only over an owned one
+    that replaces it or appears where there was none. The first version of
+    the test for "no re-apply follows" used only this, with no target, and
+    could not fail on that point.
+- **T8. Drift without a reference.** Spec §42 said that a helper which
+  found no table at startup reports no drift until it has a target, and
+  also that the table flags are "always" compared with 0. Decision: with
+  no table at startup and no target there is no comparison at all, so
+  `drift_detected` stays 0 even for a table with non-zero flags; the flags
+  rule applies wherever a comparison is made. Why: drift is a difference
+  from something known, and the fields that matter to the controller
+  already tell it (`protected` is 0, and `table_state` shows the table).
+  This is what assumption 18 says and what the code does
+  (`agent/crates/surma-nft/src/backend.rs`, `service`), so no code
+  changes.
 
 ## Assumptions
 
@@ -909,9 +1107,10 @@ Each item is a value or rule chosen here, not fixed before by the spec,
 42. **`ENOBUFS` (105)** reports a send buffer smaller than required (N4).
     Any errno would do; this one names the cause.
 43. **At most 64 foreign datagrams are discarded per `recv`** (N5); the
-    call ends with `Recv::WouldBlock` right after the 64th. The number is a judgement
-    call: far above anything legitimate (no legitimate sender exists) and
-    small enough to bound one call.
+    call ends with `Recv::WouldBlock` right after the 64th. The number is a
+    judgement call: far above anything legitimate (no legitimate sender
+    exists) and small enough to bound one call. It bounds datagrams, not
+    time: a waiting call can last up to about 128 seconds (N5).
 44. **`recv` retries `EINTR`** itself; `send` does not, and returns
     `EINTR` like any other error (a refusal: a datagram that did not reach
     the kernel changed nothing). A short send, which netlink does not
@@ -930,6 +1129,14 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     which asks the kernel's set (its `get` operation) for the containing
     interval. It is not the packet path's `lookup` operation, so Tier 3
     repeats the check with packets.
+49. **Until T3 is decided, the worst-case test is skipped by name** in the
+    documented command, not changed or removed. Added 2026-12-13.
+50. **A build that compiles the lock-only crates first extends
+    `cargo-deny`** (T6, spec §49). The rule is the architect's; neither the
+    audit nor the user asked for it in this form.
+51. **The default limits are not shipped before T3 is decided** (spec §20,
+    §40). The rule is the architect's, from T2, T4 and §41; the user has
+    not ruled on it.
 
 ## Consequences
 
@@ -939,6 +1146,9 @@ Each item is a value or rule chosen here, not fixed before by the spec,
   table. New observations: it can create `inet surma` with the
   `NFT_TABLE_F_OWNER` flag (Linux 5.12 and later), after which Surma's
   batches are refused with `EPERM` (reported as `APPLY_FAILED` and drift);
+  a helper that starts while the table is owned has its probe refused and
+  does not start, so the unit keeps restarting until the owner's socket
+  closes, which deletes the table;
   and it can write a marker with a huge generation, which, while the helper
   has no target, makes every ruleset `bad_generation`. Neither is new in
   kind (§56: such a process can delete the table); both are recorded.
@@ -1559,6 +1769,45 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   all platforms are enabled"). The `nft(8)` manual page of Ubuntu 24.04,
   https://manpages.ubuntu.com/manpages/noble/en/man8/nft.8.html (`get
   element` returns the containing interval; `--stateless`).
+- Revisions T1-T8 (read 2026-12-13, through summarizing fetches that
+  quoted short excerpts, not the full text). Linux v5.15 and v6.8
+  `net/netfilter/nf_tables_api.c`
+  (https://raw.githubusercontent.com/torvalds/linux/v5.15/net/netfilter/nf_tables_api.c,
+  https://raw.githubusercontent.com/torvalds/linux/v6.8/net/netfilter/nf_tables_api.c):
+  the binding walk covers the whole commit list in both versions;
+  `nf_tables_bind_set` calls it; `nft_add_set_elem` allocates one
+  transaction per element; `nf_tables_commit` calls a notify function for
+  each NEWSETELEM, NEWSET, NEWRULE and DELRULE transaction, and
+  `nft_commit_notify` merges the queued messages after that loop, with no
+  cap; `nf_tables_setelem_notify` returns early only without a listener
+  and without `NLM_F_ECHO`, and otherwise calls
+  `nlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL)`; `nft_trans_alloc` uses
+  `GFP_KERNEL`; v6.8 uses `GFP_KERNEL_ACCOUNT` for rules and elements. In
+  both, `nft_set_lookup_byid` walks the commit list and is the fallback
+  after the name. For v5.15 only: `nft_expr_type_get` ends in `ENOENT` for
+  an expression no module provides; `nft_flush_table` queues one deletion per rule
+  and per set, none per element; `nft_table_lookup` returns `EPERM` for a
+  table owned by another port; the owner flag cannot be added to an
+  existing table; `nft_flush` skips tables owned by another port; an owned
+  table is released when its owner's socket closes. Linux v6.8
+  `include/linux/netlink.h` (`NLMSG_GOODSIZE` is
+  `SKB_WITH_OVERHEAD(PAGE_SIZE)` below 8 KiB pages),
+  `include/net/netlink.h` (`nlmsg_new` adds the message header),
+  `include/linux/skbuff.h` and `net/core/skbuff.c` (`kmalloc_reserve` adds
+  the overhead back, rounds up and sets `__GFP_NOMEMALLOC |
+  __GFP_NOWARN`): the 8 KiB figure follows from these, and T4 measured it.
+  Linux v5.15 `include/linux/netlink.h` (the same `NLMSG_GOODSIZE`) and
+  `net/core/skbuff.c` (`__alloc_skb` adds the overhead, `kmalloc_reserve`
+  sets the same flags). Linux v5.15 and
+  v6.8 `net/netfilter/nft_limit.c`: a packet limit with burst 0 becomes 5,
+  and the dump always carries the burst. Linux v5.15
+  `net/netlink/af_netlink.c`: a second `bind()` with the socket's own port
+  ID and no groups leaves the group (T3 A); `netlink_rcv_skb` skips types
+  below `NLMSG_MIN_TYPE`. Linux v5.15 `net/core/sock.c`: the forced send
+  buffer is capped at `INT_MAX / 2` before it is doubled. rustix 1.1.6
+  `src/backend/linux_raw/net/sockopt.rs`: the size is converted to `c_int`.
+  Lima's `templates/default.yaml` and https://snapshot.ubuntu.com/ for the
+  keys and options used in `docs/development.md`.
 - Ubuntu's restriction of unprivileged user namespaces, secondhand:
   https://github.com/actions/runner-images/issues/10443 and
   https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007
@@ -1577,11 +1826,19 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   unprivileged user namespace.
 - The nft datatype numbers for `icmp_type`/`icmpv6_type` set keys and the
   128-byte comment limit of `nft` (libnftnl `NFTNL_UDATA_COMMENT_MAXLEN`).
-- That `setpriv` is installed on the `ubuntu-24.04` runner (N1, option b),
-  and the runner's `net.core.wmem_max` (N1, option a).
-- How `nft` 1.0.9 prints an interval that is a prefix, a `reject` with
-  ICMPx port-unreachable, and the order of sets and chains in a listing;
-  the first Tier 2 run settles it (§44 Test harness).
+- That GitHub's `ubuntu-24.04` runner meets the preconditions of T5 and
+  has `setpriv` (N1, option b; the Ubuntu 24.04 cloud image has it).
+- The source of `nft` 1.0.9's listing of a `limit` (T1): neither
+  netfilter.org nor the Debian source site served it. The evidence is the
+  listing it printed.
+- That the out-of-memory failure of T2 happened during the commit; the
+  calculated figures of T2 and T3; any measurement on Linux 5.15 or on
+  x86_64; the size of one notification on v5.15 (`include/net/netlink.h`
+  and `include/linux/skbuff.h` could not be fetched at that version; what
+  was read there, `NLMSG_GOODSIZE` and `__alloc_skb()`, matches v6.8); and
+  whether kernels after 6.8 behave differently.
+- RHEL 9's kernel for T2 and T3. Red Hat backports nf_tables changes, so
+  upstream v5.14 or v5.15 does not settle it.
 - The `netlink_ack()` of RHEL 9's kernel (upstream v5.14 was checked).
 - The amount of `unsafe` code in every crate under D1; audits (for
   example cargo-vet records) for rustix; the current RustSec status of the
