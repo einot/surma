@@ -177,6 +177,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "surma-nft"
+version = "0.1.0"
+dependencies = [
+ "surma-ipc",
+]
+
+[[package]]
 name = "surma-ruleset"
 version = "0.1.0"
 dependencies = [
