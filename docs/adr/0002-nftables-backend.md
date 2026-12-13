@@ -10,6 +10,9 @@
   it is added. The rest of the design is the architect's proposal, open to
   review. Revised on 2026-12-13 after the review and security audits of
   the first implementation: "Revisions after review" (R1-R9, I1-I6).
+  Revised again on 2026-12-13 while preparing `surma-nlsock` and the
+  Tier 2 tests: "Revisions for `surma-nlsock`" (N1-N7); N1, N2 and N3
+  each leave a question for the user.
 - Date: 2026-12-13
 - Scope: Milestone 1a, implementation step 3 of
   `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed
@@ -196,8 +199,10 @@ fate restarts the unit, whose new helper reads the table as it really is
 (§42 Startup). The kernel's rules are never touched on the way out.
 
 A batch longer than the bound computed from the limits at initialization
-is refused with `EMSGSIZE` before it is sent; the send buffer is sized to
-that bound, so the kernel would refuse it the same way. The backend itself
+is refused with `EMSGSIZE` before it is sent; the send buffer is sized so
+that the kernel accepts every batch up to that bound (revision N4; the
+kernel doubles the requested size, so it would accept somewhat more, and
+the helper's own check is the one that refuses). The backend itself
 never passes an incomplete `Plan` to the `Kernel` (revision R8): it
 refuses it with `EMSGSIZE` without a kernel call.
 
@@ -333,11 +338,29 @@ passes on the CI kernel; deletion or alteration by `nft` (including a
 dormant table and a changed policy) is detected and restored; the failsafe
 sequences of §44. A refused probe is a Tier 1 test with the fake kernel. These tests are `#[ignore]`d so that `cargo test`
 skips them, and a CI job runs them with `--include-ignored` inside
-`unshare -Urn` (D2).
+`unshare -Urn` (D2; but see N1 for the send buffer).
+
+Added to Tier 2 on 2026-12-13 (revision N6), from the security audits:
+membership at the first and last address of a merged interval and just
+outside it, and of a prefix that ends at the family's last address,
+checked with `nft get element`, which asks the kernel's set for the
+interval containing a key (the closest check without a packet path); the
+startup probe leaving the ruleset and the nftables generation unchanged
+and raising no event; no drift, no re-apply and no pending deadline right
+after a commit; a datagram from a non-zero netlink port, unicast to either
+socket or multicast to the nf_tables group, never passed on; the
+worst-case batch at `DEFAULT_LIMITS` and the largest host accepted by the
+kernel; and many commits in a row, each `Ok`, which tests that every
+reply has arrived when `sendmsg()` returns (Not verified). The listing is
+compared as `nft --stateless list table inet surma`, so that counter
+values cannot make it differ.
 
 **Tier 3, later units**: packet-path tests across two namespaces (a
-platform DROP cuts an established connection; a team DROP does not), and
-boot tests in virtual machines on the baseline kernels (§44). CI's runner
+platform DROP cuts an established connection; a team DROP does not; every
+packet above a `LOG_DROP` rule's log rate is still dropped; packets at the
+first and last address of a merged interval match and those just outside
+do not), and boot tests in virtual machines on the baseline kernels
+(§44). CI's runner
 kernel is newer than the baseline, so the baseline is not covered by this
 unit.
 
@@ -382,6 +405,8 @@ for at least a week):
   - Pinned as `rustix = { version = "=1.1.6", default-features = false,
     features = ["net"] }` in `[workspace.dependencies]`, a Linux-only
     dependency of `surma-nlsock`; the three checksums in `Cargo.lock`.
+    (Corrected 2026-12-13 by N2: the lock file records six new entries,
+    three of them for other platforms only.)
   - Consequences: our code stays free of `unsafe` and of C; the
     nf_tables encoding is ours to get right (mitigated by the kernel's own
     validation, the probe, Tier 2 and the `nft` oracle); and rustix becomes
@@ -447,6 +472,10 @@ tests themselves then run without root. Alternative: run the tests as root
 in a fresh network namespace (`sudo unshare -n`), which needs no sysctl
 change but tests a root process. Recommendation: the sysctl and `unshare
 -Urn`, which keeps the tests in the helper's real privilege model.
+(Found after the decision, 2026-12-13: inside a user namespace the
+helper's forced send buffer is refused, so `unshare -Urn` is not the
+helper's real privilege model in that respect; see N1, which puts a
+question to the user.)
 
 **D3. `nft` in CI as a test oracle.** *Accepted by the user on
 2026-12-13:* CI may install the Ubuntu `nftables` package at an exact
@@ -606,6 +635,115 @@ reviewed and **accepted** (none rejected):
   interrupted up to three times in all, then uses the last count. The
   count is informational and has no target to restore.
 
+## Revisions for `surma-nlsock` (2026-12-13)
+
+Found by the architect while preparing `surma-nlsock` and the Tier 2
+tests, from the kernel and rustix sources (Sources). N1, N2 and N3 are
+questions for the user; the rest are decided here and open to review.
+
+- **N1. The forced send buffer is not available inside `unshare -Urn`
+  (question for the user).** `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` check
+  `capable(CAP_NET_ADMIN)`, which is the capability in the *initial* user
+  namespace (Linux v5.15 `net/core/sock.c`, `sock_setsockopt`), while
+  nf_tables and netlink check `ns_capable()` against the network
+  namespace's owner. The helper has `CAP_NET_ADMIN` in the initial
+  namespace (§13), so production is unaffected; but in the Tier 2 harness
+  of D2 the forced size fails with `EPERM`, and plain `SO_SNDBUF` is capped
+  at `net.core.wmem_max` (212,992 bytes by default, a host-wide sysctl), far
+  below the 53,402,244-byte worst case. Decided here: the socket layer
+  falls back to `SO_SNDBUF` only on `EPERM` and verifies the size it got
+  (N4), so it is correct in either environment and fails closed. Not
+  decided, for the user: how Tier 2 gets a large enough buffer. (a) Keep
+  D2 and let the CI job also run `sudo sysctl -w
+  net.core.wmem_max=67108864` (a fourth use of `sudo`, which D2 does not
+  cover); the tests then exercise the fallback, never the forced path.
+  (b) Replace the user namespace: `sudo unshare -n` creates the network
+  namespace, and the tests run in it as an unprivileged user with exactly
+  `CAP_NET_ADMIN` as an ambient capability (`setpriv --reuid ... --regid
+  ... --clear-groups --inh-caps=+net_admin --ambient-caps=+net_admin`, from
+  util-linux; its presence on the runner is not verified). That is the
+  helper's real privilege state (§13: not root, only `CAP_NET_ADMIN`, in
+  the initial user namespace), exercises the forced path, and needs
+  neither the AppArmor sysctl nor any change to `wmem_max`; it is a change
+  to D2, so it is the user's to make. Recommendation: (b). The Tier 2
+  tests use small limits except the worst-case test, but even the
+  smallest bound (assumption I2's floor, about 0.4 MB by the architect's
+  estimate) is close to what plain `SO_SNDBUF` gives under the default
+  `wmem_max` (425,952 usable bytes), so under D2 as accepted, without (a),
+  the Tier 2 job cannot be relied on.
+- **N2. `Cargo.lock` gains six entries, not three (question for the
+  user).** Cargo resolves target-specific dependencies "as-if all
+  platforms are enabled" (Cargo reference, Resolver, Sources), so the lock
+  file records rustix's dependencies for every platform, although none of
+  the extra ones is built for Linux on x86_64 or aarch64 (rustix's
+  `linux_raw` backend) or on macOS (where `surma-nlsock` has no rustix
+  dependency). rustix 1.1.6 declares `errno` ^0.3.10 for its libc backend
+  and for Windows, and `windows-sys` >=0.52, <0.62 for Windows; `errno`
+  0.3.15 declares `libc` ^0.2 (Unix) and `windows-sys` (Windows);
+  `windows-sys` 0.61.2 declares `windows-link` ^0.2.1. The resolver
+  therefore adds `errno` 0.3.15 (2026-11-12,
+  `e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776`),
+  `windows-sys` 0.61.2 (2025-10-06,
+  `ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc`) and
+  `windows-link` 0.2.1 (2025-10-06,
+  `f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5`),
+  all `MIT OR Apache-2.0`, besides the three approved crates. They depend
+  on nothing but each other and `libc`, which is already in the lock file
+  (0.2.189 satisfies both requirements on it). `cargo deny` checks
+  only the Linux targets of `deny.toml` and does not see them. They need
+  the user's decision before the coder adds rustix: D1's decision named
+  three crates, and `CLAUDE.md` lets no agent add a dependency the user has
+  not approved. There is no alternative short of patching the
+  dependency graph, which would be worse.
+- **N3. `std::os::fd::AsFd` cannot be implemented with the approved
+  features (question for the user, deferred).** With `default-features =
+  false` rustix is `no_std` and uses its own copies of `OwnedFd`,
+  `BorrowedFd` and `AsFd` (rustix 1.1.6 `src/lib.rs`,
+  `src/maybe_polyfill/no_std/os/fd`), which are not the standard
+  library's; converting between the two needs `unsafe`, which the
+  workspace forbids. `surma-nlsock` therefore does not implement
+  `std::os::fd::AsFd` in this unit, and offers `port_id()` instead, which is
+  all the Tier 2 tests need. The helper's event loop (step 4 of §57) needs
+  the event socket's descriptor for `poll()`, which rustix provides only
+  behind its `event` feature; that unit will ask the user for `event` and,
+  probably, `std` together. Adding `std` would add no crate (it enables
+  `bitflags/std` and rustix's `alloc`).
+- **N4. Sizing the send buffer.** `NetlinkSocket::command(send_buffer)`
+  sets `SO_SNDBUFFORCE` to `send_buffer`; if and only if that fails with
+  `EPERM`, it sets `SO_SNDBUF` to `send_buffer`. Then it reads the size back
+  (`SO_SNDBUF`) and fails with `ENOBUFS` (105) unless the size is at least
+  `send_buffer + 32`, the most `netlink_sendmsg()` accepts being the
+  buffer's size less 32 (Linux v5.15 `net/netlink/af_netlink.c`, Sources).
+  Any other error is returned as it is. Receive buffers are left at the
+  kernel's default: a batch asks for one acknowledgement, a dump is
+  produced as it is read, and an event overflow is already handled (§42).
+- **N5. Source check without an unbounded loop or a panic.** `recv`
+  receives with `recvfrom` and `MSG_TRUNC`, so that it learns the
+  datagram's real length. A datagram is passed on only if its source
+  address has family `AF_NETLINK`, a length of at least 12 bytes (the size
+  of `sockaddr_nl`) and port ID 0. rustix's conversion to
+  `SocketAddrNetlink` asserts the length, which would panic, so the length
+  and family are checked first; an absent or other address is `EPROTO`
+  (71). A datagram from any other port is discarded and the receive
+  continues, but one call discards at most 64 such datagrams: after the
+  64th it returns `Recv::WouldBlock` without receiving again. Otherwise a
+  process with `CAP_NET_ADMIN` could keep the single-threaded helper in one
+  call indefinitely. On the event socket the rest stays queued and is read
+  on the next pass; on the command socket a missing reply then makes the
+  read failed or the batch ambiguous, which ends the helper (§35) and
+  restarts the unit. Only a process with `CAP_NET_ADMIN` in the helper's
+  network namespace can send these datagrams, and such a process can
+  already delete the table (§56).
+- **N6. Tier 2 additions** (section 10 above): the audit findings that
+  Tier 2 can check, and those that wait for the packet path of Tier 3.
+- **N7. Corrections to the record.** Section 5 no longer says that the
+  kernel refuses an over-long batch "the same way" (the kernel doubles the
+  requested size). rustix 1.1.6's `recvfrom` and `recvmsg` do return the
+  sender's address for a netlink datagram (moved from Not verified to
+  Sources): they return it whenever the address length is not 0, and
+  `netlink_recvmsg()` always writes a `sockaddr_nl` with the sender's port
+  ID.
+
 ## Assumptions
 
 Each item is a value or rule chosen here, not fixed before by the spec,
@@ -764,6 +902,34 @@ Each item is a value or rule chosen here, not fixed before by the spec,
 40. **The chain dump request names no table** (R3): an attribute whose
     effect on the baseline kernels is not established is not sent, even if
     it is ignored there.
+41. **The `SO_SNDBUF` fallback is taken only on `EPERM`** from
+    `SO_SNDBUFFORCE` (N4), and the size is always verified afterwards. Added
+    2026-12-13; it exists for test harnesses without initial-namespace
+    `CAP_NET_ADMIN` and never runs in the helper's real privilege state.
+42. **`ENOBUFS` (105)** reports a send buffer smaller than required (N4).
+    Any errno would do; this one names the cause.
+43. **At most 64 foreign datagrams are discarded per `recv`** (N5); the
+    call ends with `Recv::WouldBlock` right after the 64th. The number is a judgement
+    call: far above anything legitimate (no legitimate sender exists) and
+    small enough to bound one call.
+44. **`recv` retries `EINTR`** itself; `send` does not, and returns
+    `EINTR` like any other error (a refusal: a datagram that did not reach
+    the kernel changed nothing). A short send, which netlink does not
+    produce, is `EIO` (5); even then the kernel would have received a
+    batch without `BATCH_END`, which it aborts.
+45. **On the event socket `wait` has no effect**: the socket is
+    non-blocking (§27). On the command socket `wait == false` receives with
+    `MSG_DONTWAIT`, and `wait == true` blocks up to the 2-second timeout,
+    after which the result is `Recv::WouldBlock`.
+46. **`NetlinkSocket::port_id`** (N3) is the socket's kernel-assigned port
+    ID, from `getsockname`. It exists for the Tier 2 tests and for logs.
+47. **Tier 2 compares `nft --stateless list table inet surma`**, not the
+    stateful listing, so that counter values cannot make the comparison
+    depend on traffic (N6).
+48. **Tier 2 checks interval membership with `nft get element`** (N6),
+    which asks the kernel's set (its `get` operation) for the containing
+    interval. It is not the packet path's `lookup` operation, so Tier 3
+    repeats the check with packets.
 
 ## Consequences
 
@@ -1259,27 +1425,37 @@ On other operating systems the crate is empty.
 
 `recv` receives with the sender's address and returns only datagrams whose
 sender's port ID is 0 (the kernel); a datagram from any other sender is
-discarded and the receive continues, and a datagram without a netlink
-sender address is a receive error (`EPROTO`, 71). rustix 1.1.6 offers
-`SocketAddrNetlink::try_from(SocketAddrAny)` and `pid()` for this (docs.rs,
-Sources); whether its `recvfrom`/`recvmsg` return the address for a
-netlink socket is for the coder to confirm.
+discarded and the receive continues, at most 64 times per call (N5), and a
+datagram without a netlink sender address is a receive error (`EPROTO`,
+71). rustix 1.1.6's `recvfrom` returns the address (N7).
 
 ```rust
 #[cfg(target_os = "linux")]
 pub struct NetlinkSocket { /* private */ }
 #[cfg(target_os = "linux")]
 impl NetlinkSocket {
-    /// Blocking, 2-second receive timeout, send buffer forced to `send_buffer`.
+    /// NETLINK_NETFILTER, close-on-exec, bound to port 0 (the kernel
+    /// assigns one), no groups. Blocking, 2-second receive timeout; send
+    /// buffer sized and verified as in N4.
     pub fn command(send_buffer: usize) -> Result<NetlinkSocket, u16>;
-    /// Non-blocking, joined to NFNLGRP_NFTABLES.
+    /// NETLINK_NETFILTER, close-on-exec, non-blocking, bound to port 0
+    /// and joined to NFNLGRP_NFTABLES (7) through the bind's group mask.
     pub fn events() -> Result<NetlinkSocket, u16>;
+    /// The kernel-assigned port ID (assumption 46).
+    pub fn port_id(&self) -> Result<u32, u16>;
 }
 #[cfg(target_os = "linux")]
 impl surma_nft::Socket for NetlinkSocket {}
-#[cfg(target_os = "linux")]
-impl std::os::fd::AsFd for NetlinkSocket {}
+// No std::os::fd::AsFd in this unit (N3).
 ```
+
+`Socket::send` sends the datagram to the kernel (port 0, no groups) with
+one `sendto`. `Socket::recv` behaves as N5 and assumptions 44 and 45 say;
+it returns `Recv::Data { len, truncated }` with `len` the bytes written
+to `buf` and `truncated` true when the datagram was longer than `buf`;
+`EAGAIN` is `Recv::WouldBlock`; any other error is its errno, `ENOBUFS`
+included (the codec treats it as lost replies or events). Errors are
+rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
 
 ## Sources
 
@@ -1352,6 +1528,37 @@ impl std::os::fd::AsFd for NetlinkSocket {}
   — the forced buffer sizes exist; `NETLINK_CAP_ACK` and
   `NETLINK_ADD_MEMBERSHIP` do not; `SocketAddrNetlink` and `NETFILTER`
   exist behind the `net` feature.
+- Revisions N1-N7 (read 2026-12-13, through fetches that quoted short
+  excerpts):
+  Linux v5.15 `net/core/sock.c`
+  (https://raw.githubusercontent.com/torvalds/linux/v5.15/net/core/sock.c):
+  `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` require `capable(CAP_NET_ADMIN)`;
+  `SO_SNDBUF` caps the value at `sysctl_wmem_max`; both store twice the
+  value. Linux v5.15 `net/netlink/af_netlink.c` (URL above):
+  `netlink_sendmsg()` refuses `len > sk->sk_sndbuf - 32` with `EMSGSIZE`
+  and needs `netlink_allowed()` (`ns_capable` of the network namespace's
+  owner) to send to a port or group; `netlink_recvmsg()` returns the full
+  length with `MSG_TRUNC` and fills `nl_family`, `nl_pid` (the sender's
+  port ID) and `msg_namelen = sizeof(*addr)`. rustix 1.1.6
+  `src/backend/linux_raw/net/syscalls.rs` (`recvfrom`, `recvmsg` return
+  `addr.into_any_option()`), `src/net/socket_addr_any.rs` (`None` only for
+  length 0), `src/backend/linux_raw/net/read_sockaddr.rs`
+  (`read_sockaddr_netlink` returns `AFNOSUPPORT` for another family and
+  asserts the length), `src/net/types.rs` (`SocketAddrNetlink`),
+  `src/lib.rs` and `src/maybe_polyfill/no_std/os/fd/mod.rs` (the `no_std`
+  fd types), and `Cargo.toml` (`std = ["bitflags/std", "alloc", ...]`), all
+  under https://raw.githubusercontent.com/bytecodealliance/rustix/v1.1.6/;
+  docs.rs pages of `recvfrom`, `recvmsg`, `SocketAddrAny`,
+  `SocketAddrNetlink`, `sockopt` (`set_socket_send_buffer_size_force`,
+  `set_socket_recv_buffer_size_force`, `set_socket_timeout`) and
+  `rustix::net::netlink` (`NETFILTER`) at
+  https://docs.rs/rustix/1.1.6/. crates.io API for the dependencies of
+  rustix 1.1.6, errno 0.3.15, windows-sys 0.61.2 and windows-link 0.2.1, and
+  the versions of errno, windows-sys and windows-link. The Cargo reference,
+  https://doc.rust-lang.org/cargo/reference/resolver.html ("resolved as-if
+  all platforms are enabled"). The `nft(8)` manual page of Ubuntu 24.04,
+  https://manpages.ubuntu.com/manpages/noble/en/man8/nft.8.html (`get
+  element` returns the containing interval; `--stateless`).
 - Ubuntu's restriction of unprivileged user namespaces, secondhand:
   https://github.com/actions/runner-images/issues/10443 and
   https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007
@@ -1370,8 +1577,11 @@ impl std::os::fd::AsFd for NetlinkSocket {}
   unprivileged user namespace.
 - The nft datatype numbers for `icmp_type`/`icmpv6_type` set keys and the
   128-byte comment limit of `nft` (libnftnl `NFTNL_UDATA_COMMENT_MAXLEN`).
-- That rustix 1.1.6's `recvfrom`/`recvmsg` return the sender address of a
-  netlink datagram (needed for the source check of assumption 26).
+- That `setpriv` is installed on the `ubuntu-24.04` runner (N1, option b),
+  and the runner's `net.core.wmem_max` (N1, option a).
+- How `nft` 1.0.9 prints an interval that is a prefix, a `reject` with
+  ICMPx port-unreachable, and the order of sets and chains in a listing;
+  the first Tier 2 run settles it (§44 Test harness).
 - The `netlink_ack()` of RHEL 9's kernel (upstream v5.14 was checked).
 - The amount of `unsafe` code in every crate under D1; audits (for
   example cargo-vet records) for rustix; the current RustSec status of the

@@ -1913,7 +1913,7 @@ NETLINK_NETFILTER socket   joined to NFNLGRP_NFTABLES at bind() (§42);
 AF_UNIX datagram socket    systemd notifications (§4)
 ```
 
-in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread. (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error. After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
+in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. The send buffer is set with `SO_SNDBUFFORCE` (with `SO_SNDBUF` only where the forced option is refused with `EPERM`, as in a test harness without `CAP_NET_ADMIN` in the initial user namespace) and read back; if it cannot carry the largest batch, initialization fails (ADR 0002 N4). Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread, at most 64 per receive call, after which the call returns as if nothing were queued (ADR 0002 N5). (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error. After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
 
 ---
 
@@ -2531,6 +2531,14 @@ table made dormant, or a base chain's policy changed, by another tool →
 event socket overflow → the table is read and compared
 reference ruleset applied → nft list table inet surma equals the expected
     listing (Test harness, below)
+startup probe → ruleset and nftables generation unchanged, no event
+commit → no drift, no re-apply and no pending deadline from its own events
+datagram from a netlink port other than 0, to either socket or to the
+    nf_tables group → never passed on
+set membership at the first and last address of a merged interval, of a
+    prefix ending at the family's last address, and just outside them
+    (Tier 2 through the kernel's set; Tier 3 with packets)
+every packet above a LOG_DROP rule's log rate is dropped (Tier 3)
 ```
 
 ### Boot and service tests (in virtual machines)
@@ -2553,7 +2561,7 @@ The controller-side test entries (recompile, alert, attribution, resend limits, 
 ### Test harness
 
 * The nftables backend is tested in three tiers (ADR 0002). Tier 1 runs everywhere with `cargo test`, without privileges: the translation (§25) checked against expected plans written from this spec for the shared ruleset vectors, the marker grammar, the classification of batch replies and events on hand-built netlink messages, and the backend's state (target, failsafe marker, status, readiness, drift, rate limit, fatal outcomes) against a fake kernel. Tier 2 needs Linux and runs the real sockets and kernel; its tests are marked ignored so that a plain `cargo test` skips them. Tier 3 (packet paths across two namespaces, and the boot tests below on the baseline kernels) belongs to later units.
-* Tier 2 runs in an unprivileged user and network namespace (`unshare -Urn`). This gives `CAP_NET_ADMIN` over a private network namespace with its own nf_tables state, so the tests themselves run without root. It requires CI hosts that allow unprivileged user namespaces; Ubuntu 24.04 restricts them by default, so the CI job uses `sudo` only to lift the restriction (`kernel.apparmor_restrict_unprivileged_userns=0`), load the nf_tables modules and install the `nftables` package below, and then runs the tests without root inside `unshare -Urn` (ADR 0002 D2, accepted by the user on 2026-12-13).
+* Tier 2 runs in an unprivileged user and network namespace (`unshare -Urn`). This gives `CAP_NET_ADMIN` over a private network namespace with its own nf_tables state, so the tests themselves run without root. It requires CI hosts that allow unprivileged user namespaces; Ubuntu 24.04 restricts them by default, so the CI job uses `sudo` only to lift the restriction (`kernel.apparmor_restrict_unprivileged_userns=0`), load the nf_tables modules and install the `nftables` package below, and then runs the tests without root inside `unshare -Urn` (ADR 0002 D2, accepted by the user on 2026-12-13). Inside a user namespace `SO_SNDBUFFORCE` is refused, so the worst-case batch cannot be sent there without a further change; ADR 0002 N1 puts the choice to the user.
 * Golden tests compare `nft list table inet surma`, printed by the `nft` of the Ubuntu `nftables` package that CI installs at an exact version for tests only, with the expected listing in `testdata/nftables/` for each reference ruleset (ADR 0002 D3, accepted by the user on 2026-12-13). The exact version has not been chosen; it must be told to the user before it is added. The expected listing is written from this spec. If it and the helper's output disagree, the disagreement is resolved in the spec; neither side is edited to match the other.
 * cargo-fuzz targets cover the IPC parser, the record decoders and the Network Agent's handling of controller messages.
 * The Go controller and the Rust agent share test vectors for the canonical encoding and signatures (§19, §20).
