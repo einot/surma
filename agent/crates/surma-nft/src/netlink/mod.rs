@@ -1,6 +1,6 @@
 //! The netlink codec: [`NetlinkKernel`] implements [`Kernel`] over the
 //! byte-level [`Socket`] trait (docs/linux-agent-security-spec.md §25, §27,
-//! §42; ADR 0002 sections 2, 5 and 7, "Netlink encoding").
+//! §42; ADR 0002 sections 2, 5, 6 and 7, revision R3, "Netlink encoding").
 
 mod ack;
 mod dump;
@@ -150,7 +150,9 @@ impl<C: Socket, E: Socket> NetlinkKernel<C, E> {
     }
 
     /// Fills `out`, which is reset, with the table. Returns whether a dump was
-    /// interrupted.
+    /// interrupted. The rule and set dumps name the table, so that the kernel
+    /// filters them (ADR 0002 R3); every dumped object is filtered here again
+    /// (spec §25 Reading the table).
     fn read_objects(&mut self, out: &mut Observed) -> Result<bool, QueryError> {
         let table = [(NFTA_TABLE, encode::TABLE_NAME)];
         let seq = self.request(NFT_MSG_GETTABLE, 0, NFPROTO_INET, &table)?;
@@ -182,7 +184,7 @@ impl<C: Socket, E: Socket> NetlinkKernel<C, E> {
             },
         )?;
 
-        let seq = self.request(NFT_MSG_GETRULE, NLM_F_DUMP, NFPROTO_INET, &[])?;
+        let seq = self.request(NFT_MSG_GETRULE, NLM_F_DUMP, NFPROTO_INET, &table)?;
         let pool = &mut self.pool;
         interrupted |= dump::dump(
             &mut self.command,
@@ -197,7 +199,7 @@ impl<C: Socket, E: Socket> NetlinkKernel<C, E> {
             },
         )?;
 
-        let seq = self.request(NFT_MSG_GETSET, NLM_F_DUMP, NFPROTO_INET, &[])?;
+        let seq = self.request(NFT_MSG_GETSET, NLM_F_DUMP, NFPROTO_INET, &table)?;
         let pool = &mut self.pool;
         interrupted |= dump::dump(
             &mut self.command,
@@ -230,8 +232,10 @@ impl<C: Socket, E: Socket> NetlinkKernel<C, E> {
                 &mut self.recv_buf,
                 seq,
                 NFT_MSG_NEWSETELEM,
-                |_, attributes| {
-                    count = count.saturating_add(dump::interval_count(attributes)?);
+                |family, attributes| {
+                    if dump::is_surma(family, attributes)? {
+                        count = count.saturating_add(dump::interval_count(attributes)?);
+                    }
                     Ok(())
                 },
             )?;

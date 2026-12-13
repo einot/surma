@@ -1,5 +1,6 @@
 //! The table marker's text (docs/linux-agent-security-spec.md §25 "Comments,
-//! log prefixes and the marker", §42 Table marker; ADR 0002 section 4).
+//! log prefixes and the marker", §42 Table marker; ADR 0002 section 4 and
+//! revision R5).
 
 use core::fmt::Write as _;
 
@@ -54,9 +55,10 @@ impl Marker {
     }
 
     /// Reads a marker; `None` means unreadable. A marker of another schema may
-    /// carry appended fields, one of the current schema may not.
+    /// carry appended fields, one of the current schema may not. A text longer
+    /// than 112 bytes is unreadable in every schema (ADR 0002 R5).
     pub fn parse(text: &[u8]) -> Option<Marker> {
-        if !text.iter().all(|byte| (0x20..=0x7E).contains(byte)) {
+        if text.len() > MARKER_MAX || !text.iter().all(|byte| (0x20..=0x7E).contains(byte)) {
             return None;
         }
         let rest = text.strip_prefix(b"surma1 g=")?;

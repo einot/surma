@@ -1,5 +1,6 @@
 //! The host configuration the bootstrap read (docs/linux-agent-security-spec.md
-//! §9, §25 Translation; ADR 0002 "Public API" and assumptions 5, 29, 30).
+//! §9, §25 Translation; ADR 0002 "Public API", revision R1 and assumptions 5,
+//! 29, 30).
 
 use alloc::vec::Vec;
 
@@ -153,7 +154,10 @@ impl Host {
         self.agent_uid
     }
 
-    pub(crate) fn has_failsafe(&self) -> bool {
+    /// Whether a failsafe policy is configured (`failsafe_ssh_from` was
+    /// `Some`). The helper sets the state machine's `failsafe_configured`
+    /// from this and from nothing else (spec §9 Helper inputs; ADR 0002 R1).
+    pub fn has_failsafe(&self) -> bool {
         self.failsafe.is_some()
     }
 

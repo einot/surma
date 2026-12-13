@@ -1,5 +1,5 @@
 //! Reading the table back (docs/linux-agent-security-spec.md §25 "Reading the
-//! table", §42; ADR 0002 section 6).
+//! table", §42; ADR 0002 section 6, revisions R3 and R7, "Read requests").
 //!
 //! Every reply message must carry the request's sequence number; `nlmsg_pid`
 //! is not checked. A truncated, malformed or unexpected reply, a timeout and a
@@ -77,22 +77,21 @@ impl Pool {
         out.inconsistent = false;
     }
 
-    /// A kernel name. Another tool may choose any bytes, and such a name must
-    /// not make the table unreadable: what is not UTF-8 becomes U+FFFD, which
-    /// no name of the helper's holds.
+    /// A kernel name (spec §25 Reading the table; ADR 0002 R7). Another tool
+    /// may choose any bytes, and such a name must not make the table
+    /// unreadable: the bytes are kept exactly if they are UTF-8 without a NUL,
+    /// and any other name is recorded as U+FFFD alone, which no name of the
+    /// helper's holds. A name is never shortened; one longer than the kernel
+    /// allows is not representable either.
     fn name(&mut self, value: &[u8]) -> String {
         let mut name = self
             .names
             .pop()
             .unwrap_or_else(|| String::with_capacity(NAME_MAX));
         name.clear();
-        for chunk in string(value).utf8_chunks() {
-            let replaced = (!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
-            for c in chunk.valid().chars().chain(replaced) {
-                if name.len().saturating_add(c.len_utf8()) <= NAME_MAX {
-                    name.push(c);
-                }
-            }
+        match core::str::from_utf8(string(value)) {
+            Ok(text) if text.len() < NAME_MAX && !text.contains('\0') => name.push_str(text),
+            _ => name.push(char::REPLACEMENT_CHARACTER),
         }
         name
     }

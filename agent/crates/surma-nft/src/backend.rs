@@ -1,6 +1,6 @@
 //! The Firewall Helper's backend: the view of the table, the reconciliation
 //! target, the status and the self-heal (docs/linux-agent-security-spec.md §4,
-//! §19, §25, §42; ADR 0002 sections 6, 8 and 9).
+//! §19, §25, §42; ADR 0002 sections 6, 8 and 9, revisions R1, R2 and R8).
 
 use alloc::vec::Vec;
 
@@ -26,8 +26,6 @@ pub enum Fatal {
     Query { errno: u16 },
     /// The committed ruleset is not the reconciliation target.
     TargetMismatch,
-    /// `failsafe_enter` without a configured failsafe policy.
-    NoFailsafePolicy,
 }
 
 /// Why the backend could not start.
@@ -49,6 +47,12 @@ const BACKOFF_FIRST_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 64_000;
 /// One read and at most three repeats (§25 Reading the table).
 const READ_ATTEMPTS: u8 = 4;
+/// The refusal of `failsafe_enter` without a failsafe policy (§19; ADR 0002
+/// R1).
+const EOPNOTSUPP: u16 = 95;
+/// The refusal of a plan that does not hold the whole table (§25 The batch;
+/// ADR 0002 R8).
+const EMSGSIZE: u16 = 90;
 
 /// The ruleset the helper holds committed.
 #[derive(Clone, Copy)]
@@ -186,6 +190,13 @@ fn marker_of(observed: &Observed) -> Option<Marker> {
     }
 }
 
+/// Whether Surma's table is in place, as `status().protected` reports it: the
+/// view is present and the observation that set it found the table flags 0
+/// (§19 Status; ADR 0002 R2).
+fn protects(view: &TableView, table_flags: u32) -> bool {
+    view.state == TableState::Present && table_flags == 0
+}
+
 /// The view of a table as read (§42 Table marker).
 fn view_of(observed: &Observed) -> TableView {
     let mut view = TableView {
@@ -241,6 +252,7 @@ pub struct NftBackend<K: Kernel> {
     foreign_base_chains: u16,
     kernel_generation: u32,
     ready: bool,
+    /// Set together with `view`, by [`protects`].
     protected: bool,
     fatal: Option<Fatal>,
     last_reapply: Option<Millis>,
@@ -276,7 +288,7 @@ impl<K: Kernel> NftBackend<K> {
             .map_err(|e| InitError::Query { errno: e.errno })?;
 
         let view = view_of(&startup);
-        let enforcing = view.state == TableState::Present && startup.table_flags == 0;
+        let enforcing = protects(&view, startup.table_flags);
         let drift_detected = startup.present && startup.table_flags != 0;
         let max_sets = usize::try_from(limits.max_sets).unwrap_or(0);
         Ok(NftBackend {
@@ -362,6 +374,7 @@ impl<K: Kernel> NftBackend<K> {
         }
         if !self.observed.inconsistent {
             self.view = view_of(&self.observed);
+            self.protected = protects(&self.view, self.observed.table_flags);
         }
         let differs = match self.target {
             // No table at startup, so nothing to compare with.
@@ -438,12 +451,7 @@ impl<K: Kernel> NftBackend<K> {
             _ => return,
         };
         self.last_reapply = Some(now);
-        let outcome = self.kernel.apply(&Batch {
-            plan: &self.plan,
-            sets,
-            elements,
-        });
-        match outcome {
+        match self.apply_plan(sets, elements) {
             Ok(()) => {
                 self.accept(sets, elements);
                 self.restore_count = self.restore_count.saturating_add(1);
@@ -458,14 +466,27 @@ impl<K: Kernel> NftBackend<K> {
         }
     }
 
-    /// Sends the plan that was just built, for a request of the state machine.
-    fn send(&mut self, sets: &[SetDecl], elements: &[SetElement]) -> Result<(), ApplyError> {
-        let outcome = self.kernel.apply(&Batch {
+    /// Hands the plan that was just built to the kernel, unless it does not
+    /// hold the whole table: that is a refusal with nothing sent (§25 The
+    /// batch; ADR 0002 R8).
+    fn apply_plan(
+        &mut self,
+        sets: &[SetDecl],
+        elements: &[SetElement],
+    ) -> Result<(), ApplyFailure> {
+        if self.plan.is_incomplete() {
+            return Err(ApplyFailure::Refused { errno: EMSGSIZE });
+        }
+        self.kernel.apply(&Batch {
             plan: &self.plan,
             sets,
             elements,
-        });
-        match outcome {
+        })
+    }
+
+    /// Sends the plan that was just built, for a request of the state machine.
+    fn send(&mut self, sets: &[SetDecl], elements: &[SetElement]) -> Result<(), ApplyError> {
+        match self.apply_plan(sets, elements) {
             Ok(()) => {
                 self.accept(sets, elements);
                 Ok(())
@@ -556,6 +577,11 @@ fn probe_features<K: Kernel>(host: &Host, kernel: &mut K) -> Result<(), InitErro
     };
     let mut plan = Plan::new(limits, host);
     plan.build_ruleset(host, &view);
+    // A partial batch would prove nothing about what was left out (ADR 0002
+    // R8).
+    if plan.is_incomplete() {
+        return Err(InitError::Probe(ApplyFailure::Refused { errno: EMSGSIZE }));
+    }
     kernel
         .probe(&Batch {
             plan: &plan,
@@ -587,9 +613,10 @@ impl<K: Kernel> Backend for NftBackend<K> {
         if self.fatal.is_some() {
             return Err(ApplyError { errno: 0 });
         }
+        // A request of the peer is never a reason to exit (§19, §35; ADR 0002
+        // R1).
         if !self.host.has_failsafe() {
-            self.fail(Fatal::NoFailsafePolicy);
-            return Err(ApplyError { errno: 0 });
+            return Err(ApplyError { errno: EOPNOTSUPP });
         }
         let marker = self.failsafe_marker();
         self.plan.build_failsafe(&self.host, &marker);
