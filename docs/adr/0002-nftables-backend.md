@@ -15,9 +15,11 @@
   N1 (option b), N2 (approved) and the versions for D3 on 2026-12-13; N3
   is deferred to the unit that needs it. Revised again on 2026-12-13 after
   the first run on a real kernel: "Revisions after the first kernel run"
-  (T1-T8, with the measurements of T4 added the same day). **T3 is open:
-  the user has to decide how to bound the kernel's cost of a batch before
-  the current limits can ship.**
+  (T1-T8, with the measurements of T4 added the same day). The user
+  decided T3 on 2026-12-13: options A, B and C together. The design that
+  follows is in "Revisions for the T3 decision" (U1-U5); where it differs
+  from the text before it, it wins. **U4 is open: whether the agent
+  reports the new limit.**
 - Date: 2026-12-13
 - Scope: Milestone 1a, implementation step 3 of
   `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed
@@ -101,7 +103,7 @@ three layers, each public so that it can be tested on its own:
    keeps the view, the reconciliation target, the status counters and the
    self-heal. It talks to the kernel only through the typed `Kernel` trait,
    so its logic is tested with a fake.
-3. **Codec**: `NetlinkKernel<C: Socket, E: Socket>` implements `Kernel`
+3. **Codec**: `NetlinkKernel<C: Socket, E: EventSocket>` implements `Kernel`
    by encoding a `Plan` into one batch, classifying the replies
    (`AckCollector`), dumping and decoding the table, and classifying
    events. It talks to the kernel through the raw byte `Socket` trait.
@@ -130,9 +132,11 @@ result for the shared `reference` vector. The points that were decisions:
   (IPv4 before IPv6, addresses ascending, ports ascending). The fixed parts
   use no named sets, so no controller-chosen set name can collide with
   them.
-- **ICMP type lists.** One type is a comparison; several are an anonymous
-  constant set (`__set%d`, the kernel picks the number), created in the
-  batch immediately before its rule. This is how `nft` itself does it.
+- **ICMP type lists.** One type is a comparison. A list in a record is a
+  constant named set shared by every rule with that list (U2). A list in a
+  fixed rule of `input` is an anonymous constant set (`__set%d`, the kernel
+  picks the number), created in the batch immediately before its rule, as
+  `nft` itself does it.
 - **LOG_DROP is two kernel rules.** In nftables a `limit` that is exceeded
   ends the rule without a verdict and evaluation continues with the next
   rule. `limit ... log ... drop` in one rule would therefore let every
@@ -178,10 +182,11 @@ this is the first fixed encoding.
 ### 5. The batch and its outcome (spec §25 The batch, Outcome)
 
 Every commit, failsafe batch and re-apply is one batch, in the order
-NEWTABLE, DELTABLE, NEWTABLE, named sets with their elements, the nine
-chains, then the rules chain by chain (each anonymous set just before its
-rule), in one `sendmsg()`. Only the last command message carries
-`NLM_F_ACK`.
+NEWTABLE, DELTABLE, NEWTABLE, named sets with their elements (the
+ruleset's, then the shared ICMP sets), the nine chains, then the rules
+chain by chain (each anonymous set just before its rule), in one
+`sendmsg()`. Only the last command message carries `NLM_F_ACK`. The event
+socket leaves its group around the batch (U1).
 
 The kernel's batch handler (net/netfilter/nfnetlink.c,
 `nfnetlink_rcv_batch`, Sources) processes the whole batch inside
@@ -234,7 +239,7 @@ here is older than that baseline as far as I can establish, but rather
 than trust version numbers the backend proves the features at startup
 (spec §1): it sends a **validation-only batch**, the full ENFORCE batch for
 an embedded probe ruleset (the canonical bytes of the shared `reference`
-vector with one TCP `REJECT` record appended, revision R4; decoded and
+vector with two records appended, revisions R4 and U2; decoded and
 validated at startup and not verified, since nothing is applied),
 without the `BATCH_END` message. The AUDIT variant uses no expression the
 ENFORCE one lacks. The kernel then validates every message, aborts the
@@ -249,7 +254,7 @@ the version pinned as the test oracle (D3).
 ### 8. Drift detection in Milestone 1a (spec §42)
 
 After the events of a change that touched `inet surma` (or after the
-event socket overflowed), the backend reads the table and compares it with
+event socket overflowed, or after a batch of its own, U1), the backend reads the table and compares it with
 the reference: the reconciliation target's expected shape, or, for a
 helper that has no target yet, the table as it was read at startup. It
 compares:
@@ -284,7 +289,8 @@ the reference shape for drift, `restore_count`, `drift_detected`,
 - `service(now, committed)` is the self-heal entry point the helper's loop
   calls when the event socket is readable or `next_deadline()` has passed.
   It drains events, recounts foreign base chains when another table's
-  chains changed, re-reads the table when ours was touched, sets the drift
+  chains changed, re-reads the table when ours was touched, makes a
+  complete read after every batch of the helper's own (U1), sets the drift
   flag, and re-applies the target if one exists, at most once per second.
   A re-apply the kernel refuses is retried with backoff (1 s doubling to
   64 s) while the drift lasts.
@@ -314,7 +320,8 @@ the reference shape for drift, `restore_count`, `drift_detected`,
    R1.) The backend sets a fatal flag (`fatal()`); the
    trait method returns `Err(ApplyError { errno: 0 })` and does nothing
    else, and every later batch method does the same without touching the
-   kernel. The loop checks `fatal()` after every `handle` and every
+   kernel. A later `service` does nothing at all. This holds for every
+   `Fatal`, whatever its cause (assumption 63). The loop checks `fatal()` after every `handle` and every
    `service`, and exits non-zero without sending the response.
 
 Neither needs a change to `surma-ipc`, so ADR 0001's API stands.
@@ -501,6 +508,11 @@ signatures) and recorded in `docs/development.md`. Without it, Tier 2 relies
 on our own read-back and on the kernel's validation. Recommendation: install
 it.
 
+**D4. Who adds the Tier 2 job to CI.** *Decided by the user on 2026-12-13:*
+the session may edit `.github/workflows/ci.yml` once, to add the Tier 2
+job, after the new limits (T3) are implemented. `senior-security-auditor`
+audits the change before it merges. The permission covers nothing else.
+
 ## Revisions after review (2026-12-13)
 
 The review and two security audits of the first implementation
@@ -567,7 +579,8 @@ where an implementer and a test author find it. None needs a change to
   coverage rule (spec §25 Kernel features), and a Tier 1 test checks the
   probe batch against it. Why not change `reference`: it is shared with
   the Go implementation and the `nft` listing golden, and a coverage rule
-  for the probe should not move a cross-language vector.
+  for the probe should not move a cross-language vector. (U2 appends a
+  second record.)
 - **R5. The 112-character marker limit binds reading.** `Marker::parse`
   set no length limit. Decision: a text longer than 112 bytes is
   unreadable, in every schema (spec §25). Why: one grammar for every
@@ -583,8 +596,8 @@ where an implementer and a test author find it. None needs a change to
   **Withdrawn in part on 2026-12-13, by the architect's own decision: the
   acceptance of the limits below, which was also the architect's, looked
   only at the size of the batch, not at what the kernel builds from it. The
-  user has not ruled on the withdrawal; what replaces the limits is the
-  user's decision (T3).** Original decision: the current limits are accepted for Milestone 1a; `MemoryMax=`
+  user decided what replaces the limits on 2026-12-13 (T3); the new bound
+  is 14,630,532 bytes (U2).** Original decision: the current limits are accepted for Milestone 1a; `MemoryMax=`
   is set only from the §44 resource measurement at the configured limits,
   never below it. Why: the figure is an upper bound dominated (about 90%)
   by every record being a `LOG_DROP` over all 256 ICMP types, the
@@ -640,7 +653,7 @@ reviewed and **accepted** (none rejected):
   whether the kernel supports the features is unknown. Reaching it needs a
   damaged build; no test can produce it.
 - **I5.** A read keeps at most 64 chains, `MAX_SETS + 2 * MAX_RULES + 68`
-  sets and 4 `surma_meta` comments, with no overflow flag (spec §25
+  (since U2 `MAX_SETS + L + 68`) sets and 4 `surma_meta` comments, with no overflow flag (spec §25
   Reading the table). Each bound is above what the helper builds, so
   reaching it is already a difference from every target. Known blind spot,
   accepted for Milestone 1a: a helper without a target compares with its
@@ -803,8 +816,9 @@ user; the rest are decided here and open to review.
      nothing. The time therefore grows with the number of rules that have
      an anonymous set times the length of the queue. Named sets cost
      neither walk: they are found by name, and binding returns at once.
-  2. *Memory, at commit.* If any socket in the network namespace listens
-     to `NFNLGRP_NFTABLES`, the kernel allocates one notification for every
+  2. *Memory, at commit.* If any socket on the host listens to
+     `NFNLGRP_NFTABLES` (corrected by U5: the first version said "in the
+     network namespace"), the kernel allocates one notification for every
      transaction, set elements included. It merges and sends them only
      after the last one has been allocated. Each is
      `nlmsg_new(NLMSG_GOODSIZE)`, which with 4 KiB pages is slightly more
@@ -837,7 +851,13 @@ user; the rest are decided here and open to review.
   host may stop responding or lose other processes. Since the rules come
   from the controller's signed rulesets, this needs no attacker on the
   host, only a large or badly chosen policy.
-- **T3. How to bound this (question for the user).** Counting 8 KiB for
+- **T3. How to bound this.** **Decided by the user on 2026-12-13: options
+  A, B and C together.** The limits of C for one ruleset: 16384 set
+  elements (was 65536), a new limit of 4096 ICMP types in lists, and 1024
+  sets and 4096 rules as before. The user states that no single host needs
+  more than 16384 address entries. D and E are not chosen. The measurement
+  through the helper at the new limits is still required before a release.
+  The design is in U1-U5. The question as it was put, counting 8 KiB for
   each object created or deleted:
 
   | Option | Effect | Cost |
@@ -942,6 +962,150 @@ user; the rest are decided here and open to review.
   (`agent/crates/surma-nft/src/backend.rs`, `service`), so no code
   changes.
 
+## Revisions for the T3 decision (2026-12-13)
+
+The user chose options A, B and C of T3 and the four limits. Everything
+else here is the architect's design and open to review; assumptions 52-62
+list the choices. None needs a new dependency or dependency feature.
+
+- **U1. The helper does not listen while it sends (option A).**
+  - *Mechanism.* The event socket leaves and joins the group by a second
+    `bind()` with its own port ID: an empty group mask, then the group's
+    mask. rustix's `net` feature has this `bind` already. Rejected: closing
+    the socket and opening another, because it needs `socket()` after
+    initialization (which seccomp would otherwise deny), drops the queued
+    events and changes the port ID. Rejected: `NETLINK_DROP_MEMBERSHIP`,
+    which rustix does not offer.
+  - *Which batches.* Every one that can commit: commit, failsafe enter and
+    leave, re-apply. Not the startup probe: it has no `BATCH_END`, never
+    commits and raises no event.
+  - *Order and failures.* Encode, leave, send and read the replies, join.
+    The exact contract is under "Public API", `NetlinkKernel::apply`. A
+    failed leave refuses the batch before anything is sent, which is the
+    truth. A failed join is fatal in every case, even if the batch was
+    refused: a helper that cannot see changes cannot keep its promise to
+    restore the table. Shared fate restarts the unit; the kernel keeps the
+    rules.
+  - *Events already queued* stay queued. The next pass drains them first,
+    as before. They can only make it read what it reads anyway.
+  - *The read after a batch.* After every batch handed to the kernel,
+    accepted or refused, a complete read is due: generation, foreign base
+    chains, table. Generation is read because the helper no longer receives
+    the event that carried it. `next_deadline()` is `Some(Millis(0))`, so the
+    loop runs the pass before the next message (spec §42, §53).
+  - *Why no change is missed.* Let J be the moment the socket has joined
+    again. The read starts after J. A change before J is in the kernel when
+    the read starts, so the read sees it (a change to Surma's table before
+    the batch committed is gone, because the batch replaced the table). A
+    change after J raises an event, which the next pass handles. A change
+    during the read makes it inconsistent and is also after J. Nothing
+    depends on how long the window is. At startup the socket is joined
+    before the first read, by the same argument.
+  - *Why the read is not inside `commit`.* `commit` has to report what the
+    kernel answered to the batch. A failed read afterwards does not change
+    that answer, and could not be reported by `APPLY_FAILED`, which
+    promises that nothing changed.
+  - *`protected`, drift, readiness.* Unchanged: an accepted batch sets
+    them as before, and the read corrects `protected` and `drift_detected`
+    if another process changed the table meanwhile. Readiness is never
+    withdrawn. Between the response to `SYNC_COMMIT` and the read, the
+    helper handles no other message, so no status is reported from that
+    moment.
+  - *No busy loop.* One batch causes one read. If the read finds a
+    difference, the re-apply is subject to the rate limit and the backoff.
+- **U2. Shared ICMP sets (option B).**
+  - *Which lists.* Lists of two or more types in records. The key is the
+    protocol (ICMP or ICMPv6) and the 256-bit type map; every rule with
+    the same key uses the same set, across layers, directions and actions.
+    The four fixed lists of `input` stay anonymous: four walks cost little,
+    and the fixed rules and their listing do not change. The failsafe
+    table has no records and so no shared set.
+  - *Names.* `ICMP_<n>`, n from 1 without leading zeros, in the order in
+    which `Plan::rules()` first uses the lists. A `SetDecl.name` matches
+    `[a-z][a-z0-9_]*` and both decoders enforce it, so it cannot contain the
+    upper-case letters. Anonymous sets are `__set<n>`. Sets and chains have
+    separate names in the kernel.
+  - *Encoding.* A constant set without the interval flag, then one
+    NEWSETELEM with every type in ascending order ("Netlink encoding"). The
+    sets follow the ruleset's sets and come before the chains. Once a rule
+    uses a constant set, the kernel refuses to change its elements or delete
+    it (Sources), so another tool has to replace rules to get around it. The
+    1a comparison sees that only if a count changes; 1b compares the rules.
+  - *Counting.* They count against neither `MAX_SETS` nor
+    `MAX_SET_ELEMENTS`. L = min(`MAX_ICMP_TYPES` / 2, `MAX_RULES`) is the
+    most a valid ruleset can need, 2048 by default. `Plan` preallocates L
+    entries; a plan that would need more is incomplete (R8).
+  - *The bound.* `max_batch_len` is, with S, E, R and T the four limits
+    raised to at least 16, 32, 32 and 32 (I2), L computed from the raised
+    values, and B = base-chain rules of the host + 1 marker rule +
+    failsafe prefixes:
+
+    ```
+    256                          framing and table messages
+    + S * 180                    a named set and its first NEWSETELEM
+    + E * 72 + (E / 256) * 80    intervals, further NEWSETELEMs
+    + 9 * 100                    chains
+    + B * 1536                   fixed rules
+    + 4 * 4352                   anonymous sets
+    + R * 2 * 1536               record rules
+    + L * 180 + T * 16           shared ICMP sets and their elements
+    ```
+
+    For the largest host B is 147. At the limits of T3 this is
+    **14,630,532 bytes** (was 53,402,244). The send buffer follows from it
+    (N4).
+  - *Read-back.* A read keeps at most `MAX_SETS + L + 68` sets (3140 by
+    default), above what the helper builds.
+  - *The probe* gets a second extra record, index 13: TEAM, INBOUND,
+    ACCEPT, protocol ICMP, types 8 and 13, any source and destination, no
+    ports, label `probe-icmp-types` and a `rule_id` no other record uses.
+    `n_rules` becomes 14. `reference` and its listing do not change: its
+    only ICMP record has one type.
+  - *Remaining cost.* The kernel finds a named set by comparing names along
+    the table's list. With 3072 sets and 8192 rules that is calculated as
+    at most about 38 million comparisons. Not measured.
+- **U3. The limits (option C).** `Limits` gains `max_icmp_types`
+  (`MaxICMPTypes` in Go) as its last field. Defaults: 1024, 16384, 4096,
+  4096. Spec §20 has the exact counting rule.
+  - *Where.* In both decoders: the three old limits with the header, the
+    new one as the last check of each rule record, after `bad_icmp_types`.
+    The error is the existing `limit_exceeded`. Over IPC the `SYNC_RULE` is
+    rejected with it and the staged ruleset is discarded (spec §19). The Go
+    compiler has no second check: it SHALL pass the result of `Encode`
+    through `Decode` with the same limits before it signs.
+  - *Why counted before sharing.* Counting distinct lists needs a table of
+    lists in the privileged validator. The simple count is never smaller
+    than the number of types the kernel gets, so it bounds what it has to.
+    Its price: a list repeated in many records counts each time.
+  - *No new format version.* No byte changes its place or meaning, and the
+    limits were never in the encoding. A ruleset over the limit is refused
+    whole. A new version would make both sides refuse each other's
+    rulesets for no gain.
+  - *IPC.* No message changes. The largest ruleset shrinks to 863,278
+    bytes.
+  - *Vectors.* Four are added: `too_many_elements`, `icmp_types_at_limit`,
+    `icmp_types_single_not_counted`, `too_many_icmp_types`. The limits line
+    of the file gains the fourth number. The other vectors keep their
+    bytes. The Go tests generate the file.
+  - *Estimate.* As in T3: about 60,000 objects, 0.1 GiB without another
+    listener, 0.6 GiB with one. To be measured through the helper.
+- **U4. Open, for the user: reporting the new limit.** The helper's
+  `Status` and the agent's `Limits` message in `proto/` carry the three old
+  limits only. The new one would be four more bytes in `Status` (77 to 81)
+  and a field 4 in `Limits`. That is a wire and a schema change the user was
+  not asked about, so nothing changes yet. Without it, a controller with a
+  larger limit than the helper's learns of it from a rejected ruleset
+  (`limit_exceeded`): closed, but late.
+- **U5. Who counts as a listener.** T2 said "in the network namespace".
+  That is wrong: the kernel keeps one listener mask per netlink protocol
+  for the whole host, so a listener in any network namespace makes every
+  commit on the host build the notifications (v5.15 and v6.8 source). A
+  process can join the group in a network namespace it administers. Where
+  the host allows unprivileged user namespaces, or runs containers with
+  `CAP_NET_ADMIN`, the memory cost can therefore be caused from there. So
+  A lowers the usual cost, and only C bounds it. The figure to plan for is
+  the one with a listener.
+
 ## Assumptions
 
 Each item is a value or rule chosen here, not fixed before by the spec,
@@ -1022,7 +1186,8 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     stub would have to return `APPLY_FAILED` for a batch that was never
     sent.
 25. **Status fields not fixed by §19**: `kernel_generation` is the last
-    nftables generation seen (startup read or `NEWGEN` event);
+    nftables generation seen (startup read, `NEWGEN` event, or the read
+    after a batch, U1);
     `max_sets` is `limits.max_sets`, refused at initialization above
     65535.
 26. **Received `nlmsg_pid` and `nlmsg_flags` are never checked; the sender
@@ -1129,14 +1294,49 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     which asks the kernel's set (its `get` operation) for the containing
     interval. It is not the packet path's `lookup` operation, so Tier 3
     repeats the check with packets.
-49. **Until T3 is decided, the worst-case test is skipped by name** in the
-    documented command, not changed or removed. Added 2026-12-13.
+49. **Until options A, B and C of T3 are all implemented, the worst-case
+    tests are skipped by name** (`--skip worst_case`) in the documented
+    command. `docs/development.md` says how to check that in the tree.
+    Added 2026-12-13, changed when T3 was decided.
 50. **A build that compiles the lock-only crates first extends
     `cargo-deny`** (T6, spec §49). The rule is the architect's; neither the
     audit nor the user asked for it in this form.
-51. **The default limits are not shipped before T3 is decided** (spec §20,
-    §40). The rule is the architect's, from T2, T4 and §41; the user has
-    not ruled on it.
+51. *Superseded by the user's decision of T3.* The default limits were not
+    to ship before it. What remains, and is the user's, is the measurement
+    before a release.
+
+The following were added on 2026-12-13 with U1-U5. The user decided the
+options and the four limits, nothing below.
+
+52. **How ICMP types are counted** (U3): only lists of two or more, once for
+    each record, before lists are shared. A list used by 100 records counts
+    100 times.
+53. **Where the count is checked**: as the last check of each `RuleRecord`,
+    with the existing code `limit_exceeded`.
+54. **The format version stays 1 and no feature bit is added** (U3).
+55. **Leaving and joining use `bind()`** on the open socket, not a new
+    socket (U1), and the seccomp rule limits it to that descriptor.
+56. **A failed leave refuses the batch; a failed join is fatal**, also when
+    the batch was refused (U1).
+57. **The read after a batch is a separate self-heal pass**, due at once,
+    not part of `commit` (U1). The response to `SYNC_COMMIT` is therefore
+    sent before the read. The read follows refused batches too.
+58. **The shared sets' names** `ICMP_<n>`, their order, their flags, and
+    that ICMP and ICMPv6 lists are never shared (U2).
+59. **The fixed rules of `input` keep anonymous sets** (U2).
+60. **Shared ICMP sets do not count** against `MAX_SETS` or
+    `MAX_SET_ELEMENTS` (U2).
+61. **The second probe record** (U2): its label, `rule_id` and types are
+    free choices.
+62. **The floor of 32 ICMP types** in `max_batch_len` (U2), for the same
+    reason as I2.
+63. **A fatal backend is silent, whatever the cause**: no kernel call of any
+    kind, reads and event drains included, and the first cause is kept. The
+    helper no longer knows the kernel's state or cannot trust its own, so
+    acting on more input could only do harm; nothing it read could be used,
+    because it exits without reporting; and a read could block or fail and
+    so delay the exit or hide the first cause. The new helper reads
+    everything. Added 2026-12-14.
 
 ## Consequences
 
@@ -1152,9 +1352,11 @@ Each item is a value or rule chosen here, not fixed before by the spec,
   and it can write a marker with a huge generation, which, while the helper
   has no target, makes every ruleset `bad_generation`. Neither is new in
   kind (§56: such a process can delete the table); both are recorded.
-- The 1a drift check reads the whole table after every change to it,
-  including the helper's own batches. That is one dump per commit, and one
-  per foreign change to the table, bounded by the limits.
+- The 1a drift check reads the whole table after every change to it. That
+  is one read per batch of the helper's own, refused ones included (U1),
+  and one per foreign change to the table, bounded by the limits.
+- A policy that one host cannot hold within the limits of T3 fails when
+  the controller compiles it; it is never sent.
 
 ## Open items outside this unit
 
@@ -1209,6 +1411,7 @@ probe omits `BATCH_END`. Attributes are written in the order listed.
 | NEWTABLE | CREATE | TABLE_NAME `surma`, TABLE_FLAGS 0 |
 | DELTABLE | — | TABLE_NAME `surma` |
 | NEWSET (named) | CREATE | SET_TABLE, SET_NAME, SET_FLAGS `INTERVAL`, SET_KEY_TYPE (nft's `ipv4_addr` 7 / `ipv6_addr` 8), SET_KEY_LEN 4/16, SET_ID |
+| NEWSET (shared ICMP) | CREATE | SET_TABLE, SET_NAME `ICMP_<n>`, SET_FLAGS `CONSTANT` (0x2), SET_KEY_TYPE (nft's `icmp_type` / `icmpv6_type`), SET_KEY_LEN 1, SET_ID |
 | NEWSET (anonymous) | CREATE | SET_TABLE, SET_NAME `__set%d`, SET_FLAGS `ANONYMOUS\|CONSTANT`, SET_KEY_TYPE (nft's `icmp_type` / `icmpv6_type`), SET_KEY_LEN 1, SET_ID |
 | NEWSETELEM | CREATE | SET_ELEM_LIST_TABLE, SET_ELEM_LIST_SET (name), SET_ELEM_LIST_SET_ID, SET_ELEM_LIST_ELEMENTS (each: SET_ELEM_KEY/DATA_VALUE, and SET_ELEM_FLAGS `INTERVAL_END` on an end) |
 | NEWCHAIN | CREATE | CHAIN_TABLE, CHAIN_NAME; base chains also CHAIN_HOOK (HOOK_HOOKNUM `NF_INET_LOCAL_IN`/`LOCAL_OUT`, HOOK_PRIORITY 0), CHAIN_POLICY, CHAIN_TYPE `filter` |
@@ -1223,7 +1426,8 @@ Received messages: the kernel's replies to the command socket carry, in
 acknowledgement carries `NLM_F_CAPPED` (0x100) in `nlmsg_flags`; neither
 field is checked (assumptions 26, 33).
 
-`SET_ID` is 1, 2, ... in emission order across named and anonymous sets.
+`SET_ID` is 1, 2, ... in emission order across all sets: the ruleset's
+named sets, the shared ICMP sets, then the anonymous sets.
 An interval is a start element at its first address and, unless its last
 address is all ones, an end element at last + 1.
 
@@ -1238,6 +1442,7 @@ Expressions (all loads into `NFT_REG_1`):
 | `AddrInSet` | the same payload → lookup (set name and set ID) |
 | `Port` | payload transport (sport 0 / dport 2, len 2) → cmp eq (first = last) or range eq first..last |
 | `IcmpType` | payload transport 0 len 1 → cmp eq (one type) or lookup in the rule's anonymous set |
+| `IcmpTypeInSet` | payload transport 0 len 1 → lookup (`ICMP_<index + 1>` and its set ID) |
 | `Hoplimit(n)` | payload network 7 len 1 → cmp eq |
 | `CtState(m)` | ct `STATE` → bitwise (mask m, xor 0, len 4) → cmp neq 0 |
 | `Iif(i)` / `Oif(i)` | meta `IIF` / `OIF` → cmp eq u32 |
@@ -1281,11 +1486,12 @@ addresses 4 or 16 bytes in network order (a shorter prefix: the network
 address, after a `bitwise` whose mask has the prefix's bits set); ports 2
 bytes big-endian; ICMP type and hop limit one byte; `ct state` mask and the
 `NEQ` value 0, `iif`, `oif` and `skuid` 4 bytes in host order. A named-set
-lookup carries the set's name and the set ID `SetDecl.id + 1`; an
-anonymous-set lookup carries `__set%d` and the set ID of the anonymous
+lookup carries the set's name and the set ID `SetDecl.id + 1`; a lookup in
+a shared ICMP set carries `ICMP_<index + 1>` and the set ID `number of
+SetDecls + index + 1`; an anonymous-set lookup carries `__set%d` and the set ID of the anonymous
 set emitted just before the rule. Verdict codes: `NF_ACCEPT` 1, `NF_DROP`
 0, `NFT_JUMP` −3 (0xFFFFFFFD) with the chain's name. Named-set key types:
-`ipv4_addr` 7 with key length 4, `ipv6_addr` 8 with 16; anonymous ICMP
+`ipv4_addr` 7 with key length 4, `ipv6_addr` 8 with 16; shared and anonymous ICMP
 sets: `icmp_type` 14, `icmpv6_type` 29 (the latter for a rule that matches
 `meta l4proto icmpv6`), key length 1, elements one byte each with no
 interval flag. The four nftables datatype numbers are nftables'
@@ -1371,7 +1577,9 @@ pub enum Expr {
     Addr { field: AddrField, prefix: ruleset::Prefix },
     AddrInSet { field: AddrField, family: ruleset::Family, set_id: u16 },
     Port { field: PortField, first: u16, last: u16 },
-    IcmpType { types: [u8; 32] },      // bitmap as in RuleRecord
+    IcmpType { types: [u8; 32] },      // bitmap as in RuleRecord; one type,
+                                       // or a list of a fixed rule
+    IcmpTypeInSet { index: u16 },      // a record's list: icmp_lists()[index]
     Hoplimit(u8),
     CtState(u32),                      // matches if any bit is set
     Iif(u32),
@@ -1410,8 +1618,14 @@ impl Marker {
     pub fn parse(text: &[u8]) -> Option<Marker>;   // None: unreadable
 }
 
+/// One shared ICMP set (U2). Ipv4: ICMP types; Ipv6: ICMPv6 types.
+pub struct IcmpList { pub family: ruleset::Family, pub types: [u8; 32] }
+
 pub struct Plan { /* private, preallocated */ }
 impl Plan {
+    /// The shared ICMP sets; entry i is the set ICMP_<i + 1>. Empty for
+    /// the failsafe.
+    pub fn icmp_lists(&self) -> &[IcmpList];
     pub fn new(limits: ruleset::Limits, host: &Host) -> Plan;
     pub fn build_ruleset(&mut self, host: &Host, ruleset: &RulesetView<'_>);
     pub fn build_failsafe(&mut self, host: &Host, marker: &Marker);
@@ -1427,7 +1641,8 @@ pub struct Batch<'a> {
     pub elements: &'a [ruleset::SetElement],
 }
 
-pub enum ApplyFailure { Refused { errno: u16 }, Ambiguous }
+pub enum ApplyFailure { Refused { errno: u16 }, Ambiguous,
+    EventsLost { errno: u16 } }             // the event socket did not rejoin (U1)
 pub struct QueryError { pub errno: u16 }    // 0 if there was none
 
 pub enum Hook { Input, Output, Other(u32) }
@@ -1460,7 +1675,8 @@ pub trait Kernel {
     fn drain_events(&mut self) -> Result<Events, QueryError>;
 }
 
-pub enum Fatal { Ambiguous, Query { errno: u16 }, TargetMismatch } // NoFailsafePolicy removed (R1)
+pub enum Fatal { Ambiguous, Query { errno: u16 }, TargetMismatch,
+    EventsLost { errno: u16 } }             // NoFailsafePolicy removed (R1)
 pub enum InitError { Config(ConfigError), Query { errno: u16 }, Probe(ApplyFailure) }
 
 pub struct NftBackend<K: Kernel> { /* private */ }
@@ -1481,6 +1697,15 @@ pub trait Socket {
 }
 pub enum Recv { Data { len: usize, truncated: bool }, WouldBlock }
 
+/// The socket that receives nf_tables events (U1). Errors are errnos.
+pub trait EventSocket: Socket {
+    /// Leaves the nf_tables group. Datagrams already queued stay queued.
+    /// No effect if the socket is not in the group.
+    fn leave(&mut self) -> Result<(), u16>;
+    /// Joins the nf_tables group. No effect if the socket is in it.
+    fn join(&mut self) -> Result<(), u16>;
+}
+
 pub struct AckCollector { /* private */ }
 impl AckCollector {
     pub fn new(first_seq: u32, ack_seq: u32) -> AckCollector;
@@ -1493,11 +1718,11 @@ pub fn classify_events(datagram: &[u8], into: &mut Events);
 pub fn max_batch_len(limits: ruleset::Limits, host: &Host) -> usize;
 pub fn encode_batch(batch: &Batch<'_>, first_seq: u32, out: &mut Vec<u8>) -> Result<(), ApplyFailure>;
 
-pub struct NetlinkKernel<C: Socket, E: Socket> { /* private */ }
-impl<C: Socket, E: Socket> NetlinkKernel<C, E> {
+pub struct NetlinkKernel<C: Socket, E: EventSocket> { /* private */ }
+impl<C: Socket, E: EventSocket> NetlinkKernel<C, E> {
     pub fn new(command: C, events: E, limits: ruleset::Limits, host: &Host) -> Self;
 }
-impl<C: Socket, E: Socket> Kernel for NetlinkKernel<C, E> {}
+impl<C: Socket, E: EventSocket> Kernel for NetlinkKernel<C, E> {}
 ```
 
 Every public enum and plain struct above derives `Clone, Debug, PartialEq,
@@ -1518,18 +1743,53 @@ Semantics the tests rely on, beyond spec §25 and §42:
   schema), with the marker's generation, digest and failsafe flag; any
   other present table is `SchemaOutdated` with generation 0, an all-zero
   digest and the failsafe inactive.
+- Once `fatal()` is `Some`, for any `Fatal`, the backend makes no kernel
+  call of any kind (assumption 63). The call that sets it makes none
+  after setting it. Every later `service` returns at once, before the
+  target check and `drain_events`, and changes nothing; every later
+  `commit`, `failsafe_enter` and `failsafe_leave` returns `Err(ApplyError
+  { errno: 0 })`, also where 90 or 95 would otherwise apply. `fatal()`
+  keeps its first value. The semantics below are those of a backend that
+  is not fatal.
 - `commit`, `failsafe_enter` and `failsafe_leave` call `apply` exactly
   once, unless the backend is fatal (then never). `table`, `status` and
   `startup_complete` make no kernel call.
-- `service` calls `drain_events` once; `foreign_base_chains` once if the
-  events report `foreign_chains_touched` or `overrun`; `read_table` once
-  (or up to four times while the result is `inconsistent`) if they report
-  `surma_touched` or `overrun`, or a retry is due; and `apply` at most once.
-- `next_deadline` is `Some` exactly while a re-apply is waiting for the
-  rate limit or the backoff.
+- A *read after a batch* becomes due with every return of `Kernel::apply`,
+  `Ok` or `Err`, that leaves `fatal()` `None` (U1), from `commit`,
+  `failsafe_enter`, `failsafe_leave` and a re-apply in `service`. It does
+  not become due when `apply` was not called (errors 90 and 95), nor from
+  `new`. The next `service` pass that drains events clears it.
+- `service` calls `drain_events` once; `generation` once if a read after a
+  batch is due, and never otherwise; `foreign_base_chains` once if that
+  read is due or the events report `foreign_chains_touched` or `overrun`;
+  `read_table` once (or up to four times while the result is
+  `inconsistent`) if that read is due, the events report `surma_touched` or
+  `overrun`, or a retry is due; and `apply` at most once. `drain_events`
+  comes first; `generation` sets `status().kernel_generation`; an `Err` of
+  any of them is `Fatal::Query`.
+- `next_deadline` is `None` while `fatal()` is `Some`;
+  `Some(Millis(0))` while a read after a batch is due; otherwise `Some`
+  exactly while a re-apply is waiting for the rate limit or the backoff,
+  with the time at which it may be sent. A refused re-apply therefore shows
+  its backoff only after the next pass, which reads and finds the
+  difference still there.
+- `Kernel::apply` returning `EventsLost { errno }` sets `Fatal::EventsLost
+  { errno }`; the trait method returns `Err(ApplyError { errno: 0 })`, as
+  for `Ambiguous`.
+- `NetlinkKernel::apply` (U1): a batch that cannot be encoded is `Refused`
+  with no call on either socket. Otherwise `leave()` once, before `send`.
+  If it fails with e, nothing is sent, `join()` is called once, and the
+  result is `Refused { errno: e }`. Otherwise the batch is sent, the
+  replies are read, and `join()` is called once after the last receive on
+  the command socket, also when `send` failed. If `join()` fails with e the
+  result is `EventsLost { errno: e }`, whatever the batch's outcome or the
+  result of `leave()`. `join()` is never retried. `apply` neither reads nor
+  drops queued events. No other method of `NetlinkKernel`, `new` and
+  `probe` included, calls `leave` or `join`.
 - The drift comparison matches chains and named sets by name, in any
   order; anonymous sets are compared by count only, whatever their names.
-  A chain or set name the target does not have, or a missing one, is a
+  A shared ICMP set is a named set whose `elements` is its number of types
+  (U2). The number of anonymous sets is 4 for every target. A chain or set name the target does not have, or a missing one, is a
   difference.
 - `classify_events` only ever sets fields: it never clears one, so calls
   accumulate. A datagram it cannot parse sets `overrun`, which makes the
@@ -1581,7 +1841,7 @@ Semantics the tests rely on, beyond spec §25 and §42:
 - The probe batch (R4) contains, among its plan rules, every `Expr`
   variant; `Addr` with a full-length and a shorter prefix; `Port` with
   `first == last` and with `first < last`; `IcmpType` with one type and
-  with several; `AddrInSet` for both families; and both `RejectTcpReset`
+  with several; `IcmpTypeInSet`; `AddrInSet` for both families; and both `RejectTcpReset`
   and `RejectPortUnreachable`. Its `Batch` carries the probe ruleset's
   named sets and elements.
 - `Marker::parse` returns `None` for any text longer than 112 bytes (R5).
@@ -1594,8 +1854,9 @@ Semantics the tests rely on, beyond spec §25 and §42:
   contains U+FFFD, and such a set's `elements` is 0; an error reply to any
   request of the read gives `Ok` with `inconsistent == true` if the two
   GETGEN replies differ, and `Err(QueryError { errno })` otherwise.
-- `NetlinkKernel::read_table` records at most 64 chains, `max_sets + 2 *
-  max_rules + 68` sets and 4 `meta_comments` (I5). A rule counts in
+- `NetlinkKernel::read_table` records at most 64 chains, `max_sets +
+  min(max_icmp_types / 2, max_rules) + 68` sets and 4 `meta_comments` (I5,
+  U2). A rule counts in
   `rules` of the recorded chain whose name equals its `NFTA_RULE_CHAIN`;
   `meta_comments` holds, for each rule of `surma_meta` in dump order, the
   comment text (without its NUL) if the rule's userdata is exactly one
@@ -1656,6 +1917,10 @@ impl NetlinkSocket {
 }
 #[cfg(target_os = "linux")]
 impl surma_nft::Socket for NetlinkSocket {}
+/// Both by bind(2) with the socket's own port ID (U1). On a socket from
+/// command() they return Err(95) and do nothing.
+#[cfg(target_os = "linux")]
+impl surma_nft::EventSocket for NetlinkSocket {}
 // No std::os::fd::AsFd in this unit (N3).
 ```
 
@@ -1808,6 +2073,26 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   `src/backend/linux_raw/net/sockopt.rs`: the size is converted to `c_int`.
   Lima's `templates/default.yaml` and https://snapshot.ubuntu.com/ for the
   keys and options used in `docs/development.md`.
+- Revisions U1-U5 (read 2026-12-13, through summarizing fetches that quoted
+  excerpts or described the code, not the full text). Linux v5.15 and v6.8
+  `net/netlink/af_netlink.c`
+  (https://raw.githubusercontent.com/torvalds/linux/v5.15/net/netlink/af_netlink.c,
+  https://raw.githubusercontent.com/torvalds/linux/v6.8/net/netlink/af_netlink.c):
+  `netlink_has_listeners` tests the mask in `nl_table[protocol]`, one for
+  the whole host, and `netlink_update_listeners` builds it from every bound
+  socket with no namespace check (both versions). `netlink_bind` on a bound
+  socket returns `EINVAL` if the port ID differs, and with the same port ID
+  and an empty mask clears the subscriptions and returns 0 (v6.8; v5.15
+  under T1-T8 above); it does not touch the receive queue (v5.15); joining a
+  group needs `netlink_allowed`, which checks `CAP_NET_ADMIN` in the user
+  namespace that owns the network namespace (v5.15). Linux v5.15
+  `net/netfilter/nf_tables_api.c`: `nft_set_lookup` finds a set by walking
+  the table's list and comparing names; adding or deleting elements of a
+  constant set that a rule uses, and deleting a set in use, are `EBUSY`; a
+  named set may be bound by many rules; `nft_set_trans_bind` returns at
+  once for a set that is not anonymous; `nf_tables_commit` queues its
+  notifications before it releases the commit lock; `__nf_tables_abort`
+  sends none.
 - Ubuntu's restriction of unprivileged user namespaces, secondhand:
   https://github.com/actions/runner-images/issues/10443 and
   https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007
@@ -1837,6 +2122,12 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   and `include/linux/skbuff.h` could not be fetched at that version; what
   was read there, `NLMSG_GOODSIZE` and `__alloc_skb()`, matches v6.8); and
   whether kernels after 6.8 behave differently.
+- The object, memory and time estimates of T3 and U3 for a ruleset at the
+  new limits, including the cost of finding named sets by name (U2). The
+  measurement required before a release settles them.
+- That leaving the group takes effect before the batch is sent, on 5.15.
+  The `bind()` is synchronous in the source; a Tier 2 test shows the
+  effect on the kernel it runs on.
 - RHEL 9's kernel for T2 and T3. Red Hat backports nf_tables changes, so
   upstream v5.14 or v5.15 does not settle it.
 - The `netlink_ack()` of RHEL 9's kernel (upstream v5.14 was checked).

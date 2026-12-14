@@ -818,7 +818,7 @@ A length field may determine which part of the fixed buffer is interpreted, but 
 * The parser reads every field at a fixed offset. No field sizes an allocation, a copy or a loop. `payload_len` only has to equal the operation's fixed payload size (§19, §24); the payload is then read as a fixed-size record.
 * Everything the helper uses to stage and keep rulesets is allocated once, at initialization, from the compile-time limits `MAX_SETS`, `MAX_SET_ELEMENTS` and `MAX_RULES` (§20): two record buffers, each with room for that many decoded `SetDecl`, `SetElement` and `RuleRecord` records. One holds the committed ruleset, which the helper re-applies from memory while it is the reconciliation target (§42) and which `FAILSAFE_LEAVE` re-applies; the other is staged into. A successful `SYNC_COMMIT` swaps their roles. The committed ruleset is therefore intact for the whole time a new one is staged, whether the new one is then committed, aborted or rejected.
 * `SYNC_BEGIN` creates the record validator's working state (`Validator` in `surma-ruleset`). Its size is fixed by the same limits, not by the header being validated, and it is released when staging ends. Handling a message allocates nothing else.
-* A header that announces more records than the limits is rejected (`limit_exceeded`), and a record beyond the announced count is rejected (`unexpected_record`, §23). The records staged therefore never exceed the limits, and the buffers never grow.
+* A header that announces more records than the limits is rejected (`limit_exceeded`), and a record beyond the announced count is rejected (`unexpected_record`, §23). The records staged therefore never exceed the limits, and the buffers never grow. `MAX_ICMP_TYPES` (§20) sizes no record buffer: the validator only counts towards it.
 
 ### Pending operations and rate
 
@@ -934,6 +934,7 @@ The helper SHALL reject a ruleset, discarding everything staged and leaving the 
 * `host_id` differs from the host ID read at bootstrap;
 * `generation` is not greater than the active generation. Exceptions: the table is absent (restore at boot); the generation is equal and the table's marker shows an older helper schema (§42); or the marker shows the current helper schema, this helper process holds no ruleset, and the ruleset is the one the marker records, with the same generation and the same digest (reload after a service restart, §42). None of the exceptions applies once this helper process has committed a ruleset: every later ruleset must have a greater generation than that one, whatever the table's state. The exact rule is under Order of checks, below;
 * `n_sets`, `n_elements` or `n_rules` exceed `MAX_SETS`, `MAX_SET_ELEMENTS` or `MAX_RULES`. The staging buffers are allocated once, at these sizes, during initialization;
+* the ICMP types in lists, counted as in §20 (Limits), exceed `MAX_ICMP_TYPES`. The header does not announce this number, so the ruleset is rejected at the `SYNC_RULE` whose record passes the limit;
 * records arrive out of order. The order is all `SetDecl`, then all `SetElement`, then all `RuleRecord`, with rule indices consecutive from 0 and rules grouped by layer in layer order (PLATFORM, TENANT, TEAM);
 * a set ID or set name repeats, an element names an undeclared set or has the wrong family, or an element overlaps or duplicates an element already staged in the same set. The kernel rejects overlapping intervals in one set; `nft` merges them in userspace, which the helper does not use. The controller therefore merges prefixes before signing (ARCHITECTURE.md §11.2);
 * any record fails the checks in §20;
@@ -1033,7 +1034,7 @@ struct Status {                                // 77 bytes; offset in bytes
 }
 ```
 
-The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. `protected` describes the table now, not the history of the process: it is 1 exactly while the helper's current view of the table (§42) shows it present with the current schema and the observation that set the view, an accepted batch or a consistent read (§25 Reading the table), found its table flags 0. It is therefore 0 while the table is absent, schema-outdated (including after `STARTUP_COMPLETE`, which is accepted only then) or dormant, and it becomes 1 again as soon as a batch succeeds or a read finds the table in place; a re-apply that the kernel keeps refusing leaves it 0. A read that stays inconsistent changes nothing. `protected` does not include `drift_detected`, which reports separately whether the table differs from the target. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
+The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. `protected` describes the table now, not the history of the process: it is 1 exactly while the helper's current view of the table (§42) shows it present with the current schema and the observation that set the view, an accepted batch or a consistent read (§25 Reading the table), found its table flags 0. It is therefore 0 while the table is absent, schema-outdated (including after `STARTUP_COMPLETE`, which is accepted only then) or dormant, and it becomes 1 again as soon as a batch succeeds or a read finds the table in place; a re-apply that the kernel keeps refusing leaves it 0. A read that stays inconsistent changes nothing. `protected` does not include `drift_detected`, which reports separately whether the table differs from the target. `max_sets`, `max_set_elements` and `max_rules` are the helper's limits (§20); `MAX_ICMP_TYPES` has no field, and whether to add one is open (ADR 0002, U4). The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
 
 The Network Agent polls `GET_STATUS` (every 30 seconds by default) and reports changes to the controller. The helper never sends unsolicited messages.
 
@@ -1142,7 +1143,22 @@ Every valid ruleset has exactly one encoding:
 
 ### Limits
 
-The helper's compiled-in limits are `MAX_SETS = 1024`, `MAX_SET_ELEMENTS = 65536` and `MAX_RULES = 4096`. These values are provisional until they are measured against the heartbeat timeout (§41). On 2026-12-13 the worst-case ruleset at these limits was still being processed after three minutes on a virtual machine with 6 GiB, and then exhausted its memory (§40). A release SHALL NOT ship with them until the user has decided how the cost is bounded (ADR 0002, T3).
+The compiled-in limits for one ruleset, decided by the user on 2026-12-13 (ADR 0002, T3):
+
+```
+MAX_SETS          1024
+MAX_SET_ELEMENTS  16384
+MAX_RULES         4096
+MAX_ICMP_TYPES    4096     ICMP types in lists
+```
+
+`MAX_ICMP_TYPES` bounds the sum, over all `RuleRecord`s, of the number of types set in `icmp_types`, where a record counts only if it has two or more types. A record with no type or one type adds nothing, because it needs no set in the kernel (§25). Each record counts once, also when its action is `LOG_DROP`, and it counts in full even if another record has the same list. The sum is checked as the last check of each `RuleRecord`: the first record that brings it above the limit is rejected with `limit_exceeded`. The other three limits are checked against the counts in the header, also with `limit_exceeded`.
+
+Both implementations compile in the same values. The controller SHALL decode every ruleset it has encoded, with these limits, before it signs it, so a policy that does not fit fails in the controller and is never sent. Every limit is checked again by the helper.
+
+The limits are not part of the encoding: no byte of the format depends on them, so the format version stays 1. A change of the limits changes what an implementation accepts, never what accepted bytes mean.
+
+A release SHALL NOT ship before the worst case at these limits has been measured through the helper (§40, §44) and compared with the heartbeat timeout (§41).
 
 ### Validation
 
@@ -1415,7 +1431,8 @@ Common setup:
 ```
 Host ID            00112233445566778899aabbccddeeff
 Verification keys  key 1 = the "key 1" line of testdata/ruleset/vectors.txt
-Limits             MAX_SETS = 1024, MAX_SET_ELEMENTS = 65536, MAX_RULES = 4096
+Limits             MAX_SETS = 1024, MAX_SET_ELEMENTS = 16384, MAX_RULES = 4096,
+                   MAX_ICMP_TYPES = 4096
 Failsafe policy    none configured
 Table              absent, failsafe inactive; the kernel accepts every batch
                    unless an example says otherwise
@@ -1539,7 +1556,7 @@ f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050   ruleset_diges
 0100                               format_version 1
 0000000000000000                   supported_features
 0004                               max_sets 1024
-00000100                           max_set_elements 65536
+00400000                           max_set_elements 16384
 00100000                           max_rules 4096
 ```
 
@@ -1779,8 +1796,8 @@ src address          PREFIX: <ip|ip6> saddr equal to the prefix (omitted for
 dst address          the same with daddr
 src ports            not 0..=65535: th sport equal to first, or in first..last
 dst ports            the same with dport
-icmp types           not all zero: equal to the one type, or in an anonymous
-                     set of the types
+icmp types           one type: equal to it; two or more: lookup in the shared
+                     ICMP set of that list (below)
 counter
 action               ACCEPT: accept; DROP: drop; REJECT: reject with tcp reset
                      for TCP, otherwise reject with icmpx port-unreachable
@@ -1790,7 +1807,11 @@ A `LOG_DROP` record becomes two rules with the same matches: first `limit 5/minu
 
 Every `limit 5/minute` in this section has a burst of 5 packets. The helper sends the burst explicitly, and `nft` 1.0.9 lists it as `limit rate 5/minute burst 5 packets`.
 
-Each set becomes a named set of its `SetDecl.name`, keyed by the address type of its family, with the interval flag. Its elements are the prefixes in order; adjacent prefixes are merged into one interval. Anonymous sets (for ICMP types) are constant and created immediately before their rule.
+Each set becomes a named set of its `SetDecl.name`, keyed by the address type of its family, with the interval flag. Its elements are the prefixes in order; adjacent prefixes are merged into one interval.
+
+Shared ICMP sets. Every distinct list of two or more ICMP types in the ruleset's records becomes one named set, used by every rule built from a record with that list, both rules of a `LOG_DROP` pair included. Two lists are the same if they have the same protocol (ICMP or ICMPv6) and the same types, whatever the layer, direction or action. The sets are named `ICMP_1`, `ICMP_2`, ... (decimal, no leading zeros) in the order in which the lists first appear in the rules as they are sent (below). No set of a ruleset can have such a name, because a `SetDecl.name` has no upper-case letter (§20). An ICMP set has the constant flag and no interval flag, so the kernel refuses to change its elements once a rule uses it. It counts neither against `MAX_SETS` nor against `MAX_SET_ELEMENTS`; `MAX_ICMP_TYPES` bounds the sets and their elements. At the limits of §20 there are at most 2048.
+
+The four lists in the fixed rules of `input` stay anonymous constant sets, each created immediately before its rule, even if a record has the same list. Anonymous sets occur nowhere else.
 
 The failsafe table (§42 Failsafe batch) has the same fixed parts, its default deny always built as in ENFORCE, and in `platform_in` one rule per failsafe prefix S, in the address order above: `meta nfproto, meta l4proto tcp, <ip|ip6> saddr S, tcp dport 22, counter, accept`, comment `failsafe-ssh`. Its other layer chains are empty, and it has no named sets.
 
@@ -1815,8 +1836,9 @@ BATCH_BEGIN
 NEWTABLE inet surma        (does nothing if the table exists)
 DELTABLE inet surma
 NEWTABLE inet surma
-for each named set, in set order: NEWSET, then NEWSETELEM messages of at
+for each SetDecl, in set order: NEWSET, then NEWSETELEM messages of at
     most 256 intervals each
+for each shared ICMP set, in number order: NEWSET, then one NEWSETELEM
 NEWCHAIN for each chain, in the order of the table above
 NEWRULE for each rule: the marker rule, then the rules of each chain in
     the order of the table above; each anonymous set's NEWSET and NEWSETELEM
@@ -1824,7 +1846,21 @@ NEWRULE for each rule: the marker rule, then the rules of each chain in
 BATCH_END
 ```
 
-Only the last `NEWRULE` asks for an acknowledgement (`NLM_F_ACK`). The send buffer is forced at initialization to the largest batch the limits allow; a larger batch is refused with `EMSGSIZE` before it is sent. At the default limits (§20: 1024 sets, 65536 elements, 4096 rules) and the largest host configuration (16 controller addresses, 64 failsafe prefixes) that bound is 53,402,244 bytes (about 53.4 MB); §40 records what follows from it. The length of the batch is not its main cost: the kernel's memory and time grow with the number of objects in it, and the worst case at the default limits exhausted a 6 GiB virtual machine (§40).
+Only the last `NEWRULE` asks for an acknowledgement (`NLM_F_ACK`). The send buffer is forced at initialization to the largest batch the limits allow; a larger batch is refused with `EMSGSIZE` before it is sent. At the limits of §20 and the largest host configuration (16 controller addresses, 64 failsafe prefixes) that bound is 14,630,532 bytes (about 14.6 MB; the formula is in ADR 0002, U2); §40 records what follows from it. The length of the batch is not its main cost: the kernel's memory and time grow with the number of objects in it (§40).
+
+The helper does not listen to nf_tables events while it sends a batch, because the kernel would otherwise build an event for every object in it (§40). Every batch that can commit, that is every commit, failsafe batch and re-apply, is sent in these steps:
+
+```
+1. encode the batch; if that fails, it is refused and steps 2 to 4 are skipped
+2. the event socket leaves the nf_tables group (§27)
+3. send the batch and read every reply (Outcome of a batch, below)
+4. the event socket joins the group again, whatever the outcome of 3
+5. if the batch was accepted or refused, the whole table is read on the next
+   self-heal pass (§42 Changes by other tools); after a broken invariant (an
+   ambiguous outcome of 3, or a failed 4) nothing is read (§35)
+```
+
+If step 2 fails, nothing is sent, step 4 follows, and the batch is refused with the errno of step 2. If step 4 fails, the helper can no longer see changes: that is a broken invariant (§35), whatever the outcome of the batch, and it exits like after an ambiguous outcome. The startup probe (Kernel features, below) never commits and raises no event, so it is sent without these steps.
 
 The backend SHALL NOT pass a plan that does not hold the whole table to the kernel interface. A plan whose capacity was exceeded while it was built (more rules, or more expressions in a rule, than it was sized for) is refused with `EMSGSIZE` (90) before anything is encoded or sent: `APPLY_FAILED` for a commit, `FAILSAFE_ENTER` or `FAILSAFE_LEAVE`, a refused re-apply (retried with backoff, §42) for a re-apply, and a startup error for the probe (Kernel features, below). It is a refusal, not a broken invariant: nothing reached the kernel, and the ruleset comes from outside the helper (§35).
 
@@ -1853,9 +1889,9 @@ The helper reads `table inet surma` with a get of the table, a dump of the chain
 
 Names. A name that the kernel reports is kept exactly as the kernel's bytes, without the terminating NUL, when those bytes are valid UTF-8 and contain no NUL; it is never shortened or rewritten into another valid name. Any other name is recorded as the single character U+FFFD, which no name the helper creates contains. A read sends a request that names an object only with a name it holds exactly, so it asks for the elements of a named set only if that set's recorded name contains no U+FFFD; the element count of any other named set is recorded as 0. Such an object is another tool's (the helper's names are ASCII), so its name alone already differs from the target.
 
-For each chain it records its name, hook, priority, policy and number of rules; for each set its name, whether it is anonymous and, for named sets, its number of intervals (elements without the interval-end flag); and the comments of the rules in `surma_meta`. If the nftables generation changed during the read, or the kernel marked a dump as interrupted, the read is repeated, at most three more times, and then treated as differing from the target; such a read does not change the helper's view of the table (§42). Every message of a dump's reply, `NLMSG_DONE` included, carries the dump request's sequence number; one that does not is a failed read. As for batch replies, `nlmsg_pid` is not checked. An error reply to any request of a read (for example `ENOENT` for a set, or for the table named in the set dump, that another tool deleted after the table was got) makes the read inconsistent, and so repeated, if the nftables generation changed during the read; with an unchanged generation it is a failed read. Any other failure to read is a broken invariant, like an ambiguous outcome.
+For each chain it records its name, hook, priority, policy and number of rules; for each set its name, whether it is anonymous and, for named sets, its number of intervals (elements without the interval-end flag; for a shared ICMP set this is its number of types); and the comments of the rules in `surma_meta`. If the nftables generation changed during the read, or the kernel marked a dump as interrupted, the read is repeated, at most three more times, and then treated as differing from the target; such a read does not change the helper's view of the table (§42). Every message of a dump's reply, `NLMSG_DONE` included, carries the dump request's sequence number; one that does not is a failed read. As for batch replies, `nlmsg_pid` is not checked. An error reply to any request of a read (for example `ENOENT` for a set, or for the table named in the set dump, that another tool deleted after the table was got) makes the read inconsistent, and so repeated, if the nftables generation changed during the read; with an unchanged generation it is a failed read. Any other failure to read is a broken invariant, like an ambiguous outcome.
 
-A read keeps at most 64 chains, as many sets as `MAX_SETS + 2 * MAX_RULES + 68`, and the comments of at most 4 rules of `surma_meta`; further objects of the table are not recorded, and nothing marks that they were left out. Each bound is above what the helper itself builds, so a table that reaches one already differs from every target (more than nine chains, more sets than any ruleset gives, more than the one marker rule).
+A read keeps at most 64 chains, as many sets as `MAX_SETS + min(MAX_ICMP_TYPES / 2, MAX_RULES) + 68` (the second term is the most shared ICMP sets a ruleset can need), and the comments of at most 4 rules of `surma_meta`; further objects of the table are not recorded, and nothing marks that they were left out. Each bound is above what the helper itself builds, so a table that reaches one already differs from every target (more than nine chains, more sets than any ruleset gives, more than the one marker rule).
 
 The helper counts foreign base chains (§42) from a dump of all chains: base chains on the input or output hook, in families `ip`, `ip6` and `inet`, of tables other than `inet surma`.
 
@@ -1863,7 +1899,7 @@ The helper counts foreign base chains (§42) from a dump of all chains: base cha
 
 At initialization, before the IPC loop, the helper proves the nf_tables features it needs by sending a validation-only batch: the full ENFORCE batch for an embedded probe ruleset, without `BATCH_END`. The kernel validates every message and aborts the transaction, so nothing changes and no event is raised. If the kernel refuses any message, the helper does not start. No nftables userspace program is needed at runtime.
 
-The probe SHALL cover everything the helper can ask the kernel for: its batch SHALL contain every kind of plan expression (ADR 0002, Netlink encoding), in each form that selects different kernel expressions or attribute values: an address match of full length and a shorter one, a lookup in a named set of each family, a port equal to one value and a port range, one ICMP type and a list of several, `reject` with a TCP reset and `reject` with ICMPx port-unreachable. The probe ruleset is the shared `reference` vector with one record appended, a TCP `REJECT` in the TEAM layer (ADR 0002 section 7), because `reference` alone has no TCP reset. A probe ruleset that no longer covers all of this is a defect the Tier 1 tests catch.
+The probe SHALL cover everything the helper can ask the kernel for: its batch SHALL contain every kind of plan expression (ADR 0002, Netlink encoding), in each form that selects different kernel expressions or attribute values: an address match of full length and a shorter one, a lookup in a named set of each family, a port equal to one value and a port range, one ICMP type, a list of several in an anonymous set and one in a shared ICMP set, `reject` with a TCP reset and `reject` with ICMPx port-unreachable. The probe ruleset is the shared `reference` vector with two records appended in the TEAM layer (ADR 0002 R4, U2): a TCP `REJECT` and an ICMP `ACCEPT` with two types, because `reference` alone has no TCP reset and no list of ICMP types. A probe ruleset that no longer covers all of this is a defect the Tier 1 tests catch.
 
 ---
 
@@ -1915,7 +1951,11 @@ NETLINK_NETFILTER socket   joined to NFNLGRP_NFTABLES at bind() (§42);
 AF_UNIX datagram socket    systemd notifications (§4)
 ```
 
-in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. The send buffer is set with `SO_SNDBUFFORCE` (with `SO_SNDBUF` only where the forced option is refused with `EPERM`, as in a test harness without `CAP_NET_ADMIN` in the initial user namespace) and read back; if it cannot carry the largest batch, initialization fails (ADR 0002 N4). Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread, at most 64 per receive call, after which the call returns as if nothing were queued (ADR 0002 N5). The bound is a number of datagrams, not a time. (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error. After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
+in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. The send buffer is set with `SO_SNDBUFFORCE` (with `SO_SNDBUF` only where the forced option is refused with `EPERM`, as in a test harness without `CAP_NET_ADMIN` in the initial user namespace) and read back; if it cannot carry the largest batch, initialization fails (ADR 0002 N4). Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread, at most 64 per receive call, after which the call returns as if nothing were queued (ADR 0002 N5). The bound is a number of datagrams, not a time. (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error.
+
+The event socket leaves the nf_tables group before each batch that can commit and joins it again afterwards (§25 The batch). Both are a second `bind()` on the same socket, with the port ID the kernel gave it and an empty group mask, or the group's mask. The socket is never closed or reopened, keeps its port ID, and keeps the events already queued, which the next self-heal pass reads. The helper's seccomp policy (§30) therefore allows `bind()` after initialization, and SHALL allow it only for the event socket's descriptor. No other socket operation is added.
+
+After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
 
 ---
 
@@ -2108,6 +2148,8 @@ Invalid input is never a reason to exit. An IPC message, a ruleset from the cont
 
 A broken internal invariant results in controlled termination. Under shared fate (§41), both processes then exit, and systemd restarts the unit (§4).
 
+From the moment the Firewall Helper's nftables backend has recorded a broken invariant, whatever its cause, it makes no further nf_tables call until the process exits: it sends no batch, reads no table and receives no event. For a batch already being sent, steps 3 and 4 of §25 (The batch), up to and including the attempt to rejoin the event group, are completed before its outcome is recorded; step 5, the read, does not follow.
+
 Release builds SHALL use `panic = "abort"`, so that a panic terminates the process immediately instead of unwinding through partially updated state.
 
 ---
@@ -2230,16 +2272,22 @@ as appropriate.
 
 The values should be derived from measured application requirements rather than arbitrary small numbers.
 
-The largest single demand of the Firewall Helper's own memory is its netlink batch. At the default limits (§20) and the largest host configuration, the bound of §25 (The batch) is 53,402,244 bytes, about 53.4 MB. About 90% of it is the assumption that every record is a `LOG_DROP` matching all 256 ICMP types, which gives each record two kernel rules with an anonymous set each; ordinary rulesets are far smaller. The helper reserves a send buffer of that capacity at initialization, which it touches only as far as a batch fills it, and the command socket's send buffer is forced to the same size (§27); the kernel copies each batch into one buffer of the batch's length when it is sent. `MemoryMax=` SHALL NOT be set below what the resource test of §44 (maximum ruleset size) measures for the whole unit at the configured limits, the kernel's copy of the batch included where the kernel charges it to the unit; until that measurement exists, no `MemoryMax=` is set. The same test measures the worst-case commit time that `HEARTBEAT_TIMEOUT` must exceed (§41).
+The largest single demand of the Firewall Helper's own memory is its netlink batch. At the limits of §20 and the largest host configuration, the bound of §25 (The batch) is 14,630,532 bytes, about 14.6 MB. About 86% of it is the assumption that every record is a `LOG_DROP`, which gives each record two kernel rules, each at its longest; ordinary rulesets are far smaller. The helper reserves a send buffer of that capacity at initialization, which it touches only as far as a batch fills it, and the command socket's send buffer is forced to the same size (§27); the kernel copies each batch into one buffer of the batch's length when it is sent. `MemoryMax=` SHALL NOT be set below what the resource test of §44 (maximum ruleset size) measures for the whole unit at the configured limits, the kernel's copy of the batch included where the kernel charges it to the unit; until that measurement exists, no `MemoryMax=` is set. The same test measures the worst-case commit time that `HEARTBEAT_TIMEOUT` must exceed (§41).
 
-The kernel's own cost of a batch can be far larger than the batch. On 2026-12-13 the worst-case batch at the default limits ran for about three minutes inside `sendmsg()` on Linux 6.8 and then exhausted the memory of a 6 GiB virtual machine. Two costs are known from the kernel source and were measured separately on Linux 6.8 (ADR 0002, T2 and T4):
+The kernel's own cost of a batch can be far larger than the batch. On 2026-12-13 the worst-case batch at the first limits (65536 set elements, no limit on ICMP types) ran for about three minutes inside `sendmsg()` on Linux 6.8 and then exhausted the memory of a 6 GiB virtual machine. Two costs are known from the kernel source and were measured separately on Linux 6.8 (ADR 0002, T2 and T4):
 
-* **Memory.** When a batch commits and any process in the network namespace listens to nf_tables events, the kernel allocates one message buffer for every rule, set and chain the batch creates or deletes and for every set element it creates, and frees none until all are allocated. The helper's own event socket (§42) is such a listener. An interval counts as up to two elements, and each ICMP type in a list as one. Measured: 50,000 intervals took about 850 MiB with a listener and 66 MiB without, so about 8 KiB for each object.
-* **Time.** Each rule with an anonymous set (§25: a list of several ICMP types) makes the kernel walk all the changes queued so far in the batch, so the time grows with the number of such rules times the number of objects. Measured: 2000, 4000 and 8000 such rules took 0.18, 0.80 and 3.8 s, and 4000 of them beside 50,000 intervals 9.5 s; with one shared named set instead, none took more than 0.07 s.
+* **Memory.** When a batch commits and any process on the host listens to nf_tables events, the kernel allocates one message buffer for every rule, set and chain the batch creates or deletes and for every set element it creates, and frees none until all are allocated. According to the source of 5.15 and 6.8, a listener in any network namespace counts, so one in a container does too. An interval counts as up to two elements, and each ICMP type in a list as one. Measured: 50,000 intervals took about 850 MiB with a listener and 66 MiB without, so about 8 KiB for each object.
+* **Time.** Each rule with an anonymous set makes the kernel walk all the changes queued so far in the batch, so the time grows with the number of such rules times the number of objects. Measured: 2000, 4000 and 8000 such rules took 0.18, 0.80 and 3.8 s, and 4000 of them beside 50,000 intervals 9.5 s; with one shared named set instead, none took more than 0.07 s.
 
-Calculated from these figures, not measured: the worst case at the default limits has about 2.2 million objects and would need about 17 GiB for the buffers alone; 65536 intervals would need about 1 GiB. Linux 5.15 allocates the same buffers and makes the same walk according to its source, but nothing was measured on it.
+Calculated from these figures, not measured: that worst case had about 2.2 million objects and would have needed about 17 GiB for the buffers alone. According to its source, Linux 5.15 also allocates one buffer for each object and makes the same walk. The size of one buffer on 5.15 is not verified, and nothing was measured on it.
 
-According to the kernel source these buffers are not charged to the unit's memory cgroup, and a limit of 4 GiB did not contain the worst-case batch. `MemoryMax=` therefore cannot be relied on to protect the host: when memory runs out, the kernel may kill any process on it. While the batch runs, the helper answers no heartbeat, and other programs' nftables changes have to wait. The limits of §20 therefore have to bound the number of kernel objects, not only the bytes of the batch. Which limits and which encoding achieve this is open (ADR 0002, T3, for the user to decide); until it is decided, the limits of §20 SHALL NOT be shipped.
+According to the kernel source these buffers are not charged to the unit's memory cgroup, and a limit of 4 GiB did not contain the worst-case batch. `MemoryMax=` therefore cannot be relied on to protect the host: when memory runs out, the kernel may kill any process on it. While the batch runs, the helper answers no heartbeat, and other programs' nftables changes have to wait. Three measures bound the cost, decided by the user on 2026-12-13 (ADR 0002, T3):
+
+* the helper's own event socket does not listen while the helper sends a batch (§25 The batch), so on a host without another listener the buffers are not built;
+* lists of ICMP types are shared named sets (§25 Translation), so only the four fixed rules bind an anonymous set;
+* the limits of §20 bound the number of kernel objects in a batch, whoever listens.
+
+Estimated, not measured: replacing one ruleset at the limits with another has about 60,000 objects and needs about 0.1 GiB without another listener and about 0.6 GiB with one. A process can be such a listener without any privilege on the host, where the host lets it create a network namespace of its own, so the higher figure is the one to plan for. The estimates SHALL be replaced by a measurement through the helper before a release (§44). It has to include the time: the kernel finds a named set by comparing names one after the other, a cost that the measurements above, with one set, do not show.
 
 The Firewall Helper should additionally enforce protocol-level limits such as:
 
@@ -2266,7 +2314,7 @@ Failure is detected in three ways:
 
 The survivor SHALL exit immediately with a non-zero status and SHALL NOT change firewall state while exiting. The unit uses `Restart=always`, `StartLimitIntervalSec=0` and `KillMode=control-group` (§4), so the whole service is torn down and started fresh.
 
-A long nftables commit must not trip the heartbeat. `HEARTBEAT_TIMEOUT` SHALL be larger than the worst-case measured commit time at the configured limits. At the default limits the worst case ran for three minutes without finishing (§40), far beyond the example timeout of 5 s. It follows from the rules above, but has not been tested, that a commit which outlasts the timeout restarts the service, and that the reload of the same ruleset can restart it again.
+A long nftables commit must not trip the heartbeat. `HEARTBEAT_TIMEOUT` SHALL be larger than the worst-case measured commit time at the configured limits. At the first limits the worst case ran for three minutes without finishing (§40), far beyond the example timeout of 5 s; at the present ones it has not been measured yet. It follows from the rules above, but has not been tested, that a commit which outlasts the timeout restarts the service, and that the reload of the same ruleset can restart it again.
 
 The Network Agent must never assume that an operation was applied merely because it was sent.
 
@@ -2343,8 +2391,9 @@ Any process with `CAP_NET_ADMIN` can change or delete `table inet surma`. The mo
 
 * The helper keeps the committed ruleset in its preallocated staging buffers. After a service restart it has one only from the reload (Startup, above) or a newer commit onwards.
 * It keeps a **reconciliation target**: the table that the last batch it applied built. After a successful `SYNC_COMMIT` (the reload included) or `FAILSAFE_LEAVE`, the target is the committed ruleset; after a successful `FAILSAFE_ENTER`, it is the failsafe table (Failsafe batch, below), which needs no committed ruleset. The target changes in the same step in which the kernel accepts the batch, before the helper handles another event. A batch the kernel refuses leaves the target unchanged, and so does a re-apply. A helper process that has applied no batch has no target: after a service restart, until the reload, another commit or a `FAILSAFE_ENTER` succeeds.
-* It subscribes to the `NFNLGRP_NFTABLES` netlink group and receives an event after every ruleset change on the host.
-* After the events of a change that touched `table inet surma`, and after the event socket overflowed (`ENOBUFS`, which means events were lost), it reads the table (§25 Reading the table) and checks it against its target. Events name the table they concern; events about other tables only lead to a recount of foreign base chains, and only when they create or delete a chain or a table. If the table differs from the target (Milestone 1a comparison, below), the helper re-applies the target from memory at once, increments `restore_count` when the re-apply succeeds, and logs the event. A re-apply the kernel refuses is logged and retried with backoff, from 1 second doubling to 64 seconds, while the difference lasts. While the target is the failsafe table, the helper therefore restores the failsafe table, never the committed ruleset; only a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` ends the failsafe (§19). The events that the helper's own batches raise go through the same check and find the table equal to the target, so they cause no re-apply.
+* It subscribes to the `NFNLGRP_NFTABLES` netlink group before it first reads the table at startup, and receives an event after every ruleset change in its network namespace, except while it sends a batch of its own (§25 The batch).
+* **Read after a batch.** Because changes made during the helper's own batch raise no event, the first self-heal pass after every batch that was handed to the kernel interface, accepted or refused, makes a complete read, whether or not an event is queued: the nftables generation, the count of foreign base chains and the table, which it then checks as below. The read starts after the socket has joined the group again, so a change is either seen by the read or raises an event, and no change stays unnoticed. The pass is due at once: the helper's loop SHALL run it before it handles the next IPC message (§53). A complete read that fails is a broken invariant, like any failed read. Until the pass has run, the view, `protected`, `drift_detected` and readiness are what the batch's outcome made them; an accepted batch therefore makes the host protected and clears the drift flag as before, and the read corrects both if another process changed the table meanwhile.
+* After the events of a change that touched `table inet surma`, and after the event socket overflowed (`ENOBUFS`, which means events were lost), it reads the table (§25 Reading the table) and checks it against its target. Events name the table they concern; events about other tables only lead to a recount of foreign base chains, and only when they create or delete a chain or a table. If the table differs from the target (Milestone 1a comparison, below), the helper re-applies the target from memory at once, increments `restore_count` when the re-apply succeeds, and logs the event. A re-apply the kernel refuses is logged and retried with backoff, from 1 second doubling to 64 seconds, while the difference lasts. While the target is the failsafe table, the helper therefore restores the failsafe table, never the committed ruleset; only a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` ends the failsafe (§19). A re-apply is itself a batch, so a complete read follows it too; it finds the table equal to the target unless another process has changed it again, and the rate limit below applies to what follows.
 * A helper without a target re-applies nothing. It detects and reports the change (`table_state`, `drift_detected`, the logs) and leaves the table as it is. In particular, a restarted helper whose table's marker records the failsafe as active neither restores the failsafe table nor ends the failsafe until it has a target (§19).
 * Re-applies are rate-limited to at most one per second, so the helper and another tool cannot fight at full speed. The count and the logs make such a conflict visible.
 * To remove Surma's rules deliberately, stop the unit first (§4).
@@ -2355,7 +2404,7 @@ Before it handles anything else, each self-heal pass checks that, while the targ
 
 The helper also counts base chains from other tables on Surma's hooks, because their drops affect Surma's policy (ARCHITECTURE.md §4.2). The helper's single-threaded loop waits on the IPC socket, the event socket and its timers with `poll()` (§53).
 
-Milestone 1a compares with the target: the table's presence and its flags (which must be 0; a dormant table enforces nothing), the marker exactly, each base chain's hook, priority and policy, and the object counts: the set of chain names, the number of rules in each chain, the named sets and the number of intervals in each, and the number of anonymous sets. A helper that has no target compares with the table as it read it at startup, and reports a difference in `drift_detected` without re-applying anything. A helper that has no target and found no table at startup has nothing to compare with and makes no comparison: `drift_detected` stays 0 until it has a target, whatever table appears and whatever that table's flags are. `table_state` and `protected` report such a table. Wherever a comparison is made, the table flags are compared with 0, never with the reference's flags, so a table found with non-zero flags at startup is reported as drift from initialization on, the host is reported unprotected while the flags are not 0 (§19 Status), and the table does not make the helper ready (§4). Readiness, once reached, is never withdrawn; it is reached at startup (table present, current schema, flags 0), by the first successful `SYNC_COMMIT` (the reload included), or by an accepted `STARTUP_COMPLETE` (possible only while the view is absent or schema-outdated, §19), and never by a failsafe batch or a re-apply alone. `drift_detected` stays set from the check that found a difference until a batch succeeds or a later check finds none. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
+Milestone 1a compares with the target: the table's presence and its flags (which must be 0; a dormant table enforces nothing), the marker exactly, each base chain's hook, priority and policy, and the object counts: the set of chain names, the number of rules in each chain, the named sets, the shared ICMP sets (§25) included, and the number of intervals in each, and the number of anonymous sets. A helper that has no target compares with the table as it read it at startup, and reports a difference in `drift_detected` without re-applying anything. A helper that has no target and found no table at startup has nothing to compare with and makes no comparison: `drift_detected` stays 0 until it has a target, whatever table appears and whatever that table's flags are. `table_state` and `protected` report such a table. Wherever a comparison is made, the table flags are compared with 0, never with the reference's flags, so a table found with non-zero flags at startup is reported as drift from initialization on, the host is reported unprotected while the flags are not 0 (§19 Status), and the table does not make the helper ready (§4). Readiness, once reached, is never withdrawn; it is reached at startup (table present, current schema, flags 0), by the first successful `SYNC_COMMIT` (the reload included), or by an accepted `STARTUP_COMPLETE` (possible only while the view is absent or schema-outdated, §19), and never by a failsafe batch or a re-apply alone. `drift_detected` stays set from the check that found a difference until a batch succeeds or a later check finds none. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
 
 ### Commit batch
 
@@ -2454,7 +2503,7 @@ fewer records than announced at SYNC_COMMIT
 ```
 IPC flood
 maximum packet rate
-maximum ruleset size at MAX_SETS, MAX_SET_ELEMENTS, MAX_RULES
+maximum ruleset size at MAX_SETS, MAX_SET_ELEMENTS, MAX_RULES, MAX_ICMP_TYPES
 repeated connect/disconnect
 repeated helper restart
 memory exhaustion attempts
@@ -2486,7 +2535,7 @@ a platform DROP cuts an established connection; a team DROP does not
 table deleted by another tool (nft flush ruleset,
     systemctl restart nftables) → restored from memory
 table altered by another tool → restored, drift reported
-failsafe entered → no re-apply follows the failsafe batch's own event;
+failsafe entered → no re-apply follows from the read after the batch;
     table then deleted or altered by another tool → the failsafe table
     is restored, the committed ruleset is not applied, and the
     failsafe stays active until FAILSAFE_LEAVE or a commit
@@ -2522,10 +2571,10 @@ service restart with the table present and the reload refused or not
     ruleset_digest and enforcement_mode 0 (ENFORCE if the failsafe is
     active) until a commit succeeds
 helper schema upgrade → table rebuilt from the saved ruleset
-kernel error during commit
-batch refused by the kernel over a committed table → APPLY_FAILED with its
-    errno, table and target unchanged; a later check finds no difference
-    and no re-apply follows
+batch refused by the kernel, in any state (no table, no target, a committed
+    or a failsafe table) → APPLY_FAILED with its errno, nothing changed
+batch refused by the kernel over a committed table → in addition, the read
+    after it finds no difference and no re-apply follows
 no table at startup and no target, then another tool creates the table
     with non-zero flags → drift_detected 0, protected 0, nothing applied
 startup probe refused → the helper does not start (Tier 1, fake kernel)
@@ -2538,9 +2587,21 @@ a set in inet surma whose name is not valid UTF-8 → the table is read,
 table deleted, or made dormant, and the re-apply refused → GET_STATUS
     reports protected 0 until a batch succeeds or a read finds the table
     in place
-worst-case batch at the configured limits → commit time, the unit's
-    memory and the host's kernel memory measured, with the helper's event
-    socket open (§40, §41)
+worst-case batch at the limits of §20, over an empty host and replacing
+    another one → accepted; commit time, the unit's memory and the host's
+    kernel memory measured through the helper, without and with another
+    listener to nf_tables events (§40, §41)
+ICMP types in lists: exactly MAX_ICMP_TYPES accepted, one more rejected with
+    limit_exceeded; records with one type or none not counted (both
+    implementations)
+two records with the same ICMP type list, and both rules of a LOG_DROP →
+    one shared set; the same types for ICMP and ICMPv6 → two sets
+the helper's own batch → no event of it reaches the helper
+table changed by another process during the helper's own batch, accepted or
+    refused → found by the read after the batch, without any event, and the
+    target re-applied
+event socket cannot leave the group → nothing sent, batch refused; cannot
+    join it again → the helper exits (Tier 1, fake sockets)
 send buffer that cannot carry the largest batch → initialization fails;
     a datagram of exactly the requested size is accepted (§27)
 table made dormant, or a base chain's policy changed, by another tool →
@@ -2549,7 +2610,8 @@ event socket overflow → the table is read and compared
 reference ruleset applied → nft list table inet surma equals the expected
     listing (Test harness, below)
 startup probe → ruleset and nftables generation unchanged, no event
-commit → no drift, no re-apply and no pending deadline from its own events
+commit → a read is due at once; after it no drift, no re-apply and no
+    pending deadline
 datagram from a netlink port other than 0, to either socket or to the
     nf_tables group → never passed on
 set membership at the first and last address of a merged interval, of a
@@ -2905,7 +2967,7 @@ response
 
 No worker pool is required unless measurements demonstrate a need for concurrency.
 
-The loop waits with `poll()` on the IPC socket, the nftables event socket (§42) and a timer for the heartbeat and watchdog (§4, §41). It remains single-threaded.
+The loop waits with `poll()` on the IPC socket, the nftables event socket (§42) and a timer for the heartbeat and watchdog (§4, §41). It remains single-threaded. After every request it has answered, and before it receives the next one, it runs the self-heal pass if one is due. One is due at once after every batch (§42 Read after a batch), so a Network Agent that sends requests without pause cannot delay it.
 
 ---
 

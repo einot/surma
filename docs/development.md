@@ -176,17 +176,29 @@ sudo unshare -n -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups 
   --inh-caps=+net_admin --ambient-caps=+net_admin -- \
   env "PATH=$PATH" "HOME=$HOME" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
   cargo test --locked --offline -p surma-nlsock -- --include-ignored \
-  --skip the_worst_case_batch_is_accepted_by_the_kernel
+  --skip worst_case
 ```
 
 `unshare -n` creates a private network namespace as root. `setpriv` then
 runs the tests as your own user with one capability, `CAP_NET_ADMIN`, which
 is close to how the Firewall Helper itself runs.
 
-Keep the `--skip`. The test it leaves out applies a ruleset at the default
-limits, which exhausts the virtual machine's memory and stops it responding
-(spec §40; ADR 0002, T2). It can run again once the limits have been decided
-(ADR 0002, T3).
+Keep `--skip worst_case` until options A, B and C of ADR 0002 (T3) are all
+implemented. The tests it leaves out apply rulesets at the limits; with the
+first limits, that exhausted the virtual machine's memory and stopped it
+responding (spec §40; ADR 0002, T2). All three are implemented when, in
+`agent/crates/`:
+
+- **A:** `NetlinkKernel::apply` in `surma-nft/src/netlink/mod.rs` calls
+  `leave()` and `join()` on the event socket, and these two methods in
+  `surma-nlsock/src/socket.rs` call `bind`;
+- **B:** `surma-nft/src/plan.rs` builds `Expr::IcmpTypeInSet` for a record with
+  several ICMP types;
+- **C:** `Validator` in `surma-ruleset/src/lib.rs` rejects a ruleset that
+  exceeds `max_icmp_types`, and `DEFAULT_LIMITS` there has `max_set_elements`
+  16384.
+
+A changed `DEFAULT_LIMITS` alone is not enough.
 
 ### What the tests need from the host
 
@@ -220,9 +232,11 @@ request, in two jobs:
   adding a build that compiles them (another target, Miri, or
   `--cfg=rustix_use_libc`), extend that check (spec §49).
 
-The Tier 2 tests do not run in CI yet. Their job will use the command above,
-with the `nftables`, `libnftables1` and `libnftnl11` versions above installed
-from the Ubuntu archive.
+The Tier 2 tests do not run in CI yet. Their job is added once the new limits
+are implemented, so that it needs no skip (ADR 0002, D4). It will use the
+command above without `--skip worst_case`, with the `nftables`,
+`libnftables1` and `libnftnl11` versions above installed from the Ubuntu
+archive.
 
 Supply-chain rules for the workflow:
 

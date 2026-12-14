@@ -1138,7 +1138,10 @@ Properties:
 
     6. DRIFT AND SELF-HEALING
        The helper subscribes to nftables change events and
-       receives one after every ruleset change on the host. If
+       receives one after every ruleset change in its network
+       namespace. It does not listen while it applies a batch
+       of its own; it reads the whole table right after each
+       one instead, so no change goes unnoticed. If
        table inet surma has been deleted or changed, for
        example by a restart of the distribution's
        nftables.service (which flushes the whole ruleset), the
@@ -1934,6 +1937,10 @@ Notes:
       an agent upgrade that changes them rebuilds the table.
     - The fixed parts use no named sets, so no set name chosen
       by the controller can collide with them.
+    - A rule that matches several ICMP types looks them up in a
+      set that every rule with the same list shares. The helper
+      names these sets ICMP_1, ICMP_2 and so on; the names of a
+      ruleset's own sets have no upper-case letters.
 
 ### 13.2 Atomic Update
 
