@@ -24,8 +24,8 @@ mod common;
 use common::*;
 use surma_ipc::{ApplyError, Backend, TableState};
 use surma_nft::{
-    AckCollector, ApplyFailure, BaseChain, Batch, Hook, Kernel, Plan, Policy, Recv, Socket,
-    encode_batch,
+    AckCollector, ApplyFailure, BaseChain, Batch, Hook, Kernel, Millis, NftBackend, Plan, Policy,
+    Recv, Socket, encode_batch,
 };
 
 /// Rules per chain for vector `reference` on this host: spec §25 and
@@ -69,7 +69,7 @@ fn base(hook: Hook, policy: Policy) -> Option<BaseChain> {
     })
 }
 
-fn commit(backend: &mut Live, rs: &Rs) {
+fn commit<K: Kernel>(backend: &mut NftBackend<K>, rs: &Rs) {
     assert_eq!(backend.commit(&rs.view()), Ok(()));
     assert_eq!(backend.fatal(), None);
 }
@@ -225,12 +225,16 @@ fn the_startup_probe_passes_and_changes_nothing_beside_a_foreign_table() {
 
 #[test]
 #[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
-fn a_commit_causes_no_drift_no_re_apply_and_no_deadline() {
+fn a_commit_makes_a_read_due_at_once_and_the_read_finds_no_drift_and_no_re_apply() {
     let _lock = setup();
     let mut backend = backend();
     let reference = Rs::vector("reference");
     commit(&mut backend, &reference);
     let generation = generation_now();
+
+    // The helper's own batch raised no event, so the read is due because of the
+    // batch (spec §42 Read after a batch).
+    assert_eq!(backend.next_deadline(), Some(Millis(0)));
 
     service(&mut backend, 10_000, Some(&reference));
 
@@ -399,4 +403,64 @@ fn a_commit_over_a_table_another_socket_owns_is_refused_and_not_drift() {
     assert_eq!(backend.table().state, TableState::SchemaOutdated);
     assert_eq!(surma_listing(), listing);
     drop(owner);
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn lists_of_icmp_types_become_shared_sets_in_the_kernel() {
+    let _lock = setup();
+    let mut backend = backend();
+    // In the order in which the rules are sent (spec §25 Translation): platform_in
+    // holds records 0 and 1, team_in record 2. So the ICMPv6 list is ICMP_1, used
+    // by two layers and by both rules of a LOG_DROP; the same types for ICMP are
+    // another list, ICMP_2.
+    let rules = [
+        R::new(1, PLATFORM, IN, ACCEPT, ICMPV6).icmp(&[1, 2, 3]),
+        R::new(2, PLATFORM, IN, ACCEPT, ICMP).icmp(&[1, 2, 3]),
+        R::new(3, TEAM, IN, LOG_DROP, ICMPV6).icmp(&[1, 2, 3]),
+    ];
+    let rs = Rs::from_bytes(&ruleset_bytes(60, ENFORCE, &[], &[], &rules));
+    commit(&mut backend, &rs);
+
+    let observed = read(&mut backend);
+    assert!(!observed.inconsistent);
+    assert_eq!(
+        named_sets(&observed),
+        counts(&[("ICMP_1", 3), ("ICMP_2", 3)])
+    );
+    assert_eq!(anonymous_sets(&observed), 4);
+    assert_eq!(chain(&observed, "platform_in").rules, 2);
+    assert_eq!(chain(&observed, "team_in").rules, 2);
+
+    let listing = surma_listing_text();
+    let uses = |chain_name: &str, set: &str| {
+        chain_lines(&listing, chain_name)
+            .iter()
+            .filter(|line| line.contains(set))
+            .count()
+    };
+    assert_eq!(uses("platform_in", "@ICMP_1"), 1, "{listing}");
+    assert_eq!(uses("platform_in", "@ICMP_2"), 1, "{listing}");
+    assert_eq!(uses("team_in", "@ICMP_1"), 2, "{listing}");
+    assert_eq!(uses("team_in", "@ICMP_2"), 0, "{listing}");
+    assert_eq!(listing.matches("@ICMP_1").count(), 3, "{listing}");
+    assert_eq!(listing.matches("@ICMP_2").count(), 1, "{listing}");
+
+    for ty in ["1", "2", "3"] {
+        assert!(contains("ICMP_1", ty), "type {ty} is in ICMP_1");
+        assert!(contains("ICMP_2", ty), "type {ty} is in ICMP_2");
+    }
+    assert!(!contains("ICMP_1", "4"), "type 4 is not in ICMP_1");
+    assert!(!contains("ICMP_1", "128"), "type 128 is not in ICMP_1");
+    assert!(!contains("ICMP_2", "0"), "type 0 is not in ICMP_2");
+    assert!(!contains("ICMP_2", "8"), "type 8 is not in ICMP_2");
+
+    service(&mut backend, 10_000, Some(&rs));
+
+    assert_eq!(backend.fatal(), None);
+    let status = backend.status();
+    assert!(!status.drift_detected);
+    assert_eq!(status.restore_count, 0);
+    assert!(status.protected);
+    assert_eq!(backend.next_deadline(), None);
 }

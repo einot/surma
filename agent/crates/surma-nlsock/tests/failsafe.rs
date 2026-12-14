@@ -87,7 +87,8 @@ fn the_failsafe_table_is_entered_restored_and_left() {
     assert_eq!(backend.failsafe_enter(), Ok(()));
     assert_failsafe_table(&mut backend, &marker);
 
-    // The batch's own events cause no re-apply.
+    // The read that the batch made due finds the failsafe table equal to its
+    // target: no re-apply follows (the batch raised no event).
     service(&mut backend, 10_000, Some(&reference));
     assert_eq!(backend.fatal(), None);
     assert_eq!(backend.status().restore_count, 0);
@@ -205,7 +206,8 @@ fn a_restarted_helper_is_ready_reloads_and_then_restores() {
 
     let reference = Rs::vector("reference");
     assert_eq!(second.commit(&reference.view()), Ok(()));
-    // Over the commit's own events, so that the deletion's are what is found.
+    // Runs the read that the commit made due, so that the deletion's event is
+    // what makes the next pass read.
     service(&mut second, 8_000, Some(&reference));
     assert_eq!(second.status().restore_count, 0);
 
@@ -231,7 +233,8 @@ fn the_failsafe_entered_after_a_restart_is_restored_with_the_old_markers_generat
     let marker = marker_text(42, 1, 'e', 1, &vector_digest("reference"));
     assert_failsafe_table(&mut second, &marker);
 
-    // The batch's own events cause no re-apply.
+    // The read that the batch made due causes no re-apply (the batch raised no
+    // event).
     service(&mut second, 8_000, None);
     assert_eq!(second.fatal(), None);
     assert_eq!(second.status().restore_count, 0);

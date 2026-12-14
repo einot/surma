@@ -244,7 +244,7 @@ fn parse() -> VectorFile {
         }
         let f: Vec<&str> = line.split_whitespace().collect();
         match (f.as_slice(), cur.as_mut()) {
-            (["limits", _, _, _], None) => {}
+            (["limits", _, _, _, _], None) => {}
             (["key", id, k], None) => {
                 let bytes: [u8; 32] = hex(k).try_into().unwrap();
                 keys.push((id.parse().unwrap(), bytes));
@@ -462,7 +462,7 @@ pub fn e8_status() -> Status {
         format_version: 1,
         supported_features: 0,
         max_sets: 1024,
-        max_set_elements: 65536,
+        max_set_elements: 16384,
         max_rules: 4096,
     }
 }
@@ -671,6 +671,7 @@ pub fn small_limits() -> Limits {
         max_sets: 8,
         max_set_elements: 16,
         max_rules: 8,
+        max_icmp_types: 64,
     }
 }
 
@@ -817,7 +818,7 @@ pub fn e_response(n: usize) -> Vec<u8> {
         8 => sp(&format!(
             "01 83 0000 S 0800000000000000 5100 00 00 0000 \
              2a00000000000000 01 01 01 00 03000000 01 0200 34120000 {E7_DIGEST_HEX} \
-             0100 0100 0000000000000000 0004 00000100 00100000"
+             0100 0100 0000000000000000 0004 00400000 00100000"
         )),
         _ => panic!("no example E{n}"),
     }

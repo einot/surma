@@ -19,14 +19,15 @@ use std::fmt::Write as _;
 
 use common::*;
 use surma_ipc::{ApplyError, Backend};
-use surma_nft::Socket;
+use surma_nft::{Millis, Socket};
 
 /// ENOBUFS: the event socket overflowed (spec §42).
 const ENOBUFS: u16 = 105;
 
-/// `reference` committed, and a self-heal pass over the commit's own events.
-/// The pass keeps those events from being what makes a later pass read the
-/// table: only the change under test can.
+/// `reference` committed, and a self-heal pass over the commit. The commit's
+/// batch raised no event, but it made a read due (spec §42 Read after a batch),
+/// and this pass runs it. A later pass has nothing due, so only an event of the
+/// change under test can make it read the table.
 fn committed_reference() -> (Live, Rs) {
     let mut backend = backend();
     let reference = Rs::vector("reference");
@@ -37,8 +38,9 @@ fn committed_reference() -> (Live, Rs) {
     (backend, reference)
 }
 
-/// The table is back after exactly one re-apply, and the re-apply's own events
-/// cause no other.
+/// The table is back after exactly one re-apply, and the read that the
+/// re-apply's batch made due finds the table equal to the target, so it causes
+/// no other (the re-apply raised no event).
 fn assert_restored_once(backend: &mut Live, reference: &Rs) {
     assert_eq!(backend.fatal(), None);
     assert_eq!(backend.status().restore_count, 1);
@@ -49,7 +51,7 @@ fn assert_restored_once(backend: &mut Live, reference: &Rs) {
     assert_eq!(backend.fatal(), None);
     assert_eq!(backend.status().restore_count, 1);
     assert!(!backend.status().drift_detected);
-    assert_golden("after the pass over the re-apply's events");
+    assert_golden("after the read that follows the re-apply");
 }
 
 /// Commits `reference`, runs one `nft` change and one self-heal pass.
@@ -245,11 +247,10 @@ fn a_commit_the_kernel_refuses_changes_neither_the_table_nor_the_target() {
     assert_eq!(backend.fatal(), None);
     assert_golden("after the refused commit");
 
-    // A refused batch raises no event, so without a change of the table the next
-    // pass would read nothing and this test could not fail. Adding and deleting
-    // an empty chain makes it read a table that is equal to the target.
-    nft_ok(&["add", "chain", "inet", "surma", "scratch"]);
-    nft_ok(&["delete", "chain", "inet", "surma", "scratch"]);
+    // A refused batch raises no event, but it makes a read due like an accepted
+    // one (spec §42 Read after a batch), so the next pass reads a table that is
+    // equal to the target without any change of it.
+    assert_eq!(backend.next_deadline(), Some(Millis(0)));
     let generation = generation_now();
 
     service(&mut backend, 10_000, Some(&reference));
@@ -301,4 +302,116 @@ fn a_refused_re_apply_keeps_the_target_until_the_table_is_free_again() {
     assert_eq!(status.restore_count, 1);
     assert!(status.protected);
     assert_golden("after the re-apply of the target");
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn the_helpers_own_batches_raise_no_event_for_it_and_a_foreign_change_does() {
+    let _lock = setup();
+    let (mut backend, received) = counting_backend();
+    let reference = Rs::vector("reference");
+    assert_eq!(backend.commit(&reference.view()), Ok(()));
+    assert_eq!(backend.fatal(), None);
+
+    service(&mut backend, 10_000, Some(&reference));
+
+    assert_eq!(received.get(), 0, "after the commit and one pass");
+    assert_eq!(backend.status().restore_count, 0);
+
+    assert_eq!(backend.failsafe_enter(), Ok(()));
+    assert_eq!(backend.fatal(), None);
+    service(&mut backend, 12_000, Some(&reference));
+
+    assert_eq!(received.get(), 0, "after FAILSAFE_ENTER and one pass");
+    assert_eq!(backend.fatal(), None);
+    assert_eq!(backend.status().restore_count, 0);
+
+    // The same socket does receive what another process does: it is in the
+    // group again after each batch.
+    nft_ok(&["add", "table", "ip", "foreign"]);
+    service(&mut backend, 14_000, Some(&reference));
+
+    assert!(received.get() >= 1, "a foreign change is counted");
+    assert_eq!(backend.fatal(), None);
+    assert_eq!(backend.status().restore_count, 0);
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn a_change_in_the_window_of_an_accepted_commit_is_found_by_the_read_after_it() {
+    let _lock = setup();
+    let (mut backend, _breaking, interfering) = window_backend();
+    let reference = Rs::vector("reference");
+
+    // The kernel accepts the batch, and the table is deleted before the helper
+    // has read the replies, while its event socket is outside the group.
+    interfering.set(true);
+    assert_eq!(backend.commit(&reference.view()), Ok(()));
+    assert!(!interfering.get(), "the table was deleted in the window");
+    assert_eq!(backend.fatal(), None);
+    assert!(!table_exists(), "precondition: the change took effect");
+    assert!(
+        backend.status().protected,
+        "the batch's outcome, until the read"
+    );
+    assert_eq!(backend.next_deadline(), Some(Millis(0)));
+
+    service(&mut backend, 10_000, Some(&reference));
+
+    assert_eq!(backend.fatal(), None);
+    assert_eq!(backend.status().restore_count, 1);
+    assert!(backend.status().protected);
+    assert!(!backend.status().drift_detected);
+    assert_golden("after the re-apply");
+
+    service(&mut backend, 12_000, Some(&reference));
+    assert_eq!(backend.fatal(), None);
+    assert_eq!(backend.status().restore_count, 1);
+    assert!(!backend.status().drift_detected);
+    assert_golden("after the read that follows the re-apply");
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn a_change_in_the_window_of_a_refused_commit_is_found_by_the_read_after_it() {
+    let _lock = setup();
+    let (mut backend, breaking, interfering) = window_backend();
+    let reference = Rs::vector("reference");
+    assert_eq!(backend.commit(&reference.view()), Ok(()));
+    service(&mut backend, 8_000, Some(&reference));
+    assert_eq!(backend.status().restore_count, 0);
+    assert_golden("after the commit");
+
+    // The kernel refuses the batch and keeps the committed table; the table is
+    // then deleted before the helper has read the replies.
+    breaking.set(true);
+    interfering.set(true);
+    let minimal = Rs::vector("minimal");
+    assert_eq!(
+        backend.commit(&minimal.view()),
+        Err(ApplyError { errno: 2 })
+    );
+    breaking.set(false);
+    assert!(!interfering.get(), "the table was deleted in the window");
+    assert_eq!(backend.fatal(), None);
+    assert!(!table_exists(), "precondition: the change took effect");
+    assert_eq!(backend.next_deadline(), Some(Millis(0)));
+
+    // The target is still `reference`: the refused batch did not change it.
+    service(&mut backend, 10_000, Some(&reference));
+
+    assert_eq!(backend.fatal(), None);
+    assert_eq!(backend.status().restore_count, 1);
+    assert!(backend.status().protected);
+    assert!(!backend.status().drift_detected);
+    assert_golden("after the re-apply of the target");
+    let table = backend.table();
+    assert_eq!(table.generation, 42);
+    assert_eq!(table.digest, vector_digest("reference"));
+
+    service(&mut backend, 12_000, Some(&reference));
+    assert_eq!(backend.fatal(), None);
+    assert_eq!(backend.status().restore_count, 1);
+    assert!(!backend.status().drift_detected);
+    assert_golden("after the read that follows the re-apply");
 }

@@ -22,8 +22,8 @@ use std::rc::Rc;
 use common::*;
 use surma_ipc::ruleset::{DEFAULT_LIMITS, Limits};
 use surma_nft::{
-    ApplyFailure, BaseChain, Batch, Events, Hook, Kernel, NetlinkKernel, Observed, ObservedChain,
-    ObservedSet, Plan, Policy, QueryError, Recv, Socket,
+    ApplyFailure, BaseChain, Batch, EventSocket, Events, Hook, Kernel, NetlinkKernel, Observed,
+    ObservedChain, ObservedSet, Plan, Policy, QueryError, Recv, Socket,
 };
 
 #[derive(Clone)]
@@ -31,6 +31,23 @@ enum In {
     Data(Vec<u8>),
     Truncated(Vec<u8>),
     Fail(u16),
+}
+
+/// What the kernel interface did to the sockets, in order: leave and join on
+/// the event socket, send and receive on the command socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Leave,
+    Join,
+    Send,
+    Recv,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Side {
+    #[default]
+    Command,
+    Events,
 }
 
 #[derive(Default)]
@@ -43,15 +60,50 @@ struct Wire {
     reply: Option<fn(u32) -> Vec<In>>,
     /// Builds the replies to any datagram (the read requests).
     serve: Option<Serve>,
+    /// The log both sockets write to.
+    log: Rc<RefCell<Vec<Op>>>,
+    side: Side,
+    leave_error: Option<u16>,
+    join_error: Option<u16>,
+}
+
+impl Wire {
+    /// Sends and receives are logged for the command socket only.
+    fn record_io(&self, op: Op) {
+        if self.side == Side::Command {
+            self.log.borrow_mut().push(op);
+        }
+    }
 }
 
 type Serve = Box<dyn FnMut(&[u8]) -> Vec<In>>;
 
 struct Sock(Rc<RefCell<Wire>>);
 
+impl EventSocket for Sock {
+    fn leave(&mut self) -> Result<(), u16> {
+        let w = self.0.borrow();
+        w.log.borrow_mut().push(Op::Leave);
+        match w.leave_error {
+            Some(errno) => Err(errno),
+            None => Ok(()),
+        }
+    }
+
+    fn join(&mut self) -> Result<(), u16> {
+        let w = self.0.borrow();
+        w.log.borrow_mut().push(Op::Join);
+        match w.join_error {
+            Some(errno) => Err(errno),
+            None => Ok(()),
+        }
+    }
+}
+
 impl Socket for Sock {
     fn send(&mut self, datagram: &[u8]) -> Result<(), u16> {
         let mut w = self.0.borrow_mut();
+        w.record_io(Op::Send);
         w.sent.push(datagram.to_vec());
         if let Some(errno) = w.send_error {
             return Err(errno);
@@ -70,6 +122,7 @@ impl Socket for Sock {
 
     fn recv(&mut self, buf: &mut [u8], wait: bool) -> Result<Recv, u16> {
         let mut w = self.0.borrow_mut();
+        w.record_io(Op::Recv);
         w.waits.push(wait);
         let (data, truncated) = match w.inbox.pop_front() {
             None => return Ok(Recv::WouldBlock),
@@ -89,11 +142,20 @@ struct Rig {
     kernel: NetlinkKernel<Sock, Sock>,
     command: Rc<RefCell<Wire>>,
     events: Rc<RefCell<Wire>>,
+    log: Rc<RefCell<Vec<Op>>>,
 }
 
 fn rig_with(limits: Limits) -> Rig {
-    let command = Rc::new(RefCell::new(Wire::default()));
-    let events = Rc::new(RefCell::new(Wire::default()));
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let command = Rc::new(RefCell::new(Wire {
+        log: Rc::clone(&log),
+        ..Wire::default()
+    }));
+    let events = Rc::new(RefCell::new(Wire {
+        log: Rc::clone(&log),
+        side: Side::Events,
+        ..Wire::default()
+    }));
     let kernel = NetlinkKernel::new(
         Sock(Rc::clone(&command)),
         Sock(Rc::clone(&events)),
@@ -104,7 +166,16 @@ fn rig_with(limits: Limits) -> Rig {
         kernel,
         command,
         events,
+        log,
     }
+}
+
+fn ops(r: &Rig) -> Vec<Op> {
+    r.log.borrow().clone()
+}
+
+fn times(r: &Rig, op: Op) -> usize {
+    r.log.borrow().iter().filter(|o| **o == op).count()
 }
 
 fn rig() -> Rig {
@@ -230,6 +301,7 @@ fn a_batch_above_the_bound_is_refused_unsent() {
         max_sets: 1,
         max_set_elements: 1,
         max_rules: 1,
+        max_icmp_types: 4096,
     });
     let rs = Rs::from_bytes(&heavy_ruleset(2, 1, 1000));
     let plan = plan_of(&rs);
@@ -294,6 +366,190 @@ fn nothing_queued_is_no_event() {
 fn an_overflowed_event_socket_is_an_overrun() {
     let (events, _) = drain(vec![In::Fail(105)]);
     assert!(events.overrun);
+}
+
+// ---------------------------------------------------------------------------
+// Not listening during a batch (spec §25 The batch, §27; ADR 0002 U1)
+// ---------------------------------------------------------------------------
+
+/// Everything between the first and the last operation must be a receive on the
+/// command socket (a failed send may have none).
+fn assert_leave_send_receives_join(r: &Rig) {
+    let log = ops(r);
+    assert!(log.len() >= 3, "{log:?}");
+    assert_eq!(log[0], Op::Leave, "{log:?}");
+    assert_eq!(log[1], Op::Send, "{log:?}");
+    assert_eq!(log[log.len() - 1], Op::Join, "{log:?}");
+    assert!(
+        log[2..log.len() - 1].iter().all(|o| *o == Op::Recv),
+        "{log:?}"
+    );
+    assert_eq!(times(r, Op::Leave), 1);
+    assert_eq!(times(r, Op::Send), 1);
+    assert_eq!(times(r, Op::Join), 1);
+}
+
+#[test]
+fn an_accepted_batch_leaves_sends_reads_the_replies_and_joins() {
+    let mut r = rig();
+    r.command.borrow_mut().reply = Some(|seq| vec![ack(seq)]);
+    assert_eq!(run(&mut r, false), Ok(()));
+    assert_leave_send_receives_join(&r);
+    assert!(
+        times(&r, Op::Recv) >= 1,
+        "the reply is read before the join: {:?}",
+        ops(&r)
+    );
+}
+
+/// Spec §25 The batch, step 1: nothing below happens for a batch that cannot be
+/// encoded.
+#[test]
+fn a_batch_that_cannot_be_encoded_touches_neither_socket() {
+    let mut r = rig_with(Limits {
+        max_sets: 1,
+        max_set_elements: 1,
+        max_rules: 1,
+        max_icmp_types: 4096,
+    });
+    r.events.borrow_mut().join_error = Some(77);
+    r.events.borrow_mut().leave_error = Some(13);
+    let rs = Rs::from_bytes(&heavy_ruleset(2, 1, 1000));
+    let plan = plan_of(&rs);
+    let batch = Batch {
+        plan: &plan,
+        sets: &rs.sets,
+        elements: &rs.elements,
+    };
+    // A queued event, so that a receive on the event socket leaves a trace.
+    let rule = nft_msg(NEWRULE, INET, &[str_attr(1, "surma")]);
+    r.events.borrow_mut().inbox = vec![In::Data(rule)].into();
+    let (sent, waits) = {
+        let w = r.events.borrow();
+        (w.sent.len(), w.waits.len())
+    };
+    // EMSGSIZE.
+    assert_eq!(r.kernel.apply(&batch), refused(90));
+    assert_eq!(ops(&r), Vec::<Op>::new());
+    assert!(r.command.borrow().sent.is_empty());
+    assert!(r.command.borrow().waits.is_empty());
+    let w = r.events.borrow();
+    assert_eq!(w.sent.len(), sent, "nothing sent on the event socket");
+    assert_eq!(w.waits.len(), waits, "nothing received on the event socket");
+    assert_eq!(w.inbox.len(), 1, "the queued event was not read");
+}
+
+/// Spec §25 The batch, step 2: a failed leave sends nothing, joins once and
+/// refuses with the errno of the leave; a failed join then wins.
+#[test]
+fn a_failed_leave_refuses_the_batch_unsent_and_joins() {
+    for (join_error, want) in [
+        (None, refused(13)),
+        (Some(77), Err(ApplyFailure::EventsLost { errno: 77 })),
+    ] {
+        let mut r = rig();
+        r.command.borrow_mut().reply = Some(|seq| vec![ack(seq)]);
+        r.events.borrow_mut().leave_error = Some(13);
+        r.events.borrow_mut().join_error = join_error;
+        assert_eq!(run(&mut r, false), want, "{join_error:?}");
+        assert_eq!(ops(&r), [Op::Leave, Op::Join], "{join_error:?}");
+        assert!(r.command.borrow().sent.is_empty(), "{join_error:?}");
+    }
+}
+
+/// Spec §25 The batch, step 4: the socket joins again whatever the outcome of
+/// the send.
+#[test]
+fn a_failed_send_is_followed_by_the_join() {
+    let mut r = rig();
+    r.command.borrow_mut().send_error = Some(1);
+    assert_eq!(run(&mut r, false), refused(1));
+    assert_leave_send_receives_join(&r);
+
+    let mut r = rig();
+    r.command.borrow_mut().send_error = Some(1);
+    r.events.borrow_mut().join_error = Some(77);
+    assert_eq!(
+        run(&mut r, false),
+        Err(ApplyFailure::EventsLost { errno: 77 })
+    );
+    assert_leave_send_receives_join(&r);
+}
+
+/// Spec §25 The batch: if the join fails, the helper can no longer see changes,
+/// whatever the outcome of the batch; and the join is not retried.
+#[test]
+fn a_failed_join_is_events_lost_whatever_the_outcome() {
+    type Replies = fn(u32) -> Vec<In>;
+    let outcomes: [Replies; 3] = [|s| vec![ack(s)], |s| vec![nak(s, 17)], |_| Vec::new()];
+    let names = ["accepted", "refused", "ambiguous"];
+    for (i, reply) in outcomes.into_iter().enumerate() {
+        let what = names[i];
+        let mut r = rig();
+        r.command.borrow_mut().reply = Some(reply);
+        r.events.borrow_mut().join_error = Some(77);
+        assert_eq!(
+            run(&mut r, false),
+            Err(ApplyFailure::EventsLost { errno: 77 }),
+            "{what}"
+        );
+        assert_leave_send_receives_join(&r);
+    }
+}
+
+/// Spec §25 The batch: the startup probe never commits and raises no event, so
+/// it, and every read, leave the group alone (ADR 0002 U1).
+#[test]
+fn only_a_batch_that_can_commit_leaves_and_joins() {
+    let none = |r: &Rig, what: &str| {
+        assert_eq!(times(r, Op::Leave), 0, "{what}");
+        assert_eq!(times(r, Op::Join), 0, "{what}");
+    };
+
+    let r = rig();
+    none(&r, "new");
+
+    let mut r = rig();
+    r.command.borrow_mut().reply = Some(|seq| vec![ack(seq)]);
+    assert_eq!(run(&mut r, true), Ok(()));
+    assert_eq!(times(&r, Op::Send), 1);
+    none(&r, "probe");
+
+    let (_, r) = read(surma_model());
+    assert!(times(&r, Op::Send) > 0);
+    none(&r, "read_table");
+
+    let mut r = rig();
+    serve(&mut r, model(), honest);
+    assert_eq!(r.kernel.generation(), Ok(7));
+    assert_eq!(times(&r, Op::Send), 1);
+    none(&r, "generation");
+
+    let mut r = rig();
+    serve(&mut r, model(), honest);
+    assert_eq!(r.kernel.foreign_base_chains(), Ok(0));
+    assert_eq!(times(&r, Op::Send), 1);
+    none(&r, "foreign_base_chains");
+
+    let rule = nft_msg(NEWRULE, INET, &[str_attr(1, "surma")]);
+    let (_, r) = drain(vec![In::Data(rule)]);
+    none(&r, "drain_events");
+}
+
+/// Spec §27: the socket keeps the events already queued, and apply neither reads
+/// nor drops them; the next drain delivers them.
+#[test]
+fn events_queued_before_a_batch_are_delivered_after_it() {
+    let mut r = rig();
+    let rule = nft_msg(NEWRULE, INET, &[str_attr(1, "surma")]);
+    r.events.borrow_mut().inbox = vec![In::Data(rule)].into();
+    r.command.borrow_mut().reply = Some(|seq| vec![ack(seq)]);
+    assert_eq!(run(&mut r, false), Ok(()));
+    assert_eq!(r.events.borrow().inbox.len(), 1, "not read, not dropped");
+
+    let events = r.kernel.drain_events().unwrap();
+    assert!(events.surma_touched);
+    assert!(r.events.borrow().inbox.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1300,114 @@ fn a_read_keeps_at_most_4_comments_of_surma_meta() {
     assert_eq!(got, want);
 }
 
+const SET_CONSTANT: u32 = 0x2;
+
+fn limits(max_sets: u32, max_rules: u32, max_icmp_types: u32) -> Limits {
+    Limits {
+        max_sets,
+        max_set_elements: 32,
+        max_rules,
+        max_icmp_types,
+    }
+}
+
+/// Every message of a dump in a datagram of its own, as a kernel may send it;
+/// a big dump would not fit one datagram.
+fn one_message_each(_: &Req, replies: Vec<Vec<u8>>) -> Vec<In> {
+    let mut out = Vec::new();
+    for datagram in replies {
+        let mut rest = &datagram[..];
+        while !rest.is_empty() {
+            let size: [u8; 4] = rest[..4].try_into().unwrap();
+            let len = usize::try_from(u32::from_le_bytes(size)).unwrap();
+            let end = len.next_multiple_of(4).min(rest.len());
+            out.push(In::Data(rest[..end].to_vec()));
+            rest = &rest[end..];
+        }
+    }
+    out
+}
+
+/// The sets a read records when `inet surma` has `n` sets, `ICMP_1` to
+/// `ICMP_<n>`, which the kernel reports in this order.
+fn kept_sets(limits: Limits, n: usize) -> usize {
+    let names: Vec<String> = (1..=n).map(|i| format!("ICMP_{i}")).collect();
+    let m = Model {
+        sets: names
+            .iter()
+            .map(|name| set_obj(INET, "surma", name.as_bytes(), SET_CONSTANT))
+            .collect(),
+        elements: names
+            .iter()
+            .map(|name| (name.as_bytes().to_vec(), Vec::new()))
+            .collect(),
+        ..model()
+    };
+    let mut r = rig_with(limits);
+    serve(&mut r, m, one_message_each);
+    let mut out = Observed::new();
+    assert_eq!(r.kernel.read_table(&mut out), Ok(()));
+    assert!(!out.inconsistent);
+    out.sets.len()
+}
+
+fn assert_kept(limits: Limits, n: usize, kept: usize) {
+    assert_eq!(kept_sets(limits, n), kept, "{n} sets");
+}
+
+/// Spec §25 Reading the table, ADR 0002 I5 and U2: at most `MAX_SETS +
+/// min(MAX_ICMP_TYPES / 2, MAX_RULES) + 68` sets, exactly at the bound and
+/// above it, whichever of the two bounds the shared sets.
+#[test]
+fn a_read_keeps_at_most_max_sets_plus_the_shared_sets_plus_68_sets() {
+    // MAX_ICMP_TYPES / 2 is the smaller: 16 + 20 + 68.
+    for (n, kept) in [(103, 103), (104, 104), (105, 104), (140, 104)] {
+        assert_kept(limits(16, 64, 40), n, kept);
+    }
+    // The division rounds down: 41 / 2 is 20.
+    for (n, kept) in [(104, 104), (105, 104)] {
+        assert_kept(limits(16, 64, 41), n, kept);
+    }
+    // MAX_RULES is the smaller: 16 + 32 + 68.
+    for (n, kept) in [(115, 115), (116, 116), (117, 116), (200, 116)] {
+        assert_kept(limits(16, 32, 4096), n, kept);
+    }
+}
+
+/// ADR 0002 U2: 3140 sets by default, 1024 + 2048 + 68.
+#[test]
+fn a_read_with_the_default_limits_keeps_at_most_3140_sets() {
+    for (n, kept) in [(3140, 3140), (3141, 3140)] {
+        assert_kept(DEFAULT_LIMITS, n, kept);
+    }
+}
+
+/// One-byte keys, as in a shared ICMP set.
+fn icmp_elem_obj(set: &[u8], list: &[u8]) -> Obj {
+    let elements: Vec<u8> = list
+        .iter()
+        .flat_map(|t| attr(1, &attr(1, &attr(1, &[*t]))))
+        .collect();
+    Obj {
+        family: INET,
+        attrs: vec![str_attr(1, "surma"), attr(2, &nul(set)), attr(3, &elements)],
+    }
+}
+
+/// Spec §25 Reading the table: the number of intervals of a shared ICMP set is
+/// its number of types.
+#[test]
+fn a_shared_icmp_set_is_read_with_its_number_of_types() {
+    let elements = vec![icmp_elem_obj(b"ICMP_1", &[0, 8, 13])];
+    let m = Model {
+        sets: vec![set_obj(INET, "surma", b"ICMP_1", SET_CONSTANT)],
+        elements: vec![(b"ICMP_1".to_vec(), elements)],
+        ..model()
+    };
+    let (out, _) = read(m);
+    assert_eq!(out.sets, [seen_set("ICMP_1", false, 3)]);
+}
+
 // ---------------------------------------------------------------------------
 // foreign_base_chains (spec §25, §42)
 // ---------------------------------------------------------------------------
@@ -1119,6 +1483,7 @@ fn a_probe_fits_however_small_the_limits_are() {
         max_sets: 1,
         max_set_elements: 1,
         max_rules: 1,
+        max_icmp_types: 1,
     });
     r.command.borrow_mut().reply = Some(|seq| vec![ack(seq)]);
     assert_eq!(run(&mut r, true), Ok(()));

@@ -211,6 +211,136 @@ func TestSignVerify(t *testing.T) {
 	}
 }
 
+// icmpListsRuleset is the minimal ruleset with its rules replaced by one
+// canonical ICMP ACCEPT record per list, in order.
+func icmpListsRuleset(lists ...[32]byte) *Ruleset {
+	r := minimalRuleset()
+	r.Rules = nil
+	for i, l := range lists {
+		r.Rules = append(r.Rules, Rule{
+			Index:     uint32(i),
+			RuleID:    ruleID("6f1c2a9e0b7d4e11"),
+			Label:     "icmp",
+			Layer:     LayerPlatform,
+			Direction: DirectionInbound,
+			Action:    ActionAccept,
+			Protocol:  ProtocolICMP,
+			SrcPorts:  AnyPort,
+			DstPorts:  AnyPort,
+			ICMPTypes: l,
+		})
+	}
+	return r
+}
+
+func decodeCode(t *testing.T, r *Ruleset, lim Limits) string {
+	t.Helper()
+	_, err := Decode(mustEncode(t, r), lim)
+	return resultCode(err)
+}
+
+func icmpLimit(n uint32) Limits {
+	lim := DefaultLimits
+	lim.MaxICMPTypes = n
+	return lim
+}
+
+// TestICMPTypeLimit covers the MAX_ICMP_TYPES sum (§20, Limits).
+func TestICMPTypeLimit(t *testing.T) {
+	three := icmpTypes(1, 2, 3)
+	lim := string(CodeLimitExceeded)
+
+	if DefaultLimits.MaxICMPTypes != 4096 || DefaultLimits.MaxSets != 1024 ||
+		DefaultLimits.MaxSetElements != 16384 || DefaultLimits.MaxRules != 4096 {
+		t.Fatalf("DefaultLimits = %+v", DefaultLimits)
+	}
+
+	t.Run("at the limit", func(t *testing.T) {
+		r := icmpListsRuleset(three, icmpTypes(4, 5, 6))
+		if got := decodeCode(t, r, icmpLimit(6)); got != "ok" {
+			t.Fatalf("at limit: %s", got)
+		}
+		if got := decodeCode(t, r, icmpLimit(5)); got != lim {
+			t.Fatalf("one over: %s", got)
+		}
+	})
+	t.Run("repeated list counts each time", func(t *testing.T) {
+		r := icmpListsRuleset(three, three)
+		if got := decodeCode(t, r, icmpLimit(6)); got != "ok" {
+			t.Fatalf("limit 6: %s", got)
+		}
+		if got := decodeCode(t, r, icmpLimit(5)); got != lim {
+			t.Fatalf("limit 5: %s", got)
+		}
+	})
+	t.Run("log drop counts once", func(t *testing.T) {
+		r := icmpListsRuleset(three)
+		r.Rules[0].Action = ActionLogDrop
+		if got := decodeCode(t, r, icmpLimit(3)); got != "ok" {
+			t.Fatalf("limit 3: %s", got)
+		}
+		if got := decodeCode(t, r, icmpLimit(2)); got != lim {
+			t.Fatalf("limit 2: %s", got)
+		}
+	})
+	t.Run("one type and no type count nothing", func(t *testing.T) {
+		r := icmpListsRuleset(icmpTypes(8), [32]byte{}, icmpTypes(0), icmpTypes(255), [32]byte{}, icmpTypes(8))
+		r.Rules[2].Protocol = ProtocolICMPv6
+		for _, n := range []uint32{0, 1} {
+			if got := decodeCode(t, r, icmpLimit(n)); got != "ok" {
+				t.Fatalf("limit %d: %s", n, got)
+			}
+		}
+		two := icmpListsRuleset(icmpTypes(8, 9))
+		if got := decodeCode(t, two, icmpLimit(0)); got != lim {
+			t.Fatalf("two types, limit 0: %s", got)
+		}
+		if got := decodeCode(t, two, icmpLimit(2)); got != "ok" {
+			t.Fatalf("two types, limit 2: %s", got)
+		}
+	})
+	t.Run("first record over the limit wins", func(t *testing.T) {
+		r := icmpListsRuleset(three, three, three)
+		r.Rules[2].Layer = 0 // bad_layer, in a later record
+		if got := decodeCode(t, r, icmpLimit(5)); got != lim {
+			t.Fatalf("got %s", got)
+		}
+		if got := decodeCode(t, r, icmpLimit(100)); got != string(CodeBadLayer) {
+			t.Fatalf("control: %s", got)
+		}
+	})
+	t.Run("bad icmp types is checked before the limit", func(t *testing.T) {
+		r := minimalRuleset() // TCP record
+		r.Rules[0].ICMPTypes = three
+		for _, n := range []uint32{0, 2, 100} {
+			if got := decodeCode(t, r, icmpLimit(n)); got != string(CodeBadICMPTypes) {
+				t.Fatalf("limit %d: %s", n, got)
+			}
+		}
+	})
+}
+
+// TestICMPLimitCheckedBeforeSigning pins the controller's pre-signing check
+// (§20, Limits): an encoded ruleset over MAX_ICMP_TYPES fails Decode with
+// DefaultLimits.
+func TestICMPLimitCheckedBeforeSigning(t *testing.T) {
+	var all [32]byte
+	for i := range all {
+		all[i] = 0xff
+	}
+	lists := make([][32]byte, 16)
+	for i := range lists {
+		lists[i] = all
+	}
+	if got := decodeCode(t, icmpListsRuleset(lists...), DefaultLimits); got != "ok" {
+		t.Fatalf("4096 types: %s", got)
+	}
+	lists = append(lists, icmpTypes(1, 2))
+	if got := decodeCode(t, icmpListsRuleset(lists...), DefaultLimits); got != string(CodeLimitExceeded) {
+		t.Fatalf("4098 types: %s", got)
+	}
+}
+
 func FuzzDecode(f *testing.F) {
 	for _, v := range buildVectors(f) {
 		f.Add(v.ruleset)

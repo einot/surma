@@ -15,7 +15,7 @@
 mod common;
 
 use common::*;
-use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, Mode, Prefix, SetDecl};
+use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, Limits, Mode, Prefix, SetDecl};
 use surma_nft::{
     AddrField, Batch, CHAINS, ChainName, Expr, Host, HostConfig, Marker, Plan, PortField,
     encode_batch, max_batch_len,
@@ -40,6 +40,7 @@ const ELEM_KEY: u16 = 1;
 const ELEM_FLAGS: u16 = 3;
 const DATA_VALUE: u16 = 1;
 
+const SET_CONSTANT: u32 = 0x2;
 const SET_ANONYMOUS_CONSTANT: u32 = 0x3;
 const SET_INTERVAL: u32 = 0x4;
 const INTERVAL_END: u32 = 0x1;
@@ -494,23 +495,134 @@ fn ordinary_batches_are_within_the_bound() {
     assert!(encode_failsafe(&h).len() <= bound);
 }
 
+/// Spec §25 The batch, ADR 0002 U2: at the limits of §20 and the largest host
+/// the bound is 14,630,532 bytes.
+#[test]
+fn the_bound_at_the_limits_and_the_largest_host_is_14_630_532_bytes() {
+    let h = largest_host();
+    assert_eq!(max_batch_len(DEFAULT_LIMITS, &h), 14_630_532);
+}
+
+/// ADR 0002 U2, "The bound": the formula, written out. S, E, R and T are
+/// raised to at least 16, 32, 32 and 32 (I2), L from the raised values, and
+/// B is the 82 rules of the base chains of the largest host, the marker rule
+/// and its 64 failsafe prefixes.
+fn bound_by_the_formula(limits: Limits) -> usize {
+    let s = usize::try_from(limits.max_sets.max(16)).unwrap();
+    let e = usize::try_from(limits.max_set_elements.max(32)).unwrap();
+    let r = usize::try_from(limits.max_rules.max(32)).unwrap();
+    let t = usize::try_from(limits.max_icmp_types.max(32)).unwrap();
+    let l = (t / 2).min(r);
+    let b = 82 + 1 + 64;
+    let mut total = 256;
+    total += s * 180;
+    total += e * 72 + (e / 256) * 80;
+    total += 9 * 100;
+    total += b * 1536;
+    total += 4 * 4352;
+    total += r * 2 * 1536;
+    total += l * 180 + t * 16;
+    total
+}
+
+fn tiny_limits() -> Limits {
+    Limits {
+        max_sets: 1,
+        max_set_elements: 1,
+        max_rules: 1,
+        max_icmp_types: 1,
+    }
+}
+
+#[test]
+fn the_bound_follows_the_formula_of_the_adr_also_below_the_floors() {
+    let h = largest_host();
+    assert_eq!(bound_by_the_formula(DEFAULT_LIMITS), 14_630_532);
+    assert_eq!(
+        max_batch_len(DEFAULT_LIMITS, &h),
+        bound_by_the_formula(DEFAULT_LIMITS)
+    );
+
+    // 16 sets, 32 elements, 32 rules and 32 types: 16 shared sets.
+    assert_eq!(bound_by_the_formula(tiny_limits()), 351_236);
+    assert_eq!(
+        max_batch_len(tiny_limits(), &h),
+        bound_by_the_formula(tiny_limits())
+    );
+}
+
+/// The sets of a batch, as (name, flags, key type, key length, set ID) in the
+/// order sent.
+fn set_messages(list: &[Msg<'_>]) -> Vec<(String, u32, u32, u32, u32)> {
+    of_type(list, NEWSET)
+        .into_iter()
+        .map(|m| {
+            let a = attributes(m);
+            (
+                text(find(&a, SET_NAME).unwrap()).to_string(),
+                be32(find(&a, SET_FLAGS).unwrap()),
+                be32(find(&a, SET_KEY_TYPE).unwrap()),
+                be32(find(&a, SET_KEY_LEN).unwrap()),
+                be32(find(&a, SET_ID).unwrap()),
+            )
+        })
+        .collect()
+}
+
 /// ADR 0002 section 5: the bound covers whatever the limits allow. 1024 sets,
-/// 65536 non-adjacent IPv6 elements and 4096 LOG_DROP rules with all 256 ICMP
-/// types, two set matches and the longest names and labels.
+/// 16384 non-adjacent IPv6 elements, and 4096 LOG_DROP rules, 2048 of them
+/// with a list of two types of their own, which is 2048 shared ICMP sets and
+/// 4096 types, the longest names and labels, and two set matches.
 #[test]
 fn the_largest_batch_the_limits_allow_is_within_the_bound() {
     let h = largest_host();
     let bound = max_batch_len(DEFAULT_LIMITS, &h);
-    let rs = Rs::from_bytes(&heavy_ruleset(1024, 64, 4096));
+    let rs = Rs::from_bytes(&heavy_ruleset(1024, 16, 4096));
     assert_eq!(rs.sets.len(), 1024);
-    assert_eq!(rs.elements.len(), 65536);
+    assert_eq!(rs.elements.len(), 16384);
     assert_eq!(rs.rules.len(), 4096);
 
     let plan = plan_of(&h, &rs);
-    let len = encode(&plan, &rs, 1).len();
-    assert!(len <= bound, "{len} > {bound}");
+    assert_eq!(plan.icmp_lists().len(), 2048);
+    let out = encode(&plan, &rs, 1);
+    assert!(out.len() <= bound, "{} > {bound}", out.len());
+    let shared = set_messages(&messages(&out))
+        .iter()
+        .filter(|s| s.1 == SET_CONSTANT)
+        .count();
+    assert_eq!(shared, 2048);
     let failsafe = encode_failsafe(&h).len();
     assert!(failsafe <= bound, "{failsafe} > {bound}");
+}
+
+/// 16 records of 256 types are 4096 types, the most the limit allows, and a
+/// list of 256 types is the longest. One list is one set, so the same bitmap
+/// for ICMP and ICMPv6 makes two.
+#[test]
+fn sixteen_records_of_256_types_are_within_the_bound() {
+    let h = largest_host();
+    let bound = max_batch_len(DEFAULT_LIMITS, &h);
+    let rules: Vec<R> = (0..16u8)
+        .map(|i| {
+            let protocol = if i.is_multiple_of(2) { ICMP } else { ICMPV6 };
+            let mut r = R::new(i + 1, PLATFORM, IN, LOG_DROP, protocol);
+            r.types = [0xff; 32];
+            r
+        })
+        .collect();
+    let rs = Rs::from_bytes(&ruleset_bytes(7, ENFORCE, &[], &[], &rules));
+
+    let plan = plan_of(&h, &rs);
+    assert_eq!(plan.icmp_lists().len(), 2);
+    let out = encode(&plan, &rs, 1);
+    assert!(out.len() <= bound, "{} > {bound}", out.len());
+    let list = messages(&out);
+    let shared = set_messages(&list)
+        .into_iter()
+        .filter(|s| s.1 == SET_CONSTANT)
+        .map(|s| s.0)
+        .collect::<Vec<_>>();
+    assert_eq!(shared, ["ICMP_1", "ICMP_2"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,16 +1263,20 @@ fn one_icmp_type_is_a_comparison() {
     }
 }
 
+/// Spec §25: the fixed lists of `input` (rules 12 and 13 here) are anonymous
+/// sets, each created just before its rule.
 #[test]
-fn several_icmp_types_are_a_lookup_in_the_set_just_before() {
+fn several_icmp_types_of_a_fixed_rule_are_a_lookup_in_the_set_just_before() {
     let sent = Sent::of(&variants());
-    let cases: [(Family, u8, u8, &[u8]); 2] = [(V4, 2, 1, &[0, 8, 13]), (V6, 10, 58, &[128, 129])];
+    let cases: [(Family, u8, u8, &[u8]); 2] = [
+        (V4, 2, 1, &[3, 8, 11, 12]),
+        (V6, 10, 58, &[1, 2, 3, 4, 128]),
+    ];
     for (family, nfproto, l4, list) in cases {
         let (got, set) = sent.rule(&[
             Expr::Nfproto(family),
             Expr::L4proto(l4),
             icmp(list),
-            Expr::Counter,
             Expr::Accept,
         ]);
         let want = vec![
@@ -1170,10 +1286,39 @@ fn several_icmp_types_are_a_lookup_in_the_set_just_before() {
             cmp(EQ, &[l4]),
             payload(TRANSPORT, 0, 1),
             lookup("__set%d", set.expect("an anonymous set")),
+            accept(),
+        ];
+        assert_eq!(got, want, "{family:?}");
+    }
+}
+
+/// Spec §25, ADR 0002 "Netlink encoding": a record's list is a lookup in the
+/// shared set `ICMP_<index + 1>` with the set ID `number of SetDecls + index +
+/// 1`, and no anonymous set precedes the rule. `variants()` has two named sets.
+#[test]
+fn several_icmp_types_of_a_record_are_a_lookup_in_a_shared_set() {
+    let sent = Sent::of(&variants());
+    let cases: [(Family, u8, u8, u16); 2] = [(V4, 2, 1, 0), (V6, 10, 58, 1)];
+    for (family, nfproto, l4, index) in cases {
+        let (got, anonymous) = sent.rule(&[
+            Expr::Nfproto(family),
+            Expr::L4proto(l4),
+            Expr::IcmpTypeInSet { index },
+            Expr::Counter,
+            Expr::Accept,
+        ]);
+        let want = vec![
+            meta(META_NFPROTO),
+            cmp(EQ, &[nfproto]),
+            meta(META_L4PROTO),
+            cmp(EQ, &[l4]),
+            payload(TRANSPORT, 0, 1),
+            lookup(&format!("ICMP_{}", index + 1), 3 + u32::from(index)),
             counter(),
             accept(),
         ];
         assert_eq!(got, want, "{family:?}");
+        assert_eq!(anonymous, None, "{family:?}");
     }
 }
 
@@ -1327,6 +1472,13 @@ fn kernel_exprs(x: Expr, sets: &[SetDecl], anonymous: Option<u32>) -> Vec<Node> 
                 _ => vec![load, lookup("__set%d", anonymous.expect("a set"))],
             }
         }
+        Expr::IcmpTypeInSet { index } => {
+            let id = u32::try_from(sets.len()).unwrap() + u32::from(index) + 1;
+            vec![
+                payload(TRANSPORT, 0, 1),
+                lookup(&format!("ICMP_{}", index + 1), id),
+            ]
+        }
         Expr::Hoplimit(n) => vec![payload(NETWORK, 7, 1), cmp(EQ, &[n])],
         Expr::CtState(m) => vec![ct(), bitwise(&m.to_ne_bytes()), cmp(NEQ, &[0; 4])],
         Expr::Iif(i) => word(META_IIF, i),
@@ -1389,4 +1541,184 @@ fn every_rule_is_sent_as_the_table_says() {
     let mut out = Vec::new();
     encode_batch(&batch, 1, &mut out).unwrap();
     assert_every_rule(&plan, &out, &[], "failsafe");
+}
+
+// ---------------------------------------------------------------------------
+// Shared ICMP sets (spec §25 "The batch"; ADR 0002 U2, "Netlink encoding")
+// ---------------------------------------------------------------------------
+
+type Elements = Vec<(Vec<u8>, bool)>;
+
+/// (set ID, elements in order) of each NEWSETELEM of the set `name`.
+fn element_messages(list: &[Msg<'_>], name: &str) -> Vec<(u32, Elements)> {
+    of_type(list, NEWSETELEM)
+        .into_iter()
+        .filter(|m| text(find(&attributes(m), ELEM_LIST_SET).unwrap()) == name)
+        .map(|m| {
+            let id = be32(find(&attributes(m), ELEM_LIST_SET_ID).unwrap());
+            (id, elements_of(m))
+        })
+        .collect()
+}
+
+/// One-byte keys without the interval flag, one per type.
+fn keys(list: &[u8]) -> Elements {
+    list.iter().map(|t| (vec![*t], false)).collect()
+}
+
+/// Two named sets, then records with lists: `ICMP_1` is used by two rules.
+fn shared_ruleset() -> Rs {
+    let sets = [(4, "s_v4".to_string()), (6, "s_v6".to_string())];
+    let elements = [
+        (0, 4, 24, a4([10, 1, 1, 0])),
+        (1, 6, 64, a6([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0])),
+    ];
+    let rules = [
+        R::new(1, PLATFORM, IN, ACCEPT, TCP)
+            .with_src(M::Set(0))
+            .dport(22, 22),
+        R::new(2, TENANT, IN, ACCEPT, ICMP).icmp(&[13, 0, 8]),
+        R::new(3, TEAM, IN, LOG_DROP, ICMPV6).icmp(&[129, 128]),
+        R::new(4, TEAM, OUT, ACCEPT, ICMP).icmp(&[0, 8, 13]),
+        R::new(5, TEAM, OUT, DROP, TCP).with_dst(M::Set(1)),
+    ];
+    Rs::from_bytes(&ruleset_bytes(9, ENFORCE, &sets, &elements, &rules))
+}
+
+/// Spec §25 The batch: after the ruleset's named sets and before the first
+/// NEWCHAIN, each shared set is a NEWSET and one NEWSETELEM; its flags are
+/// exactly the constant flag; key type 14 for ICMP, 29 for ICMPv6, length 1;
+/// IDs continue from the ruleset's sets and the anonymous sets follow.
+#[test]
+fn shared_icmp_sets_follow_the_named_sets_and_come_before_the_chains() {
+    let sent = Sent::of(&shared_ruleset());
+    let list = messages(&sent.out);
+    let kinds: Vec<u16> = list[1..list.len() - 1]
+        .iter()
+        .map(|m| m.ty & 0xff)
+        .collect();
+
+    assert_eq!(&kinds[..3], [NEWTABLE, DELTABLE, NEWTABLE]);
+    for two in kinds[3..11].chunks(2) {
+        assert_eq!(two, [NEWSET, NEWSETELEM], "a named or shared set");
+    }
+    assert_eq!(&kinds[11..20], [NEWCHAIN; 9]);
+    for m in &list[4..12] {
+        assert_eq!(m.flags & !NLM_F_ACK, NLM_F_REQUEST | NLM_F_CREATE);
+    }
+
+    let sets = set_messages(&list);
+    let want = [
+        ("s_v4", SET_INTERVAL, 7, 4, 1),
+        ("s_v6", SET_INTERVAL, 8, 16, 2),
+        ("ICMP_1", SET_CONSTANT, 14, 1, 3),
+        ("ICMP_2", SET_CONSTANT, 29, 1, 4),
+        ("__set%d", SET_ANONYMOUS_CONSTANT, 29, 1, 5),
+        ("__set%d", SET_ANONYMOUS_CONSTANT, 29, 1, 6),
+        ("__set%d", SET_ANONYMOUS_CONSTANT, 14, 1, 7),
+        ("__set%d", SET_ANONYMOUS_CONSTANT, 29, 1, 8),
+    ];
+    assert_eq!(sets.len(), want.len());
+    for (got, want) in sets.iter().zip(want) {
+        assert_eq!((got.0.as_str(), got.1, got.2, got.3, got.4), want);
+    }
+
+    // The two lists, one message each, with the set's name and ID.
+    let first = element_messages(&list, "ICMP_1");
+    assert_eq!(first, [(3, keys(&[0, 8, 13]))]);
+    let second = element_messages(&list, "ICMP_2");
+    assert_eq!(second, [(4, keys(&[128, 129]))]);
+}
+
+/// Every rule of a shared list looks it up by the set's name and ID, after the
+/// load of the type, and no anonymous set precedes it.
+#[test]
+fn rules_look_up_the_shared_set_by_name_and_id() {
+    let sent = Sent::of(&shared_ruleset());
+    let list = messages(&sent.out);
+
+    let mut uses = Vec::new();
+    for (i, rule) in sent.plan.rules().iter().enumerate() {
+        for x in rule.exprs() {
+            let Expr::IcmpTypeInSet { index } = x else {
+                continue;
+            };
+            let want = [
+                payload(TRANSPORT, 0, 1),
+                lookup(&format!("ICMP_{}", index + 1), 2 + u32::from(*index) + 1),
+            ];
+            let got = expressions(&list, i);
+            assert!(got.windows(2).any(|w| w == want), "rule {i}: {got:?}");
+            assert_eq!(anonymous_before(&list, i), None, "rule {i}");
+            uses.push(*index);
+        }
+    }
+    // tenant_in, the LOG_DROP pair in team_in, team_out.
+    assert_eq!(uses, [0, 1, 1, 0]);
+}
+
+/// The sets are sent in number order, which is not the order of their names
+/// as text, and the tenth is `ICMP_10`.
+#[test]
+fn the_tenth_shared_set_is_icmp_10_and_the_sets_are_in_number_order() {
+    let rs = Rs::from_bytes(&ruleset_bytes(3, ENFORCE, &[], &[], &pair_records(10)));
+    let sent = Sent::of(&rs);
+    let list = messages(&sent.out);
+
+    let shared: Vec<(String, u32, u32)> = set_messages(&list)
+        .into_iter()
+        .filter(|s| s.1 == SET_CONSTANT)
+        .map(|s| (s.0, s.2, s.4))
+        .collect();
+    let want: Vec<(String, u32, u32)> = (1..=10).map(|n| (format!("ICMP_{n}"), 29, n)).collect();
+    assert_eq!(shared, want);
+
+    // pair(9) is types 0 and 137.
+    let tenth = element_messages(&list, "ICMP_10");
+    assert_eq!(tenth, [(10, keys(&[0, 137]))]);
+    let at = sent
+        .plan
+        .rules()
+        .iter()
+        .position(|r| r.exprs().contains(&Expr::IcmpTypeInSet { index: 9 }))
+        .unwrap();
+    assert!(expressions(&list, at).contains(&lookup("ICMP_10", 10)));
+}
+
+/// Spec §25: the four lists of `input` stay anonymous even if a record has the
+/// same list; the record's list is a shared set and comes first.
+#[test]
+fn a_record_with_the_list_of_a_fixed_rule_does_not_use_its_anonymous_set() {
+    let mut r = R::new(1, TEAM, IN, ACCEPT, ICMPV6);
+    r.types = types(&[133, 134, 135, 136]);
+    let rs = Rs::from_bytes(&ruleset_bytes(3, ENFORCE, &[], &[], &[r]));
+    let sent = Sent::of(&rs);
+    let list = messages(&sent.out);
+
+    let flags: Vec<u32> = set_messages(&list).iter().map(|s| s.1).collect();
+    let anon = SET_ANONYMOUS_CONSTANT;
+    let want = [SET_CONSTANT, anon, anon, anon, anon];
+    assert_eq!(flags, want);
+    let shared = element_messages(&list, "ICMP_1");
+    assert_eq!(shared, [(1, keys(&[133, 134, 135, 136]))]);
+    assert_every_rule(&sent.plan, &sent.out, &rs.sets, "both kinds");
+}
+
+/// A list of all 256 types is one NEWSETELEM of 256 one-byte keys, ascending.
+#[test]
+fn a_list_of_all_256_types_is_one_message_in_ascending_order() {
+    let mut r = R::new(1, TEAM, IN, DROP, ICMPV6);
+    r.types = [0xff; 32];
+    let rs = Rs::from_bytes(&ruleset_bytes(3, ENFORCE, &[], &[], &[r]));
+    let sent = Sent::of(&rs);
+    let list = messages(&sent.out);
+
+    let sets = set_messages(&list);
+    let shared: Vec<_> = sets.iter().filter(|s| s.1 == SET_CONSTANT).collect();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].0, "ICMP_1");
+    assert_eq!((shared[0].2, shared[0].3, shared[0].4), (29, 1, 1));
+
+    let all: Vec<u8> = (0..=255).collect();
+    assert_eq!(element_messages(&list, "ICMP_1"), [(1, keys(&all))]);
 }

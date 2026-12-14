@@ -18,7 +18,7 @@ use common::*;
 use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, Mode, Prefix};
 use surma_nft::{
     AddrField, Address, CHAINS, ChainName, ConfigError, Expr, HELPER_SCHEMA, Host, HostConfig,
-    MAX_CONTROLLER_ADDRESSES, MAX_FAILSAFE_PREFIXES, Marker, Plan, Policy, PortField,
+    IcmpList, MAX_CONTROLLER_ADDRESSES, MAX_FAILSAFE_PREFIXES, Marker, Plan, Policy, PortField,
 };
 
 const FAM4: Family = Family::Ipv4;
@@ -72,6 +72,28 @@ fn dport(first: u16, last: u16) -> Expr {
 
 fn icmp(list: &[u8]) -> Expr {
     Expr::IcmpType { types: types(list) }
+}
+
+/// A record's list: the shared ICMP set `ICMP_<index + 1>`.
+fn icmp_set(index: u16) -> Expr {
+    Expr::IcmpTypeInSet { index }
+}
+
+fn icmp_list(family: Family, list: &[u8]) -> IcmpList {
+    IcmpList {
+        family,
+        types: types(list),
+    }
+}
+
+/// `Plan::icmp_lists()[index]` is the list `list` of the protocol of `family`.
+fn assert_list(plan: &Plan, index: usize, family: Family, list: &[u8]) {
+    assert_eq!(
+        plan.icmp_lists().get(index),
+        Some(&icmp_list(family, list)),
+        "set {}",
+        index + 1
+    );
 }
 
 fn full(a: &Address) -> Prefix {
@@ -559,7 +581,9 @@ fn records_translate_expression_by_expression() {
         dport(53, 53),
     ];
     let sctp = [Expr::Nfproto(FAM6), Expr::L4proto(132), dst_set(FAM6, 1)];
-    let ping = [Expr::Nfproto(FAM6), Expr::L4proto(58), icmp(&[128, 129])];
+    // The lists are shared ICMP sets, numbered in the order in which the rules
+    // use them: tenant_in comes before team_in.
+    let ping = [Expr::Nfproto(FAM6), Expr::L4proto(58), icmp_set(1)];
     let then = |base: &[Expr], tail: &[Expr]| [base, tail].concat();
 
     let layers = vec![
@@ -599,7 +623,7 @@ fn records_translate_expression_by_expression() {
             &[
                 Expr::Nfproto(FAM4),
                 Expr::L4proto(1),
-                icmp(&[0, 8, 13]),
+                icmp_set(0),
                 Expr::Counter,
                 Expr::Accept,
             ],
@@ -668,6 +692,268 @@ fn records_translate_expression_by_expression() {
 
     let marker = marker_text(9, 1, 'e', 0, &rs.digest);
     assert_rows(&plan, &whole_plan(&marker, layers, true));
+    assert_eq!(plan.icmp_lists().len(), 2);
+    assert_list(&plan, 0, FAM4, &[0, 8, 13]);
+    assert_list(&plan, 1, FAM6, &[128, 129]);
+}
+
+// ---------------------------------------------------------------------------
+// Shared ICMP sets (spec §25 Translation, "Shared ICMP sets"; ADR 0002 U2)
+// ---------------------------------------------------------------------------
+
+fn rs_of(rules: &[R]) -> Rs {
+    Rs::from_bytes(&ruleset_bytes(5, ENFORCE, &[], &[], rules))
+}
+
+/// (chain, index) of every use of a shared ICMP set, in plan order.
+fn uses(plan: &Plan) -> Vec<(ChainName, u16)> {
+    plan.rules()
+        .iter()
+        .flat_map(|r| {
+            r.exprs().iter().filter_map(move |x| match x {
+                Expr::IcmpTypeInSet { index } => Some((r.chain(), *index)),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// A record of ICMP or ICMPv6 with the types `list`.
+fn rec(id: u8, layer: u8, direction: u8, action: u8, protocol: u8, list: &[u8]) -> R {
+    R::new(id, layer, direction, action, protocol).icmp(list)
+}
+
+/// The rule of the ACCEPT record `r<id>` in `chain`, with at most one ICMP
+/// match.
+fn icmp_row(chain: ChainName, id: u8, family: Family, l4: u8, list: Option<Expr>) -> Row {
+    let mut exprs = vec![Expr::Nfproto(family), Expr::L4proto(l4)];
+    exprs.extend(list);
+    exprs.extend([Expr::Counter, Expr::Accept]);
+    let comment = format!("r{id} {}", hex_of(&[id; 8]));
+    row(chain, &exprs, Some(&comment))
+}
+
+/// Spec §25: one type is a comparison, two or more are a lookup in a shared
+/// set, in the place the comparison had; no type matches any.
+#[test]
+fn one_type_stays_a_comparison_and_a_list_becomes_a_shared_set() {
+    let rs = rs_of(&[
+        rec(1, TENANT, IN, ACCEPT, ICMP, &[8]),
+        rec(2, TENANT, IN, ACCEPT, ICMP, &[0, 8]),
+        rec(3, TENANT, IN, ACCEPT, ICMPV6, &[128]),
+        rec(4, TENANT, IN, ACCEPT, ICMPV6, &[128, 129]),
+        rec(5, TENANT, IN, ACCEPT, ICMPV6, &[]),
+    ]);
+    let plan = built(&host(), &rs);
+
+    let tin = ChainName::TenantIn;
+    let layers = vec![
+        icmp_row(tin, 1, FAM4, 1, Some(icmp(&[8]))),
+        icmp_row(tin, 2, FAM4, 1, Some(icmp_set(0))),
+        icmp_row(tin, 3, FAM6, 58, Some(icmp(&[128]))),
+        icmp_row(tin, 4, FAM6, 58, Some(icmp_set(1))),
+        icmp_row(tin, 5, FAM6, 58, None),
+    ];
+    let marker = marker_text(5, 1, 'e', 0, &rs.digest);
+    assert_rows(&plan, &whole_plan(&marker, layers, true));
+    assert_eq!(plan.icmp_lists().len(), 2);
+    assert_list(&plan, 0, FAM4, &[0, 8]);
+    assert_list(&plan, 1, FAM6, &[128, 129]);
+}
+
+/// The same list is one set whatever the layer, direction and action, and both
+/// rules of a LOG_DROP pair use it. The order of the types in the record does
+/// not matter, because it is a bitmap.
+#[test]
+fn one_list_in_every_layer_direction_and_action_is_one_set() {
+    let rs = rs_of(&[
+        rec(1, PLATFORM, IN, ACCEPT, ICMP, &[8, 0]),
+        rec(2, PLATFORM, OUT, DROP, ICMP, &[0, 8]),
+        rec(3, TENANT, IN, LOG_DROP, ICMP, &[8, 0]),
+        rec(4, TEAM, OUT, ACCEPT, ICMP, &[0, 8]),
+    ]);
+    let plan = built(&host(), &rs);
+
+    assert_eq!(plan.icmp_lists().len(), 1);
+    assert_list(&plan, 0, FAM4, &[0, 8]);
+    let want = [
+        (ChainName::PlatformIn, 0),
+        (ChainName::PlatformOut, 0),
+        // The LOG_DROP pair: the log rule and the drop rule.
+        (ChainName::TenantIn, 0),
+        (ChainName::TenantIn, 0),
+        (ChainName::TeamOut, 0),
+    ];
+    assert_eq!(uses(&plan), want);
+}
+
+/// Two lists are the same only with the same protocol.
+#[test]
+fn the_same_bitmap_for_icmp_and_icmpv6_is_two_sets() {
+    let rs = rs_of(&[
+        rec(1, TENANT, IN, ACCEPT, ICMP, &[8, 13]),
+        rec(2, TENANT, IN, ACCEPT, ICMPV6, &[8, 13]),
+        rec(3, TENANT, OUT, ACCEPT, ICMPV6, &[8, 13]),
+        rec(4, TEAM, IN, ACCEPT, ICMP, &[8, 13]),
+    ]);
+    let plan = built(&host(), &rs);
+
+    assert_eq!(plan.icmp_lists().len(), 2);
+    assert_list(&plan, 0, FAM4, &[8, 13]);
+    assert_list(&plan, 1, FAM6, &[8, 13]);
+    let want = [
+        (ChainName::TenantIn, 0),
+        (ChainName::TenantIn, 1),
+        (ChainName::TenantOut, 1),
+        (ChainName::TeamIn, 0),
+    ];
+    assert_eq!(uses(&plan), want);
+}
+
+/// A list with one type more, or one other, is another set.
+#[test]
+fn different_lists_are_different_sets() {
+    let rs = rs_of(&[
+        rec(1, PLATFORM, IN, ACCEPT, ICMP, &[8, 13]),
+        rec(2, PLATFORM, IN, ACCEPT, ICMP, &[8, 13, 14]),
+        rec(3, PLATFORM, IN, ACCEPT, ICMP, &[8, 12]),
+        rec(4, PLATFORM, IN, ACCEPT, ICMP, &[8, 13]),
+    ]);
+    let plan = built(&host(), &rs);
+
+    assert_eq!(plan.icmp_lists().len(), 3);
+    assert_list(&plan, 0, FAM4, &[8, 13]);
+    assert_list(&plan, 1, FAM4, &[8, 13, 14]);
+    assert_list(&plan, 2, FAM4, &[8, 12]);
+    let pin = ChainName::PlatformIn;
+    let want = [(pin, 0), (pin, 1), (pin, 2), (pin, 0)];
+    assert_eq!(uses(&plan), want);
+}
+
+/// The sets are numbered in the order in which the rules, as they are sent,
+/// first use them: chain by chain in the order of the table, not by record.
+#[test]
+fn the_sets_are_numbered_in_the_order_of_the_rules_not_of_the_records() {
+    let rs = rs_of(&[
+        rec(1, PLATFORM, OUT, ACCEPT, ICMP, &[3, 4]),
+        rec(2, PLATFORM, IN, ACCEPT, ICMP, &[5, 6]),
+        rec(3, TENANT, IN, ACCEPT, ICMP, &[3, 4]),
+        rec(4, TEAM, IN, ACCEPT, ICMPV6, &[1, 2]),
+    ]);
+    let plan = built(&host(), &rs);
+
+    // platform_in comes before platform_out.
+    assert_eq!(plan.icmp_lists().len(), 3);
+    assert_list(&plan, 0, FAM4, &[5, 6]);
+    assert_list(&plan, 1, FAM4, &[3, 4]);
+    assert_list(&plan, 2, FAM6, &[1, 2]);
+    let want = [
+        (ChainName::PlatformIn, 0),
+        (ChainName::PlatformOut, 1),
+        (ChainName::TenantIn, 1),
+        (ChainName::TeamIn, 2),
+    ];
+    assert_eq!(uses(&plan), want);
+}
+
+/// Spec §25: the four lists of `input` stay anonymous sets of their own, even
+/// if a record has the same list; the record's rule uses a shared set.
+#[test]
+fn the_fixed_lists_of_input_stay_anonymous_even_if_a_record_has_the_same_list() {
+    let rs = rs_of(&[
+        rec(1, TEAM, IN, ACCEPT, ICMPV6, &[133, 134, 135, 136]),
+        rec(2, TEAM, IN, ACCEPT, ICMP, &[3, 8, 11, 12]),
+        rec(3, TEAM, IN, ACCEPT, ICMPV6, &[130, 131, 132, 143]),
+        rec(4, TEAM, IN, ACCEPT, ICMPV6, &[1, 2, 3, 4, 128]),
+    ]);
+    let plan = built(&host(), &rs);
+
+    let team = ChainName::TeamIn;
+    let layers = vec![
+        icmp_row(team, 1, FAM6, 58, Some(icmp_set(0))),
+        icmp_row(team, 2, FAM4, 1, Some(icmp_set(1))),
+        icmp_row(team, 3, FAM6, 58, Some(icmp_set(2))),
+        icmp_row(team, 4, FAM6, 58, Some(icmp_set(3))),
+    ];
+    // `whole_plan` has the fixed `input` rules with `IcmpType`.
+    let marker = marker_text(5, 1, 'e', 0, &rs.digest);
+    assert_rows(&plan, &whole_plan(&marker, layers, true));
+    assert_eq!(plan.icmp_lists().len(), 4);
+    assert_list(&plan, 0, FAM6, &[133, 134, 135, 136]);
+    assert_list(&plan, 1, FAM4, &[3, 8, 11, 12]);
+    assert_list(&plan, 2, FAM6, &[130, 131, 132, 143]);
+    assert_list(&plan, 3, FAM6, &[1, 2, 3, 4, 128]);
+}
+
+/// A ruleset without lists has no shared set, and neither has the failsafe,
+/// which has no records.
+#[test]
+fn there_are_no_shared_sets_without_lists_and_none_in_the_failsafe() {
+    let h = host();
+    for name in ["reference", "minimal", "audit_mode"] {
+        let plan = built(&h, &Rs::vector(name));
+        assert!(plan.icmp_lists().is_empty(), "{name}");
+    }
+
+    let mut plan = Plan::new(DEFAULT_LIMITS, &h);
+    assert!(plan.icmp_lists().is_empty(), "a new plan");
+    plan.build_ruleset(&h, &Rs::from_bytes(&heavy_ruleset(2, 1, 4096)).view());
+    assert!(!plan.icmp_lists().is_empty());
+    plan.build_failsafe(&h, &failsafe_marker(Mode::Enforce));
+    assert!(plan.icmp_lists().is_empty(), "the failsafe");
+}
+
+/// Building again replaces the lists, as it replaces the rules.
+#[test]
+fn a_rebuilt_plan_keeps_no_list_of_the_one_before() {
+    let h = host();
+    let first = rs_of(&[rec(1, PLATFORM, IN, ACCEPT, ICMP, &[8, 13])]);
+    let second = rs_of(&[rec(1, PLATFORM, IN, ACCEPT, ICMPV6, &[128, 129])]);
+    let mut plan = Plan::new(DEFAULT_LIMITS, &h);
+
+    plan.build_ruleset(&h, &first.view());
+    assert_eq!(plan.icmp_lists().len(), 1);
+    assert_list(&plan, 0, FAM4, &[8, 13]);
+    plan.build_ruleset(&h, &second.view());
+    assert_eq!(plan.icmp_lists().len(), 1);
+    assert_list(&plan, 0, FAM6, &[128, 129]);
+    assert_eq!(uses(&plan), [(ChainName::PlatformIn, 0)]);
+    plan.build_ruleset(&h, &first.view());
+    assert_eq!(plan.icmp_lists().len(), 1);
+    assert_list(&plan, 0, FAM4, &[8, 13]);
+    plan.build_ruleset(&h, &Rs::vector("minimal").view());
+    assert!(plan.icmp_lists().is_empty());
+}
+
+/// Spec §25: at the limits of §20 there are at most 2048 shared sets, and the
+/// plan holds them all: `heavy_ruleset` has 2048 distinct two-type lists, then
+/// records with one type, which need none.
+#[test]
+fn the_largest_ruleset_has_2048_shared_sets() {
+    let h = host();
+    let rs = Rs::from_bytes(&heavy_ruleset(2, 1, 4096));
+    let plan = built(&h, &rs);
+
+    assert_eq!(plan.icmp_lists().len(), 2048);
+    for (i, entry) in plan.icmp_lists().iter().enumerate() {
+        assert_eq!(*entry, icmp_list(FAM6, &pair(i)), "set {}", i + 1);
+    }
+    let mut want: Vec<(ChainName, u16)> = Vec::new();
+    for i in 0..2048u16 {
+        // The log rule and the drop rule of each LOG_DROP record.
+        want.push((ChainName::PlatformIn, i));
+        want.push((ChainName::PlatformIn, i));
+    }
+    assert_eq!(uses(&plan), want);
+}
+
+/// Spec §20 Limits as decided on 2026-12-13 (ADR 0002 T3, U3).
+#[test]
+fn the_default_limits_have_the_spec_values() {
+    assert_eq!(DEFAULT_LIMITS.max_sets, 1024);
+    assert_eq!(DEFAULT_LIMITS.max_set_elements, 16384);
+    assert_eq!(DEFAULT_LIMITS.max_rules, 4096);
+    assert_eq!(DEFAULT_LIMITS.max_icmp_types, 4096);
 }
 
 // ---------------------------------------------------------------------------

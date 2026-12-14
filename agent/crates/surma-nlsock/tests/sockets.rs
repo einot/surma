@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use surma_ipc::Backend;
-use surma_nft::{Events, Kernel, NetlinkKernel, Recv, Socket, classify_events};
+use surma_nft::{EventSocket, Events, Kernel, NetlinkKernel, Recv, Socket, classify_events};
 use surma_nlsock::NetlinkSocket;
 
 /// An NEWTABLE event naming `forged`, as another process would write it.
@@ -253,6 +253,104 @@ fn the_kernels_events_for_a_commit_are_classified_as_surmas() {
     let got = classify_all(&datagrams);
     assert!(got.surma_touched, "{got:?}");
     assert!(!got.overrun, "{got:?}");
+}
+
+/// The table names of every NEWTABLE event on the socket, in order.
+fn queued_table_names(events: &mut NetlinkSocket) -> Vec<String> {
+    drain(events)
+        .iter()
+        .flat_map(|datagram| new_table_names(datagram))
+        .collect()
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn after_leave_a_change_made_by_nft_gives_no_datagram() {
+    let _lock = setup();
+    let mut events = events_socket();
+    let mut buf = vec![0u8; BUF];
+
+    assert_eq!(events.leave(), Ok(()));
+    nft_ok(&["add", "table", "ip", "l1"]);
+    nft_ok(&["add", "table", "ip", "l2"]);
+
+    assert_eq!(events.recv(&mut buf, false), Ok(Recv::WouldBlock));
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn a_datagram_queued_before_leave_is_still_received_after_it() {
+    let _lock = setup();
+    let mut events = events_socket();
+    nft_ok(&["add", "table", "ip", "q1"]);
+
+    assert_eq!(events.leave(), Ok(()));
+    nft_ok(&["add", "table", "ip", "q2"]);
+
+    assert_eq!(queued_table_names(&mut events), ["q1"]);
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn after_join_the_next_change_is_received() {
+    let _lock = setup();
+    let mut events = events_socket();
+
+    assert_eq!(events.leave(), Ok(()));
+    nft_ok(&["add", "table", "ip", "j1"]);
+    assert_eq!(events.join(), Ok(()));
+    nft_ok(&["add", "table", "ip", "j2"]);
+
+    assert_eq!(queued_table_names(&mut events), ["j2"]);
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn the_port_id_is_the_same_before_between_and_after_leave_and_join() {
+    let _lock = setup();
+    let mut events = events_socket();
+
+    let before = events.port_id().expect("port ID before");
+    assert_ne!(before, 0);
+    assert_eq!(events.leave(), Ok(()));
+    let between = events.port_id().expect("port ID between");
+    assert_eq!(events.join(), Ok(()));
+    let after = events.port_id().expect("port ID after");
+
+    assert_eq!(between, before);
+    assert_eq!(after, before);
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn leave_and_join_twice_are_ok_and_change_nothing() {
+    let _lock = setup();
+    let mut events = events_socket();
+
+    assert_eq!(events.join(), Ok(()), "join while in the group");
+    assert_eq!(events.leave(), Ok(()));
+    assert_eq!(events.leave(), Ok(()), "leave while out of the group");
+    nft_ok(&["add", "table", "ip", "d1"]);
+    assert_eq!(events.join(), Ok(()));
+    assert_eq!(events.join(), Ok(()), "join while in the group again");
+    nft_ok(&["add", "table", "ip", "d2"]);
+
+    assert_eq!(queued_table_names(&mut events), ["d2"]);
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn leave_and_join_on_a_command_socket_return_95_and_do_nothing() {
+    let _lock = setup();
+    let mut command = open_command(65536);
+    let port = command.port_id().expect("port ID");
+
+    assert_eq!(command.leave(), Err(95));
+    assert_eq!(command.join(), Err(95));
+
+    assert_eq!(command.port_id(), Ok(port));
+    let mut buf = vec![0u8; BUF];
+    assert_eq!(command.recv(&mut buf, false), Ok(Recv::WouldBlock));
 }
 
 #[test]

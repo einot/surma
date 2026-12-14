@@ -22,8 +22,8 @@ use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, Limits, Mode, Prefix};
 use surma_ipc::{ApplyError, Backend, StartupReason, Status, TableState};
 use surma_nft::{
     ApplyFailure, BaseChain, Batch, CHAINS, ChainName, ConfigError, Events, Expr, Fatal, Hook,
-    Host, InitError, Kernel, Marker, Millis, NftBackend, Observed, ObservedChain, ObservedSet,
-    Plan, Policy, QueryError,
+    Host, IcmpList, InitError, Kernel, Marker, Millis, NftBackend, Observed, ObservedChain,
+    ObservedSet, Plan, Policy, QueryError,
 };
 
 // ---------------------------------------------------------------------------
@@ -46,6 +46,7 @@ struct Applied {
     marker: Marker,
     input_policy: Option<Policy>,
     rows: Vec<Row>,
+    icmp_lists: Vec<IcmpList>,
     sets: Vec<(u16, Family, String)>,
     elements: Vec<(u16, Prefix)>,
 }
@@ -55,6 +56,7 @@ fn capture(batch: &Batch<'_>) -> Applied {
         marker: *batch.plan.marker(),
         input_policy: batch.plan.policy(ChainName::Input),
         rows: rows(batch.plan.rules()),
+        icmp_lists: batch.plan.icmp_lists().to_vec(),
         sets: batch
             .sets
             .iter()
@@ -280,13 +282,32 @@ fn start(table: Observed) -> B {
 }
 
 /// Started over no table, `minimal` committed, and the kernel showing what that
-/// batch built.
-fn committed_minimal() -> (B, Rs) {
+/// batch built. The read after the batch (spec §42) is still due.
+fn committed_minimal_unsettled() -> (B, Rs) {
     let mut b = start(absent());
     let rs = Rs::vector("minimal");
     b.commit(&rs.view()).unwrap();
     b.kernel_mut().table = Ok(minimal_table());
     (b, rs)
+}
+
+/// As `committed_minimal_unsettled`, after the pass that makes the read after
+/// the batch: it finds the table equal to the target, so nothing is due and
+/// nothing was re-applied.
+fn committed_minimal() -> (B, Rs) {
+    let (mut b, rs) = committed_minimal_unsettled();
+    tick(&mut b, 0, Some(&rs));
+    assert_eq!(b.next_deadline(), None);
+    assert_eq!(applies(&b), 1, "nothing to restore");
+    assert_eq!(b.fatal(), None);
+    (b, rs)
+}
+
+/// The pass that makes the read after a batch, with the kernel showing `table`,
+/// which is what the batch built.
+fn settle(b: &mut B, now: u64, committed: Option<&Rs>, table: Observed) {
+    b.kernel_mut().table = Ok(table);
+    tick(b, now, committed);
 }
 
 fn count(b: &B, call: Call) -> usize {
@@ -313,6 +334,27 @@ fn tick(b: &mut B, now: u64, committed: Option<&Rs>) {
     b.service(Millis(now), view.as_ref());
 }
 
+/// Spec §35, ADR 0002 assumption 63: a fatal backend makes no kernel call of
+/// any kind. Passes (with and without the committed ruleset, with an event
+/// queued) and the three batch methods return at once, and `fatal()` keeps its
+/// first value.
+fn assert_silent(b: &mut B, committed: &Rs, fatal: Fatal) {
+    assert_eq!(b.fatal(), Some(fatal), "precondition");
+    let calls = b.kernel().calls.len();
+    b.kernel_mut().events.push_back(Ok(touched()));
+    tick(b, 10_000, Some(committed));
+    notify(b, 20_000, Some(committed));
+    tick(b, 30_000, None);
+    assert_eq!(b.commit(&committed.view()), Err(ApplyError { errno: 0 }));
+    assert_eq!(b.failsafe_enter(), Err(ApplyError { errno: 0 }));
+    assert_eq!(
+        b.failsafe_leave(&committed.view()),
+        Err(ApplyError { errno: 0 })
+    );
+    assert_eq!(b.kernel().calls.len(), calls, "no kernel call");
+    assert_eq!(b.fatal(), Some(fatal), "the first cause is kept");
+}
+
 fn view_of(b: &mut B) -> (TableState, u64, [u8; 32], bool) {
     let t = b.table();
     (t.state, t.generation, t.digest, t.failsafe_active)
@@ -335,7 +377,7 @@ fn fresh_status() -> Status {
         format_version: 1,
         supported_features: 0,
         max_sets: 1024,
-        max_set_elements: 65536,
+        max_set_elements: 16384,
         max_rules: 4096,
     }
 }
@@ -359,11 +401,12 @@ fn new_reads_generation_probes_reads_the_table_and_counts_chains() {
     assert_eq!(b.next_deadline(), None);
 }
 
-/// Spec §25 Kernel features, ADR 0002 revision R4: the full ENFORCE batch of
-/// the reference ruleset with one TCP REJECT record appended, a copy of
-/// `sctp-reject` labelled `probe-tcp-reset`.
+/// Spec §25 Kernel features, ADR 0002 revisions R4 and U2: the full ENFORCE
+/// batch of the reference ruleset with two records appended: a TCP REJECT, a
+/// copy of `sctp-reject` labelled `probe-tcp-reset`, and a TEAM INBOUND ACCEPT
+/// of ICMP types 8 and 13 labelled `probe-icmp-types`.
 #[test]
-fn the_probe_is_the_reference_ruleset_with_a_tcp_reject_appended() {
+fn the_probe_is_the_reference_ruleset_with_two_records_appended() {
     let b = start(absent());
     let rs = Rs::vector("reference");
     let h = host();
@@ -378,7 +421,50 @@ fn the_probe_is_the_reference_ruleset_with_a_tcp_reject_appended() {
     assert_eq!(probed.elements.len(), 8);
     assert_eq!(applies(&b), 0, "the probe is not an apply");
 
+    // ADR 0002 U2: the ICMP record has index 13, the last of the 14, so its rule
+    // is the last rule of `team_in` that comes from a record.
+    let team_comments: Vec<&str> = probed
+        .rows
+        .iter()
+        .filter(|r| r.0 == ChainName::TeamIn)
+        .filter_map(|r| r.2.as_deref())
+        .collect();
+    assert!(
+        team_comments
+            .last()
+            .is_some_and(|c| c.starts_with("probe-icmp-types ")),
+        "{team_comments:?}"
+    );
+
+    // The record of two ICMP types: one rule in a shared set, the only one.
     let mut others = probed.rows.clone();
+    let at = others
+        .iter()
+        .position(|r| {
+            r.2.as_deref()
+                .is_some_and(|c| c.starts_with("probe-icmp-types "))
+        })
+        .expect("the record of ICMP types");
+    let icmp_rule = others.remove(at);
+    let want = (
+        ChainName::TeamIn,
+        vec![
+            X::E(Expr::Nfproto(Family::Ipv4)),
+            X::E(Expr::L4proto(1)),
+            X::E(Expr::IcmpTypeInSet { index: 0 }),
+            X::E(Expr::Counter),
+            X::E(Expr::Accept),
+        ],
+    );
+    assert_eq!((icmp_rule.0, icmp_rule.1), want);
+    assert_eq!(
+        probed.icmp_lists,
+        [IcmpList {
+            family: Family::Ipv4,
+            types: types(&[8, 13]),
+        }]
+    );
+
     let at = others
         .iter()
         .position(|r| {
@@ -440,6 +526,7 @@ fn form(x: &X) -> &'static str {
         Expr::Port { .. } => "Port, range",
         Expr::IcmpType { types } if type_count(types) == 1 => "IcmpType, one",
         Expr::IcmpType { .. } => "IcmpType, several",
+        Expr::IcmpTypeInSet { .. } => "IcmpTypeInSet",
         Expr::Hoplimit(_) => "Hoplimit",
         Expr::CtState(_) => "CtState",
         Expr::Iif(_) => "Iif",
@@ -457,7 +544,7 @@ fn form(x: &X) -> &'static str {
     }
 }
 
-const FORMS: [&str; 23] = [
+const FORMS: [&str; 24] = [
     "Nfproto",
     "L4proto",
     "Addr, full length",
@@ -468,6 +555,7 @@ const FORMS: [&str; 23] = [
     "Port, range",
     "IcmpType, one",
     "IcmpType, several",
+    "IcmpTypeInSet",
     "Hoplimit",
     "CtState",
     "Iif",
@@ -566,8 +654,9 @@ fn a_startup_read_that_stays_inconsistent_is_an_error() {
 fn more_than_65535_sets_cannot_be_configured() {
     let limits = |max_sets| Limits {
         max_sets,
-        max_set_elements: 65536,
+        max_set_elements: 16384,
         max_rules: 4096,
+        max_icmp_types: 4096,
     };
     assert_eq!(
         NftBackend::new(host(), limits(65536), Fake::new(absent())).err(),
@@ -812,6 +901,7 @@ fn an_ambiguous_outcome_is_fatal_in_every_batch_method() {
         assert_eq!(result, Err(ApplyError { errno: 0 }), "method {method}");
         assert_eq!(b.fatal(), Some(Fatal::Ambiguous));
         assert_eq!(view_of(&mut b), view);
+        let calls = b.kernel().calls.len();
 
         let sent = applies(&b);
         assert_eq!(b.commit(&rs.view()), Err(ApplyError { errno: 0 }));
@@ -824,7 +914,9 @@ fn an_ambiguous_outcome_is_fatal_in_every_batch_method() {
             sent,
             "nothing is applied after a fatal outcome"
         );
+        assert_eq!(b.kernel().calls.len(), calls, "no kernel call at all");
         assert_eq!(b.fatal(), Some(Fatal::Ambiguous));
+        assert_silent(&mut b, &rs, Fatal::Ambiguous);
     }
 }
 
@@ -859,6 +951,7 @@ fn a_ruleset_beyond_the_limits_is_refused_without_a_kernel_call() {
         max_sets: 1,
         max_set_elements: 1,
         max_rules: 1,
+        max_icmp_types: 4096,
     };
     let mut b = NftBackend::new(host(), limits, Fake::new(absent())).unwrap();
     let view = view_of(&mut b);
@@ -875,6 +968,55 @@ fn a_ruleset_beyond_the_limits_is_refused_without_a_kernel_call() {
     assert_eq!(b.fatal(), None);
     assert_eq!(view_of(&mut b), view);
     assert_eq!(b.status(), status);
+}
+
+/// `n` distinct two-type lists, one record each, which the default limits
+/// accept.
+fn lists_ruleset(n: usize) -> Rs {
+    Rs::from_bytes(&ruleset_bytes(8, ENFORCE, &[], &[], &pair_records(n)))
+}
+
+/// Spec §25 The batch, ADR 0002 U2 and R8: a plan that needs more shared ICMP
+/// sets than the limits give (`min(MAX_ICMP_TYPES / 2, MAX_RULES)`) is refused
+/// without a kernel call, as one with too many rules is. With 32 types, the
+/// smallest limit that is not raised (I2), there is room for 16.
+#[test]
+fn a_ruleset_with_more_lists_than_the_limits_give_is_refused_without_a_kernel_call() {
+    let limits = Limits {
+        max_sets: 1024,
+        max_set_elements: 16384,
+        max_rules: 4096,
+        max_icmp_types: 32,
+    };
+    let mut b = NftBackend::new(host(), limits, Fake::new(absent())).unwrap();
+    let view = view_of(&mut b);
+    let status = b.status();
+    let calls = b.kernel().calls.len();
+
+    // EMSGSIZE.
+    assert_eq!(
+        b.commit(&lists_ruleset(17).view()),
+        Err(ApplyError { errno: 90 })
+    );
+    assert_eq!(applies(&b), 0);
+    assert_eq!(b.kernel().calls.len(), calls);
+    assert_eq!(b.fatal(), None);
+    assert_eq!(view_of(&mut b), view);
+    assert_eq!(b.status(), status);
+
+    // The same limits take 16.
+    assert_eq!(b.commit(&lists_ruleset(16).view()), Ok(()));
+    assert_eq!(applies(&b), 1);
+    assert_eq!(last_applied(&b).icmp_lists.len(), 16);
+}
+
+/// The limit on lists is the only one that matters here: all the others are
+/// ample for 17 records.
+#[test]
+fn only_the_icmp_limit_refuses_that_ruleset() {
+    let mut b = start(absent());
+    assert_eq!(b.commit(&lists_ruleset(17).view()), Ok(()));
+    assert_eq!(last_applied(&b).icmp_lists.len(), 17);
 }
 
 #[test]
@@ -1131,6 +1273,7 @@ fn status_reports_the_configured_limits() {
         max_sets: 16,
         max_set_elements: 32,
         max_rules: 48,
+        max_icmp_types: 64,
     };
     let mut b = NftBackend::new(host(), limits, Fake::new(absent())).unwrap();
     let s = b.status();
@@ -1221,7 +1364,11 @@ fn the_table_as_built_is_not_drift_in_any_order() {
     }
     b.kernel_mut().table = Ok(table);
     notify(&mut b, 10_000, Some(&rs));
-    assert_eq!(count(&b, Call::Read), 2, "startup and this check");
+    assert_eq!(
+        count(&b, Call::Read),
+        3,
+        "startup, the read after the commit, and this check"
+    );
     assert_eq!(applies(&b), 1);
     assert!(!b.status().drift_detected);
     assert_eq!(b.next_deadline(), None);
@@ -1377,24 +1524,76 @@ fn the_reference_table_as_built_is_not_drift() {
     assert_eq!(applies(&b), 1);
 }
 
-/// One anonymous set per record rule with more than one ICMP type; each rule of
-/// a LOG_DROP pair has its own.
+/// ADR 0002 U2, spec §42: the target has the four anonymous sets of the fixed
+/// parts and nothing else anonymous, whatever the records; each shared ICMP set
+/// is a named set, `ICMP_<n>`, whose count is its number of types. A list that
+/// two rules share is one set, and a record of one type has none.
 #[test]
-fn anonymous_sets_of_record_rules_are_counted() {
+fn shared_icmp_sets_are_compared_by_name_and_number_of_types() {
     let rules = [
         R::new(1, TENANT, IN, ACCEPT, ICMP).icmp(&[0, 8, 13]),
         R::new(2, TEAM, IN, LOG_DROP, ICMPV6).icmp(&[128, 129]),
         R::new(3, TEAM, IN, ACCEPT, ICMP).icmp(&[8]),
+        R::new(4, TEAM, IN, ACCEPT, ICMP).icmp(&[13, 8, 0]),
     ];
     let rs = Rs::from_bytes(&ruleset_bytes(50, ENFORCE, &[], &[], &rules));
     let marker = marker_text(50, 1, 'e', 0, &rs.digest);
-    let counts = [1, 0, 0, 1, 0, 3, 0, 19, 11];
-    for (anonymous, expect_applies) in [(7, 1), (6, 2), (4, 2), (8, 2)] {
+    // team_in: the LOG_DROP pair and two ACCEPT rules.
+    let counts = [1, 0, 0, 1, 0, 4, 0, 19, 11];
+    let shape = |sets: &[(&str, u32)], anonymous: usize| {
+        observed(&marker, Policy::Drop, counts, sets, anonymous)
+    };
+    let right: [(&str, u32); 2] = [("ICMP_1", 3), ("ICMP_2", 2)];
+
+    // (what is different, the table, applies after the check)
+    let cases = [
+        ("as built", shape(&right, FIXED_ANONYMOUS), 1),
+        ("a set missing", shape(&right[1..], FIXED_ANONYMOUS), 2),
+        ("no set", shape(&[], FIXED_ANONYMOUS), 2),
+        (
+            "a set renamed",
+            shape(&[("ICMP_1", 3), ("ICMP_3", 2)], FIXED_ANONYMOUS),
+            2,
+        ),
+        (
+            "the sets in lower case",
+            shape(&[("icmp_1", 3), ("icmp_2", 2)], FIXED_ANONYMOUS),
+            2,
+        ),
+        (
+            "a type more",
+            shape(&[("ICMP_1", 4), ("ICMP_2", 2)], FIXED_ANONYMOUS),
+            2,
+        ),
+        (
+            "a type fewer",
+            shape(&[("ICMP_1", 3), ("ICMP_2", 1)], FIXED_ANONYMOUS),
+            2,
+        ),
+        (
+            "a set too many",
+            shape(
+                &[("ICMP_1", 3), ("ICMP_2", 2), ("ICMP_3", 2)],
+                FIXED_ANONYMOUS,
+            ),
+            2,
+        ),
+        ("a fifth anonymous set", shape(&right, 5), 2),
+        ("only three anonymous sets", shape(&right, 3), 2),
+        // The same table with the sets in the other order.
+        (
+            "the sets in the other order",
+            shape(&[("ICMP_2", 2), ("ICMP_1", 3)], FIXED_ANONYMOUS),
+            1,
+        ),
+    ];
+    for (what, table, expect_applies) in cases {
         let mut b = start(absent());
         b.commit(&rs.view()).unwrap();
-        b.kernel_mut().table = Ok(observed(&marker, Policy::Drop, counts, &[], anonymous));
+        b.kernel_mut().table = Ok(table);
         notify(&mut b, 10_000, Some(&rs));
-        assert_eq!(applies(&b), expect_applies, "{anonymous} anonymous sets");
+        assert_eq!(applies(&b), expect_applies, "{what}");
+        assert_eq!(b.fatal(), None, "{what}");
     }
 }
 
@@ -1462,8 +1661,16 @@ fn a_successful_reapply_restores_the_target() {
     assert!(!s.drift_detected);
     assert_eq!(s.active_generation, 42);
     assert!(!s.failsafe_active);
-    assert_eq!(b.next_deadline(), None);
     assert_eq!(b.table().state, TableState::Present);
+
+    // A re-apply is a batch too: the read after it is due, and finds the table
+    // equal to the target.
+    assert_eq!(b.next_deadline(), Some(Millis(0)));
+    settle(&mut b, 10_000, Some(&rs), minimal_table());
+    assert_eq!(b.next_deadline(), None);
+    assert_eq!(applies(&b), 2);
+    assert_eq!(b.status().restore_count, 1);
+    assert!(!b.status().drift_detected);
 }
 
 #[test]
@@ -1488,7 +1695,12 @@ fn reapplies_are_limited_to_one_per_second() {
     assert_eq!(count(&b, Call::Read), reads + 1);
     assert_eq!(b.status().restore_count, 2);
     assert!(!b.status().drift_detected);
+
+    // The read after the second re-apply finds the table as built.
+    assert_eq!(b.next_deadline(), Some(Millis(0)));
+    settle(&mut b, 11_000, Some(&rs), minimal_table());
     assert_eq!(b.next_deadline(), None);
+    assert_eq!(applies(&b), 3);
 }
 
 /// Spec §42: a refused re-apply is retried from 1 s doubling to 64 s, and
@@ -1502,6 +1714,11 @@ fn a_refused_reapply_backs_off_from_one_to_sixty_four_seconds() {
     notify(&mut b, now, Some(&rs));
     let mut sent = 2;
     assert_eq!(applies(&b), sent);
+    // A refused re-apply shows its backoff only after the next pass, which
+    // reads and finds the difference still there.
+    assert_eq!(b.next_deadline(), Some(Millis(0)));
+    tick(&mut b, now, Some(&rs));
+    assert_eq!(applies(&b), sent, "the rate limit holds");
 
     for delay in [
         1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 64_000, 64_000,
@@ -1513,6 +1730,9 @@ fn a_refused_reapply_backs_off_from_one_to_sixty_four_seconds() {
         tick(&mut b, now, Some(&rs));
         sent += 1;
         assert_eq!(applies(&b), sent, "at the {delay} ms deadline");
+        // The pass that reads after the refused re-apply.
+        tick(&mut b, now, Some(&rs));
+        assert_eq!(applies(&b), sent, "no second re-apply at {now}");
     }
     let s = b.status();
     assert_eq!(s.restore_count, 0, "only successes are counted");
@@ -1525,11 +1745,15 @@ fn a_refused_reapply_backs_off_from_one_to_sixty_four_seconds() {
     tick(&mut b, now, Some(&rs));
     assert_eq!(b.status().restore_count, 1);
     assert!(!b.status().drift_detected);
+    assert_eq!(b.next_deadline(), Some(Millis(0)));
+    settle(&mut b, now, Some(&rs), minimal_table());
     assert_eq!(b.next_deadline(), None);
 
     b.kernel_mut().apply_default = Err(refused(1));
+    b.kernel_mut().table = Ok(absent());
     now += 100_000;
     notify(&mut b, now, Some(&rs));
+    tick(&mut b, now, Some(&rs));
     assert_eq!(b.next_deadline(), Some(Millis(now + 1_000)));
 }
 
@@ -1540,21 +1764,39 @@ fn any_successful_batch_ends_the_wait_and_resets_the_backoff() {
         b.kernel_mut().table = Ok(absent());
         b.kernel_mut().apply_default = Err(refused(1));
         notify(&mut b, 10_000, Some(&rs));
+        tick(&mut b, 10_000, Some(&rs));
         tick(&mut b, 11_000, Some(&rs));
+        tick(&mut b, 11_000, Some(&rs));
+        tick(&mut b, 13_000, Some(&rs));
         tick(&mut b, 13_000, Some(&rs));
         assert_eq!(b.next_deadline(), Some(Millis(17_000)));
 
         b.kernel_mut().apply_default = Ok(());
-        match method {
-            0 => b.commit(&rs.view()).unwrap(),
-            1 => b.failsafe_enter().unwrap(),
-            _ => b.failsafe_leave(&rs.view()).unwrap(),
-        }
+        let built = match method {
+            0 => {
+                b.commit(&rs.view()).unwrap();
+                minimal_table()
+            }
+            1 => {
+                b.failsafe_enter().unwrap();
+                failsafe_table(42, &vector_digest("minimal"))
+            }
+            _ => {
+                b.failsafe_leave(&rs.view()).unwrap();
+                minimal_table()
+            }
+        };
+        // The batch ends the wait; the read after it is what is due now.
+        assert_eq!(b.next_deadline(), Some(Millis(0)), "method {method}");
+        assert!(!b.status().drift_detected, "method {method}");
+        settle(&mut b, 14_000, Some(&rs), built);
         assert_eq!(b.next_deadline(), None, "method {method}");
         assert!(!b.status().drift_detected, "method {method}");
 
         b.kernel_mut().apply_default = Err(refused(1));
+        b.kernel_mut().table = Ok(absent());
         notify(&mut b, 100_000, Some(&rs));
+        tick(&mut b, 100_000, Some(&rs));
         assert_eq!(b.next_deadline(), Some(Millis(101_000)), "method {method}");
     }
 }
@@ -1565,6 +1807,7 @@ fn a_waiting_reapply_is_dropped_when_the_difference_goes_away() {
     b.kernel_mut().table = Ok(absent());
     b.kernel_mut().applies.push_back(Err(refused(1)));
     notify(&mut b, 10_000, Some(&rs));
+    tick(&mut b, 10_000, Some(&rs));
     assert_eq!(b.next_deadline(), Some(Millis(11_000)));
 
     b.kernel_mut().table = Ok(minimal_table());
@@ -1582,7 +1825,9 @@ fn the_backoff_is_kept_when_a_difference_goes_away_and_returns() {
     b.kernel_mut().table = Ok(absent());
     b.kernel_mut().apply_default = Err(refused(1));
     notify(&mut b, 10_000, Some(&rs));
+    tick(&mut b, 10_000, Some(&rs));
     assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+    tick(&mut b, 11_000, Some(&rs));
     tick(&mut b, 11_000, Some(&rs));
     assert_eq!(b.next_deadline(), Some(Millis(13_000)));
 
@@ -1593,6 +1838,7 @@ fn the_backoff_is_kept_when_a_difference_goes_away_and_returns() {
 
     b.kernel_mut().table = Ok(absent());
     notify(&mut b, 100_000, Some(&rs));
+    tick(&mut b, 100_000, Some(&rs));
     assert_eq!(applies(&b), 4);
     assert_eq!(b.next_deadline(), Some(Millis(104_000)), "not 1 s again");
 }
@@ -1947,13 +2193,20 @@ fn a_target_mismatch_is_found_on_every_pass() {
         ..Rs::vector("minimal")
     };
     for given in [None, Some(&wrong)] {
-        let (mut b, _) = committed_minimal();
+        let (mut b, rs) = committed_minimal();
         b.kernel_mut().calls.clear();
         tick(&mut b, 10_000, given);
         assert_eq!(b.fatal(), Some(Fatal::TargetMismatch));
         assert_eq!(count(&b, Call::Drain), 0);
         assert!(b.kernel().calls.is_empty(), "{:?}", b.kernel().calls);
         assert_eq!(applies(&b), 1, "only the commit");
+
+        // A second pass with the correct ruleset and an event queued.
+        b.kernel_mut().events.push_back(Ok(touched()));
+        tick(&mut b, 20_000, Some(&rs));
+        assert!(b.kernel().calls.is_empty(), "{:?}", b.kernel().calls);
+        assert_eq!(b.fatal(), Some(Fatal::TargetMismatch));
+        assert_silent(&mut b, &rs, Fatal::TargetMismatch);
     }
 
     // A failsafe target needs no committed ruleset.
@@ -1973,15 +2226,23 @@ fn a_failed_read_in_service_is_fatal() {
     b.kernel_mut().events.push_back(Err(error));
     tick(&mut b, 10_000, Some(&rs));
     assert_eq!(b.fatal(), fatal, "drain_events");
+    let calls = b.kernel().calls.len();
     assert_eq!(b.commit(&rs.view()), Err(ApplyError { errno: 0 }));
     assert_eq!(b.failsafe_enter(), Err(ApplyError { errno: 0 }));
+    assert_eq!(b.failsafe_leave(&rs.view()), Err(ApplyError { errno: 0 }));
     assert_eq!(applies(&b), 1);
+    assert_eq!(b.kernel().calls.len(), calls, "no kernel call at all");
+    // The error was consumed by the pass; later passes are silent all the same.
+    assert_silent(&mut b, &rs, Fatal::Query { errno: 9 });
 
     let (mut b, rs) = committed_minimal();
     b.kernel_mut().table = Err(error);
     notify(&mut b, 10_000, Some(&rs));
     assert_eq!(b.fatal(), fatal, "read_table");
     assert_eq!(applies(&b), 1);
+    b.kernel_mut().table = Ok(minimal_table());
+    assert_silent(&mut b, &rs, Fatal::Query { errno: 9 });
+    assert_eq!(b.failsafe_leave(&rs.view()), Err(ApplyError { errno: 0 }));
 
     let (mut b, rs) = committed_minimal();
     b.kernel_mut().foreign = Err(error);
@@ -1992,6 +2253,9 @@ fn a_failed_read_in_service_is_fatal() {
     tick(&mut b, 10_000, Some(&rs));
     assert_eq!(b.fatal(), fatal, "foreign_base_chains");
     assert_eq!(applies(&b), 1);
+    b.kernel_mut().foreign = Ok(3);
+    assert_silent(&mut b, &rs, Fatal::Query { errno: 9 });
+    assert_eq!(b.failsafe_leave(&rs.view()), Err(ApplyError { errno: 0 }));
 }
 
 #[test]
@@ -2004,7 +2268,376 @@ fn an_ambiguous_reapply_is_fatal() {
     notify(&mut b, 10_000, Some(&rs));
     assert_eq!(b.fatal(), Some(Fatal::Ambiguous));
     assert_eq!(b.status().restore_count, 0);
+    let calls = b.kernel().calls.len();
 
     notify(&mut b, 100_000, Some(&rs));
     assert_eq!(applies(&b), 2, "never again");
+    assert_eq!(b.kernel().calls.len(), calls, "no kernel call at all");
+    assert_silent(&mut b, &rs, Fatal::Ambiguous);
+}
+
+/// ADR 0002 assumption 63: the first cause is kept, whatever the later passes
+/// are given.
+#[test]
+fn the_first_cause_of_a_fatal_backend_is_kept() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut()
+        .applies
+        .push_back(Err(ApplyFailure::Ambiguous));
+    notify(&mut b, 10_000, Some(&rs));
+    assert_eq!(b.fatal(), Some(Fatal::Ambiguous));
+
+    let calls = b.kernel().calls.len();
+    tick(&mut b, 20_000, None);
+    assert_eq!(b.fatal(), Some(Fatal::Ambiguous), "no committed ruleset");
+    let wrong = Rs {
+        digest: [0x99; 32],
+        ..Rs::vector("minimal")
+    };
+    tick(&mut b, 30_000, Some(&wrong));
+    assert_eq!(b.fatal(), Some(Fatal::Ambiguous), "a wrong ruleset");
+    assert_eq!(b.kernel().calls.len(), calls);
+}
+
+/// ADR 0002 assumption 63: errno 0 comes before 95 and 90, and the backend is
+/// silent.
+#[test]
+fn a_fatal_backend_answers_errno_zero_before_95_and_90() {
+    let error = QueryError { errno: 9 };
+    let fatal = Some(Fatal::Query { errno: 9 });
+
+    // No failsafe policy: EOPNOTSUPP would apply.
+    let mut cfg = host_config();
+    cfg.failsafe_ssh_from = None;
+    let h = Host::new(cfg).unwrap();
+    let mut b = NftBackend::new(h, DEFAULT_LIMITS, Fake::new(absent())).unwrap();
+    b.kernel_mut().events.push_back(Err(error));
+    tick(&mut b, 10_000, None);
+    assert_eq!(b.fatal(), fatal);
+    let calls = b.kernel().calls.len();
+    assert_eq!(b.failsafe_enter(), Err(ApplyError { errno: 0 }));
+    assert_eq!(b.kernel().calls.len(), calls);
+    assert_eq!(b.fatal(), fatal);
+
+    // Too small limits: EMSGSIZE would apply.
+    let limits = Limits {
+        max_sets: 1,
+        max_set_elements: 1,
+        max_rules: 1,
+        max_icmp_types: 4096,
+    };
+    let mut b = NftBackend::new(host(), limits, Fake::new(absent())).unwrap();
+    b.kernel_mut().events.push_back(Err(error));
+    tick(&mut b, 10_000, None);
+    assert_eq!(b.fatal(), fatal);
+    let calls = b.kernel().calls.len();
+    assert_eq!(
+        b.commit(&Rs::vector("reference").view()),
+        Err(ApplyError { errno: 0 })
+    );
+    assert_eq!(b.kernel().calls.len(), calls);
+    assert_eq!(applies(&b), 0);
+    assert_eq!(b.fatal(), fatal);
+}
+
+// ---------------------------------------------------------------------------
+// The read after a batch (spec §25 The batch, §42 Changes by other tools; ADR
+// 0002 U1): changes made while the helper does not listen raise no event, so
+// the first pass after every batch that reached the kernel reads everything.
+// ---------------------------------------------------------------------------
+
+/// Runs one of the three batch methods of the trait; `committed` is the
+/// ruleset the helper holds.
+fn batch(b: &mut B, method: usize, committed: &Rs) -> Result<(), ApplyError> {
+    match method {
+        0 => b.commit(&Rs::vector("audit_mode").view()),
+        1 => b.failsafe_enter(),
+        _ => b.failsafe_leave(&committed.view()),
+    }
+}
+
+#[test]
+fn a_read_is_due_at_once_after_every_batch_that_reached_the_kernel() {
+    for accepted in [true, false] {
+        for method in 0..3 {
+            let (mut b, rs) = committed_minimal();
+            if !accepted {
+                b.kernel_mut().applies.push_back(Err(refused(17)));
+            }
+            let result = batch(&mut b, method, &rs);
+            assert_eq!(result.is_ok(), accepted, "method {method}");
+            assert_eq!(b.fatal(), None, "method {method}");
+            assert_eq!(
+                b.next_deadline(),
+                Some(Millis(0)),
+                "method {method}, accepted {accepted}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_read_is_due_at_once_after_a_reapply_accepted_or_refused() {
+    for accepted in [true, false] {
+        let (mut b, rs) = committed_minimal();
+        b.kernel_mut().table = Ok(absent());
+        if !accepted {
+            b.kernel_mut().applies.push_back(Err(refused(1)));
+        }
+        notify(&mut b, 10_000, Some(&rs));
+        assert_eq!(applies(&b), 2, "accepted {accepted}");
+        assert_eq!(b.fatal(), None);
+        assert_eq!(b.next_deadline(), Some(Millis(0)), "accepted {accepted}");
+    }
+}
+
+/// No read is due when `apply` was not called (errors 90 and 95), nor after
+/// `new`.
+#[test]
+fn no_read_is_due_when_no_batch_reached_the_kernel() {
+    let b = start(absent());
+    assert_eq!(b.next_deadline(), None, "new");
+
+    // EOPNOTSUPP: no failsafe policy, after a batch whose read was made.
+    let mut cfg = host_config();
+    cfg.failsafe_ssh_from = None;
+    let h = Host::new(cfg).unwrap();
+    let mut b = NftBackend::new(h, DEFAULT_LIMITS, Fake::new(absent())).unwrap();
+    let rs = Rs::vector("minimal");
+    b.commit(&rs.view()).unwrap();
+    settle(&mut b, 0, Some(&rs), minimal_table());
+    assert_eq!(b.next_deadline(), None);
+    assert_eq!(b.failsafe_enter(), Err(ApplyError { errno: 95 }));
+    assert_eq!(b.next_deadline(), None, "95");
+
+    // EMSGSIZE: the plan overflowed.
+    let limits = Limits {
+        max_sets: 1,
+        max_set_elements: 1,
+        max_rules: 1,
+        max_icmp_types: 4096,
+    };
+    let mut b = NftBackend::new(host(), limits, Fake::new(absent())).unwrap();
+    assert_eq!(
+        b.commit(&Rs::vector("reference").view()),
+        Err(ApplyError { errno: 90 })
+    );
+    assert_eq!(applies(&b), 0);
+    assert_eq!(b.next_deadline(), None, "90");
+}
+
+/// The next pass, with no event queued, calls drain, generation, foreign and
+/// read once each, and a further quiet pass only drain.
+#[test]
+fn the_first_pass_after_a_batch_reads_everything_once_without_an_event() {
+    let (mut b, rs) = committed_minimal_unsettled();
+    b.kernel_mut().generation = Ok(1234);
+    b.kernel_mut().foreign = Ok(9);
+    b.kernel_mut().calls.clear();
+
+    tick(&mut b, 10_000, Some(&rs));
+    assert_eq!(b.kernel().calls[0], Call::Drain, "drain first");
+    for call in [Call::Drain, Call::Generation, Call::Foreign, Call::Read] {
+        assert_eq!(count(&b, call), 1, "{call:?}");
+    }
+    assert_eq!(b.kernel().calls.len(), 4, "{:?}", b.kernel().calls);
+    let s = b.status();
+    assert_eq!(s.kernel_generation, 1234);
+    assert_eq!(s.foreign_base_chains, 9);
+    assert!(!s.drift_detected);
+    assert_eq!(applies(&b), 1, "the table is as built");
+    assert_eq!(b.next_deadline(), None);
+
+    b.kernel_mut().calls.clear();
+    tick(&mut b, 10_001, Some(&rs));
+    assert_eq!(b.kernel().calls, [Call::Drain]);
+}
+
+/// A change made during an accepted batch raises no event; the table differs
+/// after the batch, and the next pass re-applies the target.
+#[test]
+fn a_change_during_an_accepted_batch_is_restored_by_the_next_pass() {
+    let mut changed = minimal_table();
+    changed.chains[1].rules += 1;
+    for (what, table) in [("deleted", absent()), ("a rule added", changed)] {
+        let mut b = start(absent());
+        let rs = Rs::vector("minimal");
+        b.commit(&rs.view()).unwrap();
+        let committed = last_applied(&b).clone();
+        b.kernel_mut().table = Ok(table);
+        assert!(
+            b.status().protected,
+            "{what}: the batch's outcome, until the read"
+        );
+
+        tick(&mut b, 10_000, Some(&rs));
+        assert_eq!(applies(&b), 2, "{what}");
+        assert_eq!(*last_applied(&b), committed, "{what}");
+        assert_eq!(b.status().restore_count, 1, "{what}");
+        assert_eq!(b.fatal(), None, "{what}");
+    }
+}
+
+/// The same after a refused commit: the table the earlier batch built is what
+/// the next pass restores.
+#[test]
+fn a_change_during_a_refused_commit_is_restored_by_the_next_pass() {
+    let (mut b, rs) = committed_minimal();
+    let committed = last_applied(&b).clone();
+    b.kernel_mut().applies.push_back(Err(refused(17)));
+    assert!(b.commit(&Rs::vector("audit_mode").view()).is_err());
+    b.kernel_mut().table = Ok(absent());
+
+    tick(&mut b, 10_000, Some(&rs));
+    assert_eq!(applies(&b), 3);
+    assert_eq!(*last_applied(&b), committed);
+    assert_eq!(b.status().restore_count, 1);
+    assert_eq!(b.fatal(), None);
+}
+
+/// A refused batch with the table unchanged: the read finds no difference.
+#[test]
+fn a_refused_batch_with_the_table_unchanged_re_applies_nothing() {
+    for method in 0..2 {
+        let (mut b, rs) = committed_minimal();
+        b.kernel_mut().applies.push_back(Err(refused(17)));
+        assert!(batch(&mut b, method, &rs).is_err(), "method {method}");
+        let reads = count(&b, Call::Read);
+
+        tick(&mut b, 10_000, Some(&rs));
+        assert_eq!(count(&b, Call::Read), reads + 1, "method {method}");
+        assert_eq!(applies(&b), 2, "method {method}");
+        assert!(!b.status().drift_detected, "method {method}");
+        assert_eq!(b.status().restore_count, 0, "method {method}");
+        assert_eq!(b.next_deadline(), None, "method {method}");
+        assert_eq!(b.fatal(), None, "method {method}");
+    }
+}
+
+/// An overrun, or events of any kind, in the pass that makes the read after a
+/// batch do not double the reads.
+#[test]
+fn events_in_the_pass_after_a_batch_do_not_double_the_reads() {
+    let overrun = Events {
+        overrun: true,
+        ..quiet()
+    };
+    let foreign = Events {
+        foreign_chains_touched: true,
+        ..quiet()
+    };
+    for (what, events) in [
+        ("overrun", overrun),
+        ("surma touched", touched()),
+        ("foreign chains touched", foreign),
+    ] {
+        let (mut b, rs) = committed_minimal_unsettled();
+        b.kernel_mut().calls.clear();
+        b.kernel_mut().events.push_back(Ok(events));
+        tick(&mut b, 10_000, Some(&rs));
+        for call in [Call::Drain, Call::Generation, Call::Foreign, Call::Read] {
+            assert_eq!(count(&b, call), 1, "{what}: {call:?}");
+        }
+        assert_eq!(b.kernel().calls.len(), 4, "{what}: {:?}", b.kernel().calls);
+        assert_eq!(b.fatal(), None, "{what}");
+    }
+}
+
+/// A failed generation, foreign count or read in that pass is fatal.
+#[test]
+fn a_failed_query_in_the_pass_after_a_batch_is_fatal() {
+    let error = QueryError { errno: 9 };
+    for which in 0..3 {
+        let (mut b, rs) = committed_minimal_unsettled();
+        match which {
+            0 => b.kernel_mut().generation = Err(error),
+            1 => b.kernel_mut().foreign = Err(error),
+            _ => b.kernel_mut().table = Err(error),
+        }
+        tick(&mut b, 10_000, Some(&rs));
+        assert_eq!(b.fatal(), Some(Fatal::Query { errno: 9 }), "query {which}");
+        assert_eq!(b.next_deadline(), None, "query {which}");
+        assert_eq!(applies(&b), 1, "query {which}");
+
+        match which {
+            0 => b.kernel_mut().generation = Ok(77),
+            1 => b.kernel_mut().foreign = Ok(3),
+            _ => b.kernel_mut().table = Ok(minimal_table()),
+        }
+        assert_silent(&mut b, &rs, Fatal::Query { errno: 9 });
+    }
+}
+
+/// Spec §25 The batch: a join that failed means the helper can no longer see
+/// changes; like an ambiguous outcome it is fatal and nothing more is called.
+#[test]
+fn a_batch_after_which_the_group_was_not_rejoined_is_fatal_and_silent() {
+    let lost = Err(ApplyFailure::EventsLost { errno: 77 });
+    for method in 0..3 {
+        let (mut b, rs) = committed_minimal();
+        b.kernel_mut().applies.push_back(lost);
+        assert_eq!(
+            batch(&mut b, method, &rs),
+            Err(ApplyError { errno: 0 }),
+            "method {method}"
+        );
+        assert_eq!(b.fatal(), Some(Fatal::EventsLost { errno: 77 }));
+        assert_eq!(b.next_deadline(), None, "method {method}");
+
+        let calls = b.kernel().calls.len();
+        tick(&mut b, 10_000, Some(&rs));
+        notify(&mut b, 20_000, Some(&rs));
+        assert_eq!(b.commit(&rs.view()), Err(ApplyError { errno: 0 }));
+        assert_eq!(b.failsafe_enter(), Err(ApplyError { errno: 0 }));
+        assert_eq!(b.failsafe_leave(&rs.view()), Err(ApplyError { errno: 0 }));
+        assert_eq!(b.kernel().calls.len(), calls, "method {method}");
+        assert_eq!(b.fatal(), Some(Fatal::EventsLost { errno: 77 }));
+    }
+}
+
+#[test]
+fn a_reapply_after_which_the_group_was_not_rejoined_is_fatal() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut()
+        .applies
+        .push_back(Err(ApplyFailure::EventsLost { errno: 5 }));
+    notify(&mut b, 10_000, Some(&rs));
+    assert_eq!(b.fatal(), Some(Fatal::EventsLost { errno: 5 }));
+    assert_eq!(b.next_deadline(), None);
+    assert_eq!(b.status().restore_count, 0);
+
+    let calls = b.kernel().calls.len();
+    notify(&mut b, 100_000, Some(&rs));
+    assert_eq!(b.kernel().calls.len(), calls);
+    assert_eq!(applies(&b), 2, "never again");
+}
+
+/// ADR 0002 U1, No busy loop: while the kernel keeps showing a different
+/// table, passes at one time apply at most once, and the next deadline settles
+/// at the rate-limit or backoff time.
+#[test]
+fn a_kernel_that_keeps_differing_does_not_make_a_busy_loop() {
+    for refuse in [false, true] {
+        let (mut b, rs) = committed_minimal();
+        b.kernel_mut().table = Ok(absent());
+        if refuse {
+            b.kernel_mut().apply_default = Err(refused(1));
+        }
+        for _ in 0..6 {
+            notify(&mut b, 10_000, Some(&rs));
+        }
+        assert_eq!(applies(&b), 2, "refused {refuse}");
+        assert_eq!(b.next_deadline(), Some(Millis(11_000)), "refused {refuse}");
+
+        // And again one rate-limit period, or one backoff step, later.
+        for _ in 0..6 {
+            tick(&mut b, 11_000, Some(&rs));
+        }
+        assert_eq!(applies(&b), 3, "refused {refuse}");
+        let next = if refuse { 13_000 } else { 12_000 };
+        assert_eq!(b.next_deadline(), Some(Millis(next)), "refused {refuse}");
+        assert_eq!(b.fatal(), None, "refused {refuse}");
+    }
 }

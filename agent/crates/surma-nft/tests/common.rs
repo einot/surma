@@ -306,9 +306,43 @@ pub fn types(list: &[u8]) -> [u8; 32] {
     out
 }
 
+/// The types of a bitmap, ascending (the inverse of `types`).
+pub fn type_list(bitmap: &[u8; 32]) -> Vec<u8> {
+    (0..=255u8)
+        .filter(|t| bitmap[usize::from(t / 8)] & (1 << (t % 8)) != 0)
+        .collect()
+}
+
+/// The `i`th of 2048 distinct two-type lists: (i / 128, 128 + i % 128).
+pub fn pair(i: usize) -> [u8; 2] {
+    assert!(i < 2048, "there are 2048 of these lists");
+    [
+        u8::try_from(i / 128).unwrap(),
+        128 + u8::try_from(i % 128).unwrap(),
+    ]
+}
+
+/// `n` PLATFORM INBOUND ACCEPT ICMPv6 records, the `i`th with the list
+/// `pair(i)`, each with its own rule ID.
+pub fn pair_records(n: usize) -> Vec<R> {
+    (0..n)
+        .map(|i| {
+            let mut r = R::new(1, PLATFORM, IN, ACCEPT, ICMPV6)
+                .with_label("pair")
+                .icmp(&pair(i));
+            r.rule_id = u64::try_from(i + 1).unwrap().to_be_bytes();
+            r
+        })
+        .collect()
+}
+
 /// A large ruleset: `n_sets` IPv6 sets of `per_set` non-adjacent elements with
 /// 31-character names, and `n_rules` PLATFORM LOG_DROP ICMPv6 records with two
-/// set matches and all 256 types (the largest batch a record can produce).
+/// set matches. The first 2048 records have distinct two-type lists, which is
+/// 4096 types, all that `MAX_ICMP_TYPES` allows (spec §20 Limits), and each
+/// list is a shared ICMP set of its own (spec §25 Translation); the others
+/// have one type, which counts for nothing and needs no set. A record with all
+/// 256 types, repeated, no longer decodes at the limits.
 pub fn heavy_ruleset(n_sets: u16, per_set: u8, n_rules: u32) -> Vec<u8> {
     let sets: Vec<(u8, String)> = (0..n_sets).map(|i| (6, format!("s{i:030}"))).collect();
     let mut elements = Vec::new();
@@ -328,7 +362,12 @@ pub fn heavy_ruleset(n_sets: u16, per_set: u8, n_rules: u32) -> Vec<u8> {
                 .with_src(M::Set(a))
                 .with_dst(M::Set(b));
             r.rule_id = u64::from(i + 1).to_be_bytes();
-            r.types = [0xff; 32];
+            let n = usize::try_from(i).unwrap();
+            r.types = if n < 2048 {
+                types(&pair(n))
+            } else {
+                types(&[128])
+            };
             r
         })
         .collect();

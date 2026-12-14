@@ -38,8 +38,8 @@ use surma_ipc::ruleset::{
     DEFAULT_LIMITS, Family, Header, Limits, Prefix, Rule, SetDecl, SetElement, decode,
 };
 use surma_nft::{
-    Address, Host, HostConfig, Kernel, Millis, NetlinkKernel, NftBackend, Observed, ObservedChain,
-    Recv, Socket,
+    Address, EventSocket, Host, HostConfig, Kernel, Millis, NetlinkKernel, NftBackend, Observed,
+    ObservedChain, Recv, Socket,
 };
 use surma_nlsock::NetlinkSocket;
 
@@ -157,6 +157,7 @@ pub const SMALL: Limits = Limits {
     max_sets: 16,
     max_set_elements: 32,
     max_rules: 32,
+    max_icmp_types: 256,
 };
 
 /// A receive buffer larger than any datagram these tests expect.
@@ -244,6 +245,102 @@ pub fn breaking_backend() -> (Breaking, Rc<Cell<bool>>) {
     let backend = NftBackend::new(host(), SMALL, kernel)
         .unwrap_or_else(|e| panic!("NftBackend::new failed: {e:?}"));
     (backend, armed)
+}
+
+/// A command socket that, while `armed`, runs `nft delete table inet surma`
+/// once, right after the inner `send` has returned `Ok` and before the replies
+/// are read: another process's change inside the window of the helper's own
+/// batch (spec §25 The batch, §42 Read after a batch). The batch has been
+/// processed by the kernel by then, whatever its outcome, and the event socket
+/// is outside the group, so the change raises no event for the helper. The
+/// switch is cleared when it fires.
+pub struct Interfering<S: Socket> {
+    inner: S,
+    armed: Rc<Cell<bool>>,
+}
+
+impl<S: Socket> Socket for Interfering<S> {
+    fn send(&mut self, datagram: &[u8]) -> Result<(), u16> {
+        self.inner.send(datagram)?;
+        if self.armed.replace(false) {
+            nft_ok(&["delete", "table", "inet", "surma"]);
+        }
+        Ok(())
+    }
+
+    fn recv(&mut self, buf: &mut [u8], wait: bool) -> Result<Recv, u16> {
+        self.inner.recv(buf, wait)
+    }
+}
+
+pub type Window = NftBackend<NetlinkKernel<Interfering<BreakingSocket>, NetlinkSocket>>;
+
+/// A backend with `SMALL` limits whose command socket is an [`Interfering`]
+/// over a [`BreakingSocket`]. Returns the backend, the switch that makes the
+/// next batch fail (as in [`breaking_backend`]) and the switch that deletes
+/// the table inside the window of the next batch. Both are initially off.
+pub fn window_backend() -> (Window, Rc<Cell<bool>>, Rc<Cell<bool>>) {
+    let breaking = Rc::new(Cell::new(false));
+    let interfering = Rc::new(Cell::new(false));
+    let command = Interfering {
+        inner: BreakingSocket {
+            inner: command_socket(SMALL, &host()),
+            armed: Rc::clone(&breaking),
+        },
+        armed: Rc::clone(&interfering),
+    };
+    let kernel = NetlinkKernel::new(command, events_socket(), SMALL, &host());
+    let backend = NftBackend::new(host(), SMALL, kernel)
+        .unwrap_or_else(|e| panic!("NftBackend::new failed: {e:?}"));
+    (backend, breaking, interfering)
+}
+
+/// An event socket that delegates everything to a real one and counts what the
+/// backend receives from it: every datagram, and every receive error (an
+/// `ENOBUFS` means events were lost, so it is an event too).
+pub struct CountingEvents {
+    inner: NetlinkSocket,
+    received: Rc<Cell<usize>>,
+}
+
+impl Socket for CountingEvents {
+    fn send(&mut self, datagram: &[u8]) -> Result<(), u16> {
+        self.inner.send(datagram)
+    }
+
+    fn recv(&mut self, buf: &mut [u8], wait: bool) -> Result<Recv, u16> {
+        let got = self.inner.recv(buf, wait);
+        if !matches!(got, Ok(Recv::WouldBlock)) {
+            self.received.set(self.received.get() + 1);
+        }
+        got
+    }
+}
+
+impl EventSocket for CountingEvents {
+    fn leave(&mut self) -> Result<(), u16> {
+        self.inner.leave()
+    }
+
+    fn join(&mut self) -> Result<(), u16> {
+        self.inner.join()
+    }
+}
+
+pub type Counting = NftBackend<NetlinkKernel<NetlinkSocket, CountingEvents>>;
+
+/// A backend with `SMALL` limits over a [`CountingEvents`], and the count of
+/// what its event socket has delivered to it so far.
+pub fn counting_backend() -> (Counting, Rc<Cell<usize>>) {
+    let received = Rc::new(Cell::new(0));
+    let events = CountingEvents {
+        inner: events_socket(),
+        received: Rc::clone(&received),
+    };
+    let kernel = NetlinkKernel::new(command_socket(SMALL, &host()), events, SMALL, &host());
+    let backend = NftBackend::new(host(), SMALL, kernel)
+        .unwrap_or_else(|e| panic!("NftBackend::new failed: {e:?}"));
+    (backend, received)
 }
 
 /// Receives one whole datagram that must be queued already.
@@ -479,6 +576,8 @@ pub const PLATFORM: u8 = 1;
 pub const IN: u8 = 1;
 pub const ACCEPT: u8 = 1;
 pub const LOG_DROP: u8 = 4;
+pub const TEAM: u8 = 3;
+pub const ICMP: u8 = 1;
 pub const TCP: u8 = 6;
 pub const ICMPV6: u8 = 58;
 
@@ -555,6 +654,29 @@ impl R {
         self.dst_ports = (first, last);
         self
     }
+
+    pub fn icmp(mut self, list: &[u8]) -> R {
+        self.types = types(list);
+        self
+    }
+}
+
+/// The ICMP type bitmap of spec §20: type t is bit t%8 of byte t/8.
+pub fn types(list: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for t in list {
+        out[usize::from(t / 8)] |= 1 << (t % 8);
+    }
+    out
+}
+
+/// The `i`th of 2048 distinct two-type lists: (i / 128, 128 + i % 128).
+pub fn pair(i: usize) -> [u8; 2] {
+    assert!(i < 2048, "there are 2048 of these lists");
+    [
+        u8::try_from(i / 128).unwrap(),
+        128 + u8::try_from(i % 128).unwrap(),
+    ]
 }
 
 /// An element of a set: (set_id, family, prefix_len, address).
@@ -623,10 +745,19 @@ pub fn a6(groups: [u16; 8]) -> [u8; 16] {
     out
 }
 
+/// A large ruleset of generation 7, see [`heavy_ruleset_at`].
+pub fn heavy_ruleset(n_sets: u16, per_set: u8, n_rules: u32) -> Vec<u8> {
+    heavy_ruleset_at(7, n_sets, per_set, n_rules)
+}
+
 /// A large ruleset: `n_sets` IPv6 sets of `per_set` non-adjacent elements with
 /// 31-character names, and `n_rules` PLATFORM LOG_DROP ICMPv6 records with two
-/// set matches and all 256 types (the largest batch a record can produce).
-pub fn heavy_ruleset(n_sets: u16, per_set: u8, n_rules: u32) -> Vec<u8> {
+/// set matches. The first 2048 records have distinct two-type lists, which is
+/// 4096 types, all that `MAX_ICMP_TYPES` allows (spec §20 Limits), and each
+/// list is a shared ICMP set of its own (spec §25 Translation); the others
+/// have one type, which counts for nothing and needs no set. A record with all
+/// 256 types, repeated, no longer decodes at the limits.
+pub fn heavy_ruleset_at(generation: u64, n_sets: u16, per_set: u8, n_rules: u32) -> Vec<u8> {
     let sets: Vec<(u8, String)> = (0..n_sets).map(|i| (6, format!("s{i:030}"))).collect();
     let mut elements = Vec::new();
     for s in 0..n_sets {
@@ -645,11 +776,16 @@ pub fn heavy_ruleset(n_sets: u16, per_set: u8, n_rules: u32) -> Vec<u8> {
                 .with_src(M::Set(a))
                 .with_dst(M::Set(b));
             r.rule_id = u64::from(i + 1).to_be_bytes();
-            r.types = [0xff; 32];
+            let n = usize::try_from(i).unwrap();
+            r.types = if n < 2048 {
+                types(&pair(n))
+            } else {
+                types(&[128])
+            };
             r
         })
         .collect();
-    ruleset_bytes(7, ENFORCE, &sets, &elements, &rules)
+    ruleset_bytes(generation, ENFORCE, &sets, &elements, &rules)
 }
 
 // ---------------------------------------------------------------------------
