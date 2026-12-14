@@ -367,13 +367,18 @@ pub struct Limits {
     pub max_sets: u32,
     pub max_set_elements: u32,
     pub max_rules: u32,
+    /// The most ICMP types in lists: the sum, over all rule records with two
+    /// or more types, of the number of types set. A record counts in full
+    /// even if another record has the same list (spec §20; ADR 0002, U3).
+    pub max_icmp_types: u32,
 }
 
 /// The helper's compiled-in limits.
 pub const DEFAULT_LIMITS: Limits = Limits {
     max_sets: 1024,
-    max_set_elements: 65536,
+    max_set_elements: 16384,
     max_rules: 4096,
+    max_icmp_types: 4096,
 };
 
 /// Checks a ruleset one record at a time, in wire order, and hashes it.

@@ -26,6 +26,8 @@ pub enum Fatal {
     Query { errno: u16 },
     /// The committed ruleset is not the reconciliation target.
     TargetMismatch,
+    /// The event socket did not rejoin the nf_tables group (ADR 0002, U1).
+    EventsLost { errno: u16 },
 }
 
 /// Why the backend could not start.
@@ -463,6 +465,7 @@ impl<K: Kernel> NftBackend<K> {
                 self.backoff_ms = self.backoff_ms.saturating_mul(2).min(BACKOFF_MAX_MS);
             }
             Err(ApplyFailure::Ambiguous) => self.fail(Fatal::Ambiguous),
+            Err(ApplyFailure::EventsLost { errno }) => self.fail(Fatal::EventsLost { errno }),
         }
     }
 
@@ -494,6 +497,10 @@ impl<K: Kernel> NftBackend<K> {
             Err(ApplyFailure::Refused { errno }) => Err(ApplyError { errno }),
             Err(ApplyFailure::Ambiguous) => {
                 self.fail(Fatal::Ambiguous);
+                Err(ApplyError { errno: 0 })
+            }
+            Err(ApplyFailure::EventsLost { errno }) => {
+                self.fail(Fatal::EventsLost { errno });
                 Err(ApplyError { errno: 0 })
             }
         }
@@ -574,6 +581,7 @@ fn probe_features<K: Kernel>(host: &Host, kernel: &mut K) -> Result<(), InitErro
         max_sets: u32::from(ruleset.header.n_sets),
         max_set_elements: ruleset.header.n_elements,
         max_rules: ruleset.header.n_rules,
+        max_icmp_types: 32,
     };
     let mut plan = Plan::new(limits, host);
     plan.build_ruleset(host, &view);

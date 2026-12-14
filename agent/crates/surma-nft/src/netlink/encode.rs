@@ -444,6 +444,9 @@ fn kernel_exprs(w: &mut Writer<'_>, expr: &Expr, sets: &[SetDecl], anonymous: &m
                 cmp(w, NFT_CMP_EQ, &[only])
             }
         }
+        // Nothing produces this yet; refuse rather than encode a rule that
+        // lacks its match.
+        Expr::IcmpTypeInSet { .. } => Err(INVALID),
         Expr::Hoplimit(limit) => {
             payload(w, NFT_PAYLOAD_NETWORK_HEADER, 7, 1)?;
             cmp(w, NFT_CMP_EQ, &[limit])
@@ -663,6 +666,7 @@ const PROBE_FLOOR: Limits = Limits {
     max_sets: 16,
     max_set_elements: 32,
     max_rules: 32,
+    max_icmp_types: 32,
 };
 
 /// An upper bound on the length of any batch the limits and host allow. The

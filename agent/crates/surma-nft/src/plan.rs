@@ -117,6 +117,10 @@ pub enum Expr {
     IcmpType {
         types: [u8; 32],
     },
+    /// A record's list: `Plan::icmp_lists()[index]`.
+    IcmpTypeInSet {
+        index: u16,
+    },
     Hoplimit(u8),
     /// Matches if any bit is set.
     CtState(u32),
@@ -239,6 +243,14 @@ impl PlanRule {
     pub fn comment(&self) -> Option<&str> {
         self.comment.as_ref().map(Text::as_str)
     }
+}
+
+/// One shared ICMP set (ADR 0002, U2). `Ipv4`: ICMP types; `Ipv6`: ICMPv6
+/// types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcmpList {
+    pub family: Family,
+    pub types: [u8; 32],
 }
 
 /// The rules of one `table inet surma`, in the order they are sent.
@@ -391,6 +403,12 @@ const ICMP: u8 = Protocol::Icmp as u8;
 const ICMPV6: u8 = Protocol::Icmpv6 as u8;
 
 impl Plan {
+    /// The shared ICMP sets; entry i is the set `ICMP_<i + 1>`. Empty for the
+    /// failsafe.
+    pub fn icmp_lists(&self) -> &[IcmpList] {
+        &[]
+    }
+
     /// Allocates room for the largest plan the limits and the host allow.
     pub fn new(limits: Limits, host: &Host) -> Plan {
         // Every record may be a LOG_DROP, which is two rules. The marker is

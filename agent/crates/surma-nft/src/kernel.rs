@@ -26,6 +26,8 @@ pub enum ApplyFailure {
     Refused { errno: u16 },
     /// The kernel may or may not have committed.
     Ambiguous,
+    /// The event socket did not rejoin the nf_tables group (ADR 0002, U1).
+    EventsLost { errno: u16 },
 }
 
 /// A failed read.

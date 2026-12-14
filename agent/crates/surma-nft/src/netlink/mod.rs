@@ -49,6 +49,16 @@ pub trait Socket {
     fn recv(&mut self, buf: &mut [u8], wait: bool) -> Result<Recv, u16>;
 }
 
+/// The socket that receives nf_tables events (ADR 0002, U1). The errors are
+/// errnos.
+pub trait EventSocket: Socket {
+    /// Leaves the nf_tables group. Datagrams already queued stay queued. No
+    /// effect if the socket is not in the group.
+    fn leave(&mut self) -> Result<(), u16>;
+    /// Joins the nf_tables group. No effect if the socket is in it.
+    fn join(&mut self) -> Result<(), u16>;
+}
+
 /// What a receive gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recv {
@@ -60,7 +70,7 @@ pub enum Recv {
 
 /// [`Kernel`] over two `NETLINK_NETFILTER` sockets: one for batches and
 /// queries, one for change notifications.
-pub struct NetlinkKernel<C: Socket, E: Socket> {
+pub struct NetlinkKernel<C: Socket, E: EventSocket> {
     command: C,
     events: E,
     /// The bound of the limits; `send_buf` never grows beyond it.
@@ -73,7 +83,7 @@ pub struct NetlinkKernel<C: Socket, E: Socket> {
     pool: Pool,
 }
 
-impl<C: Socket, E: Socket> NetlinkKernel<C, E> {
+impl<C: Socket, E: EventSocket> NetlinkKernel<C, E> {
     pub fn new(command: C, events: E, limits: Limits, host: &Host) -> Self {
         let max_len = max_batch_len(limits, host);
         let capacity = observed_capacity(limits);
@@ -245,7 +255,7 @@ impl<C: Socket, E: Socket> NetlinkKernel<C, E> {
     }
 }
 
-impl<C: Socket, E: Socket> Kernel for NetlinkKernel<C, E> {
+impl<C: Socket, E: EventSocket> Kernel for NetlinkKernel<C, E> {
     fn generation(&mut self) -> Result<u32, QueryError> {
         let seq = self.request(NFT_MSG_GETGEN, 0, NFPROTO_UNSPEC, &[])?;
         let attributes = dump::get(&mut self.command, &mut self.recv_buf, seq, NFT_MSG_NEWGEN)?;

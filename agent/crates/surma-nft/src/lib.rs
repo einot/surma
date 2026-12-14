@@ -39,9 +39,12 @@ pub use kernel::{
 };
 pub use marker::{Marker, MarkerText};
 pub use netlink::{
-    AckCollector, NetlinkKernel, Recv, Socket, classify_events, encode_batch, max_batch_len,
+    AckCollector, EventSocket, NetlinkKernel, Recv, Socket, classify_events, encode_batch,
+    max_batch_len,
 };
-pub use plan::{AddrField, CHAINS, ChainName, Expr, LogPrefix, Plan, PlanRule, Policy, PortField};
+pub use plan::{
+    AddrField, CHAINS, ChainName, Expr, IcmpList, LogPrefix, Plan, PlanRule, Policy, PortField,
+};
 
 /// The helper schema: the version of the fixed parts the helper builds itself
 /// (spec §25 Translation, §42 Table marker).

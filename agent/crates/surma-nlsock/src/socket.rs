@@ -14,7 +14,7 @@ use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketAddrAny, SocketFlags, SocketType, bind, getsockname,
     recvfrom, sendto, socket_with,
 };
-use surma_nft::{Recv, Socket};
+use surma_nft::{EventSocket, Recv, Socket};
 
 /// The nf_tables notification group: `NFNLGRP_NFTABLES` of
 /// `enum nfnetlink_groups` in `include/uapi/linux/netfilter/nfnetlink.h`.
@@ -34,6 +34,7 @@ const SOCKADDR_NL_LEN: u32 = 12;
 const EIO: u16 = 5;
 const EPROTO: u16 = 71;
 const ENOBUFS: u16 = 105;
+const EOPNOTSUPP: u16 = 95;
 
 /// A `NETLINK_NETFILTER` socket, closed on drop.
 #[derive(Debug)]
@@ -121,6 +122,17 @@ impl Socket for NetlinkSocket {
             });
         }
         Ok(Recv::WouldBlock)
+    }
+}
+
+impl EventSocket for NetlinkSocket {
+    // Not implemented yet: both refuse with EOPNOTSUPP.
+    fn leave(&mut self) -> Result<(), u16> {
+        Err(EOPNOTSUPP)
+    }
+
+    fn join(&mut self) -> Result<(), u16> {
+        Err(EOPNOTSUPP)
     }
 }
 
