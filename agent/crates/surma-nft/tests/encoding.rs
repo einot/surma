@@ -1722,3 +1722,213 @@ fn a_list_of_all_256_types_is_one_message_in_ascending_order() {
     let all: Vec<u8> = (0..=255).collect();
     assert_eq!(element_messages(&list, "ICMP_1"), [(1, keys(&all))]);
 }
+
+/// The (set name, set ID) of every `lookup` among the kernel expressions of a
+/// rule, in order.
+fn lookups_of(exprs: &[Node]) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for e in exprs {
+        let Node::Nest(1, parts) = e else { continue };
+        let [Node::Leaf(1, kind), Node::Nest(2, fields)] = parts.as_slice() else {
+            continue;
+        };
+        if text(kind) != "lookup" {
+            continue;
+        }
+        let mut name = None;
+        let mut id = None;
+        for f in fields {
+            match f {
+                Node::Leaf(1, v) => name = Some(text(v).to_string()),
+                Node::Leaf(4, v) => id = Some(be32(v)),
+                _ => {}
+            }
+        }
+        out.push((name.expect("a set name"), id.expect("a set ID")));
+    }
+    out
+}
+
+/// What the batch says about one set: its flags, key type and length, and the
+/// keys of all its NEWSETELEM messages.
+struct SentSet {
+    name: String,
+    flags: u32,
+    key_type: u32,
+    key_len: u32,
+    keys: Vec<Vec<u8>>,
+}
+
+/// Spec §25 (shared ICMP sets, the batch), ADR 0002 U2: at the limits, 1024
+/// named sets and 2048 records with 2048 distinct lists of two types, every
+/// rule of every record looks up the set that holds exactly its record's
+/// types, by name and by set ID alike, and for a LOG_DROP both rules do.
+/// Neighbouring records mix directions and both protocols, so the order of
+/// the rules sent is not the order of the records. The expected set is never
+/// derived from an index: the rule is found by its comment, and the set by
+/// what the batch says about it.
+#[test]
+fn at_the_limits_every_rule_looks_up_the_set_of_its_own_list() {
+    use std::collections::HashMap;
+
+    const NAMED: usize = 1024;
+    const LISTS: usize = 2048;
+    const ANONYMOUS: usize = 4;
+
+    let sets: Vec<(u8, String)> = (0..NAMED).map(|i| (6, format!("s{i:030}"))).collect();
+    let elements: Vec<Elem> = (0..NAMED)
+        .map(|s| {
+            let s = u16::try_from(s).unwrap();
+            (s, 6, 128, a6([0x2001, 0x0db8, s, 0, 0, 0, 0, 0]))
+        })
+        .collect();
+    let records: Vec<R> = (0..LISTS)
+        .map(|i| {
+            let protocol = if (i / 2).is_multiple_of(2) {
+                ICMP
+            } else {
+                ICMPV6
+            };
+            let direction = if i.is_multiple_of(2) { IN } else { OUT };
+            // Rules are grouped by layer (spec §20 Canonical order).
+            let layer = [PLATFORM, TENANT, TEAM][i * 3 / LISTS];
+            let action = if i.is_multiple_of(5) {
+                LOG_DROP
+            } else if i.is_multiple_of(2) {
+                ACCEPT
+            } else {
+                DROP
+            };
+            let mut r = R::new(1, layer, direction, action, protocol)
+                .with_label("x")
+                .icmp(&pair(i));
+            r.rule_id = u64::try_from(i + 1).unwrap().to_be_bytes();
+            r
+        })
+        .collect();
+    let rs = Rs::from_bytes(&ruleset_bytes(7, ENFORCE, &sets, &elements, &records));
+    assert_eq!(rs.sets.len(), NAMED);
+    assert_eq!(rs.rules.len(), LISTS);
+
+    let out = encode_rs(&rs);
+    let list = messages(&out);
+
+    // The sets, from the messages only.
+    let mut by_id: HashMap<u32, SentSet> = HashMap::new();
+    let mut by_name: HashMap<String, u32> = HashMap::new();
+    let mut emitted: Vec<u32> = Vec::new();
+    for m in &list {
+        if m.ty == nft_type(NEWSET) {
+            let a = attributes(m);
+            let id = be32(find(&a, SET_ID).unwrap());
+            let name = text(find(&a, SET_NAME).unwrap()).to_string();
+            let flags = be32(find(&a, SET_FLAGS).unwrap());
+            if flags & 1 == 0 {
+                assert!(by_name.insert(name.clone(), id).is_none(), "{name} twice");
+            }
+            let set = SentSet {
+                name,
+                flags,
+                key_type: be32(find(&a, SET_KEY_TYPE).unwrap()),
+                key_len: be32(find(&a, SET_KEY_LEN).unwrap()),
+                keys: Vec::new(),
+            };
+            assert!(by_id.insert(id, set).is_none(), "set ID {id} twice");
+            emitted.push(id);
+        } else if m.ty == nft_type(NEWSETELEM) {
+            let a = attributes(m);
+            let id = be32(find(&a, ELEM_LIST_SET_ID).unwrap());
+            let set = by_id.get_mut(&id).expect("elements follow their set");
+            assert_eq!(text(find(&a, ELEM_LIST_SET).unwrap()), set.name);
+            for (key, end) in elements_of(m) {
+                if set.flags == SET_CONSTANT {
+                    assert!(!end, "no interval end in {}", set.name);
+                }
+                set.keys.push(key);
+            }
+        }
+    }
+    let total = NAMED + LISTS + ANONYMOUS;
+    assert_eq!(
+        emitted,
+        (1..=u32::try_from(total).unwrap()).collect::<Vec<_>>()
+    );
+    let of_flags = |flags: u32| by_id.values().filter(|s| s.flags == flags).count();
+    assert_eq!(of_flags(SET_INTERVAL), NAMED);
+    assert_eq!(of_flags(SET_CONSTANT), LISTS);
+    assert_eq!(of_flags(SET_ANONYMOUS_CONSTANT), ANONYMOUS);
+
+    // The rules: find each record's rules by their comment.
+    let by_comment: HashMap<String, usize> = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (format!("x {}", hex_of(&r.rule_id)), i))
+        .collect();
+    let mut seen = vec![0usize; LISTS];
+    let mut numbers: HashMap<String, usize> = HashMap::new();
+    let mut first_use: Vec<usize> = Vec::new();
+    for m in of_type(&list, NEWRULE) {
+        let a = attributes(m);
+        let Some(userdata) = find(&a, RULE_USERDATA) else {
+            continue;
+        };
+        let comment = std::str::from_utf8(&userdata[2..userdata.len() - 1]).unwrap();
+        let Some(&i) = by_comment.get(comment) else {
+            continue;
+        };
+        let r = &records[i];
+        seen[i] += 1;
+
+        let layer = ["platform", "tenant", "team"][usize::from(r.layer) - 1];
+        let way = if r.direction == IN { "in" } else { "out" };
+        assert_eq!(
+            text(find(&a, RULE_CHAIN).unwrap()),
+            format!("{layer}_{way}"),
+            "record {i}"
+        );
+
+        let exprs = tree(&m.body[4..])
+            .into_iter()
+            .find_map(|n| match n {
+                Node::Nest(RULE_EXPRESSIONS, list) => Some(list),
+                _ => None,
+            })
+            .expect("nested NFTA_RULE_EXPRESSIONS");
+        let found = lookups_of(&exprs);
+        assert_eq!(found.len(), 1, "record {i}: {found:?}");
+        let (name, id) = &found[0];
+
+        // By name and by ID, the same set.
+        let named = *by_name.get(name).unwrap_or_else(|| panic!("no set {name}"));
+        assert_eq!(named, *id, "record {i}: {name} by name and by ID");
+        let set = &by_id[id];
+
+        // Its content is the record's list, with the key type of its protocol.
+        let want_type = if r.protocol == ICMP { 14 } else { 29 };
+        assert_eq!(set.flags, SET_CONSTANT, "record {i}");
+        assert_eq!((set.key_type, set.key_len), (want_type, 1), "record {i}");
+        let mut got: Vec<u8> = set.keys.iter().map(|k| k[0]).collect();
+        assert!(set.keys.iter().all(|k| k.len() == 1), "record {i}");
+        got.sort_unstable();
+        assert_eq!(got, type_list(&r.types), "record {i}: {name}");
+
+        // Names and IDs follow the order of the first use in the rules sent.
+        let next = numbers.len() + 1;
+        let n = *numbers.entry(name.clone()).or_insert_with(|| {
+            first_use.push(i);
+            next
+        });
+        assert_eq!(*name, format!("ICMP_{n}"), "record {i}");
+        assert_eq!(usize::try_from(*id).unwrap(), NAMED + n, "record {i}");
+    }
+
+    for (i, r) in records.iter().enumerate() {
+        let want = if r.action == LOG_DROP { 2 } else { 1 };
+        assert_eq!(seen[i], want, "rules of record {i}");
+    }
+    assert_eq!(numbers.len(), LISTS, "one set for each distinct list");
+    assert!(
+        first_use.windows(2).any(|w| w[0] > w[1]),
+        "the order of the rules sent must differ from the order of the records"
+    );
+}

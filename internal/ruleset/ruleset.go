@@ -196,8 +196,8 @@ var DefaultLimits = Limits{MaxSets: 1024, MaxSetElements: 16384, MaxRules: 4096,
 // cannot be represented in its fixed-size field.
 //
 // The caller must pass the result through Decode with the same limits
-// before signing it. That is where a ruleset over a limit fails, including
-// MaxICMPTypes, which only Decode can check (spec §20, Limits).
+// before signing it. Encode checks no limit, so that is where a ruleset
+// over a limit fails (spec §20, Limits).
 func Encode(r *Ruleset) ([]byte, error) {
 	if len(r.Sets) > 0xFFFF || len(r.Elements) > 0xFFFFFFFF || len(r.Rules) > 0xFFFFFFFF {
 		return nil, fmt.Errorf("ruleset: too many records")

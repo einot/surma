@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use surma_ipc::ruleset::{SetDecl, SetElement};
 
-use crate::plan::{Plan, Policy};
+use crate::plan::{Plan, Policy, icmp_set_limit};
 
 /// What one netlink batch builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,15 +139,13 @@ pub(crate) struct ObservedCapacity {
 
 pub(crate) fn observed_capacity(limits: surma_ipc::ruleset::Limits) -> ObservedCapacity {
     let sets = usize::try_from(limits.max_sets).unwrap_or(usize::MAX);
-    // Each kernel rule of a record may have one anonymous set, and the fixed
-    // parts have four.
-    let anonymous = usize::try_from(limits.max_rules)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(2)
-        .saturating_add(4);
+    // Room for the shared ICMP sets (ADR 0002, U2). The only anonymous sets
+    // are the four of the fixed parts, within the 68 of margin.
     ObservedCapacity {
         chains: 64,
-        sets: sets.saturating_add(anonymous).saturating_add(64),
+        sets: sets
+            .saturating_add(icmp_set_limit(limits))
+            .saturating_add(68),
         comments: 4,
     }
 }

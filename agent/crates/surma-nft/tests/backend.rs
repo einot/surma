@@ -1906,6 +1906,129 @@ fn the_failsafe_table_as_built_is_not_drift() {
     assert_eq!(applies(&b), 1);
 }
 
+/// A ruleset whose records use two shared ICMP lists: `ICMP_1` (three types,
+/// in `tenant_in`, shared with a rule of `team_out`) and `ICMP_2` (two types,
+/// the LOG_DROP pair of `team_in`).
+fn shared_lists_ruleset() -> Rs {
+    let rules = [
+        R::new(1, TENANT, IN, ACCEPT, ICMP).icmp(&[0, 8, 13]),
+        R::new(2, TEAM, IN, LOG_DROP, ICMPV6).icmp(&[128, 129]),
+        R::new(3, TEAM, OUT, ACCEPT, ICMP).icmp(&[13, 8, 0]),
+    ];
+    Rs::from_bytes(&ruleset_bytes(50, ENFORCE, &[], &[], &rules))
+}
+
+/// Rules per chain of `shared_lists_ruleset`.
+const SHARED_LISTS_COUNTS: [u32; 9] = [1, 0, 0, 1, 0, 2, 1, 19, 11];
+
+/// The table that batch builds.
+fn shared_lists_table(rs: &Rs, sets: &[(&str, u32)]) -> Observed {
+    observed(
+        &marker_text(50, 1, 'e', 0, &rs.digest),
+        Policy::Drop,
+        SHARED_LISTS_COUNTS,
+        sets,
+        FIXED_ANONYMOUS,
+    )
+}
+
+/// The failsafe table a failsafe batch builds after `rs` was committed: its
+/// marker has the committed generation and digest, and it has no named set.
+fn shared_lists_failsafe_table(rs: &Rs, sets: &[(&str, u32)]) -> Observed {
+    observed(
+        &marker_text(50, 1, 'e', 1, &rs.digest),
+        Policy::Drop,
+        FAILSAFE_COUNTS,
+        sets,
+        FIXED_ANONYMOUS,
+    )
+}
+
+/// Spec §25 (the failsafe table has no named set, so no shared ICMP set), §42
+/// (the comparison counts the named sets, the shared ICMP sets included, and
+/// the anonymous sets): after a ruleset with shared sets, the failsafe target
+/// is the table without them, and any leftover of the ruleset is drift. Every
+/// pass has an event that reports the table touched, so the read happens
+/// whether or not a read after a batch is due; only drift and the batches
+/// applied are asserted.
+#[test]
+fn the_failsafe_after_a_ruleset_with_shared_icmp_sets_has_none() {
+    let rs = shared_lists_ruleset();
+    let right: [(&str, u32); 2] = [("ICMP_1", 3), ("ICMP_2", 2)];
+
+    // (what the kernel shows, applies after the pass)
+    let cases = [
+        ("exactly the failsafe table", vec![], 2),
+        ("a leftover ICMP_1", vec![("ICMP_1", 3)], 3),
+        ("a leftover ICMP_1 of another size", vec![("ICMP_1", 2)], 3),
+        ("both shared sets still there", right.to_vec(), 3),
+    ];
+    for (what, sets, expect_applies) in cases {
+        let mut b = start(absent());
+        b.commit(&rs.view()).unwrap();
+        b.failsafe_enter().unwrap();
+        let entered = last_applied(&b).clone();
+        assert!(entered.icmp_lists.is_empty(), "{what}: the failsafe batch");
+        assert!(entered.sets.is_empty(), "{what}: the failsafe batch");
+        assert_eq!(applies(&b), 2, "{what}");
+
+        b.kernel_mut().table = Ok(shared_lists_failsafe_table(&rs, &sets));
+        notify(&mut b, 10_000, Some(&rs));
+        assert_eq!(applies(&b), expect_applies, "{what}");
+        assert_eq!(b.fatal(), None, "{what}");
+        assert!(b.table().failsafe_active, "{what}");
+        if expect_applies == 2 {
+            assert!(!b.status().drift_detected, "{what}: no drift");
+            assert_eq!(b.status().restore_count, 0, "{what}");
+        } else {
+            // The target is re-applied, and it is the failsafe, not the ruleset.
+            assert_eq!(*last_applied(&b), entered, "{what}");
+            assert_eq!(b.status().restore_count, 1, "{what}");
+        }
+    }
+}
+
+/// Back from the failsafe, the target is the ruleset again, with its shared
+/// sets: the table as it is built is no drift, and a table that lacks one of
+/// the sets, or has one of another size, is.
+#[test]
+fn leaving_the_failsafe_expects_the_shared_icmp_sets_again() {
+    let rs = shared_lists_ruleset();
+    let right: [(&str, u32); 2] = [("ICMP_1", 3), ("ICMP_2", 2)];
+
+    // (what the kernel shows, applies after the pass)
+    let cases = [
+        ("as built", right.to_vec(), 3),
+        ("the sets in the other order", vec![right[1], right[0]], 3),
+        ("no set", vec![], 4),
+        ("ICMP_1 missing", vec![right[1]], 4),
+        ("ICMP_2 missing", vec![right[0]], 4),
+        ("ICMP_2 of another size", vec![right[0], ("ICMP_2", 3)], 4),
+    ];
+    for (what, sets, expect_applies) in cases {
+        let mut b = start(absent());
+        b.commit(&rs.view()).unwrap();
+        let committed = last_applied(&b).clone();
+        assert_eq!(committed.icmp_lists.len(), 2, "{what}: the commit");
+        b.failsafe_enter().unwrap();
+        b.failsafe_leave(&rs.view()).unwrap();
+        assert_eq!(applies(&b), 3, "{what}");
+        assert_eq!(*last_applied(&b), committed, "{what}: the ruleset again");
+
+        b.kernel_mut().table = Ok(shared_lists_table(&rs, &sets));
+        notify(&mut b, 10_000, Some(&rs));
+        assert_eq!(applies(&b), expect_applies, "{what}");
+        assert_eq!(b.fatal(), None, "{what}");
+        assert!(!b.table().failsafe_active, "{what}");
+        if expect_applies == 3 {
+            assert!(!b.status().drift_detected, "{what}: no drift");
+        } else {
+            assert_eq!(*last_applied(&b), committed, "{what}: the ruleset");
+            assert_eq!(b.status().restore_count, 1, "{what}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Without a target
 // ---------------------------------------------------------------------------

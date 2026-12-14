@@ -1,20 +1,22 @@
 //! The ruleset the startup feature probe is built from (docs/linux-agent-security-spec.md
 //! §25 Kernel features; ADR 0002 section 7).
 //!
-//! It is `reference` with one TCP REJECT record appended (ADR 0002 R4): the
+//! It is `reference` with two records appended (ADR 0002 R4, U2): the
 //! canonical encoding of vector `reference` in `testdata/ruleset/vectors.txt`,
-//! the header's `n_rules` raised from 12 to 13 and a copy of its last record
-//! added with index 12, protocol TCP and label `probe-tcp-reset`. It is decoded
-//! and validated but not verified, since nothing is applied.
+//! the header's `n_rules` raised from 12 to 14, a copy of its last record
+//! added with index 12, protocol TCP and label `probe-tcp-reset`, and a record
+//! with index 13, label `probe-icmp-types`: TEAM, INBOUND, ACCEPT, ICMP, any
+//! source and destination, ICMP types 8 and 13, which needs a shared ICMP set.
+//! It is decoded and validated but not verified, since nothing is applied.
 
 use alloc::vec::Vec;
 
 use surma_ipc::ruleset::{self, DEFAULT_LIMITS, Mode, Ruleset};
 
-/// The probe ruleset, as hex: vector `reference` with one record appended.
+/// The probe ruleset, as hex: vector `reference` with two records appended.
 const REFERENCE_HEX: &str = "\
     0100000000000000000000112233445566778899aabbccddeeff2a00000000000000010105000800\
-    00000d000000000004705f6d676d745f686f7374735f763400000000000000000000000000000000\
+    00000e000000000004705f6d676d745f686f7374735f763400000000000000000000000000000000\
     00010006705f6d676d745f686f7374735f7636000000000000000000000000000000000002000470\
     5f7a61626269785f736572766572735f763400000000000000000000000000030004745f72635f6e\
     66735f736572766572735f7634000000000000000000000000000400046d5f6c6f61645f62616c61\
@@ -62,7 +64,10 @@ const REFERENCE_HEX: &str = "\
     00000000000c0000009c1f5e7a2b8d406370726f62652d7463702d72657365740000000000000000\
     00030203060000000000000000000000000000000000000000000100000418c63364000000000000\
     000000000000000004ffff1900190000000000000000000000000000000000000000000000000000\
-    00000000000000\
+    000000000000000d0000004f3a9c1d7e2b5a8670726f62652d69636d702d74797065730000000000\
+    00000003010101000000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000ffff0000ffff0021000000000000000000000000000000000000000000\
+    000000000000000000\
 ";
 
 /// Decodes the probe ruleset. `None` only if the constant above is damaged.

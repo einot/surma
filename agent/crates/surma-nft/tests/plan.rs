@@ -1338,3 +1338,94 @@ fn capacity_never_changes() {
     plan.build_ruleset(&h, &reference.view());
     check(&plan, "reference again");
 }
+
+// ---------------------------------------------------------------------------
+// Anonymous sets (spec §25 Translation, "Shared ICMP sets")
+// ---------------------------------------------------------------------------
+
+/// The chain of every `IcmpType` expression of two or more types, in plan
+/// order. Each is the anonymous set of one rule, created just before it.
+fn anonymous_list_chains(plan: &Plan) -> Vec<ChainName> {
+    plan.rules()
+        .iter()
+        .flat_map(|r| {
+            r.exprs().iter().filter_map(move |x| match x {
+                Expr::IcmpType { types } if type_list(types).len() >= 2 => Some(r.chain()),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// Spec §25: the four lists of the fixed `input` rules are the only anonymous
+/// sets, for every target and whatever the records, even records with the same
+/// lists as the fixed rules. A record's list is a shared set, a record's single
+/// type is a comparison; neither adds an anonymous set.
+#[test]
+fn there_are_exactly_four_anonymous_sets_for_every_target() {
+    let h = host();
+    let records = [
+        rec(1, PLATFORM, IN, ACCEPT, ICMP, &[0, 8]),
+        rec(2, PLATFORM, OUT, LOG_DROP, ICMPV6, &[128, 129]),
+        rec(3, TENANT, IN, DROP, ICMP, &[3, 8, 11, 12]),
+        rec(4, TEAM, IN, ACCEPT, ICMPV6, &[133, 134, 135, 136]),
+        rec(5, TEAM, OUT, ACCEPT, ICMP, &[8]),
+        rec(6, TEAM, IN, LOG_DROP, ICMPV6, &[1, 2, 3, 4, 128]),
+    ];
+    let with_lists = |mode: u8| Rs::from_bytes(&ruleset_bytes(5, mode, &[], &[], &records));
+    let without_lists = |mode: u8| {
+        let only_one = [rec(1, TEAM, IN, ACCEPT, ICMP, &[8])];
+        Rs::from_bytes(&ruleset_bytes(5, mode, &[], &[], &only_one))
+    };
+
+    let mut cases = vec![
+        ("ENFORCE with lists", with_lists(ENFORCE)),
+        ("AUDIT with lists", with_lists(AUDIT)),
+        ("ENFORCE with one type only", without_lists(ENFORCE)),
+        ("AUDIT with one type only", without_lists(AUDIT)),
+    ];
+    for name in ["minimal", "audit_mode", "reference"] {
+        cases.push((name, Rs::vector(name)));
+    }
+    for (what, rs) in &cases {
+        // A fresh plan, and one that held another ruleset with lists.
+        let fresh = built(&h, rs);
+        let mut reused = Plan::new(DEFAULT_LIMITS, &h);
+        reused.build_ruleset(&h, &with_lists(ENFORCE).view());
+        reused.build_ruleset(&h, &rs.view());
+        for (which, plan) in [("fresh", &fresh), ("reused", &reused)] {
+            let chains = anonymous_list_chains(plan);
+            assert_eq!(chains.len(), 4, "{what}, {which}: {chains:?}");
+            assert!(
+                chains.iter().all(|c| *c == ChainName::Input),
+                "{what}, {which}: {chains:?}"
+            );
+        }
+    }
+
+    // The failsafe: the same four, and no shared set, also after a ruleset
+    // with lists in the same plan.
+    for mode in [Mode::Enforce, Mode::Audit] {
+        let mut plan = Plan::new(DEFAULT_LIMITS, &h);
+        plan.build_failsafe(&h, &failsafe_marker(mode));
+        let chains = anonymous_list_chains(&plan);
+        assert_eq!(chains.len(), 4, "a new plan, failsafe {mode:?}");
+        assert!(chains.iter().all(|c| *c == ChainName::Input));
+        assert!(
+            plan.icmp_lists().is_empty(),
+            "a new plan, failsafe {mode:?}"
+        );
+
+        plan.build_ruleset(&h, &with_lists(ENFORCE).view());
+        assert!(!plan.icmp_lists().is_empty());
+        plan.build_failsafe(&h, &failsafe_marker(mode));
+        let chains = anonymous_list_chains(&plan);
+        assert_eq!(chains.len(), 4, "after a ruleset, failsafe {mode:?}");
+        assert!(chains.iter().all(|c| *c == ChainName::Input));
+        assert!(
+            plan.icmp_lists().is_empty(),
+            "after a ruleset, failsafe {mode:?}"
+        );
+        assert!(uses(&plan).is_empty(), "no lookup in a shared set");
+    }
+}

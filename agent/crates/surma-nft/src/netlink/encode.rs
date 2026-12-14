@@ -13,7 +13,10 @@ use super::uapi::*;
 use crate::config::{Host, address_len, full_prefix_len, net_mask};
 use crate::intervals::{self, Intervals};
 use crate::kernel::{ApplyFailure, Batch};
-use crate::plan::{AddrField, CHAINS, ChainName, Expr, PlanRule, Policy, PortField};
+use crate::plan::{
+    AddrField, CHAINS, ChainName, Expr, IcmpList, PlanRule, Policy, PortField, icmp_set_limit,
+    icmp_set_name,
+};
 
 /// The most intervals in one NEWSETELEM (ADR 0002 assumption 12).
 const INTERVALS_PER_MESSAGE: usize = 256;
@@ -259,17 +262,25 @@ fn needs_set(types: &[u8; 32]) -> bool {
     type_list(types).nth(1).is_some()
 }
 
-/// NEWSET and NEWSETELEM of the constant set of an ICMP type list.
-fn anonymous_set(b: &mut BatchWriter<'_>, types: &[u8; 32], datatype: u32, set_id: u32) -> Encode {
+/// NEWSET and NEWSETELEM of a constant set of an ICMP type list: an anonymous
+/// one (`flags` with `NFT_SET_ANONYMOUS`) or a shared one.
+fn icmp_set(
+    b: &mut BatchWriter<'_>,
+    name: &[u8],
+    flags: u32,
+    types: &[u8; 32],
+    datatype: u32,
+    set_id: u32,
+) -> Encode {
     b.command(NFT_MSG_NEWSET, NLM_F_CREATE, |w| {
-        w.attr_str(NFTA_SET_NAME, ANONYMOUS_NAME)?;
-        w.attr_be32(NFTA_SET_FLAGS, NFT_SET_ANONYMOUS | NFT_SET_CONSTANT)?;
+        w.attr_str(NFTA_SET_NAME, name)?;
+        w.attr_be32(NFTA_SET_FLAGS, flags)?;
         w.attr_be32(NFTA_SET_KEY_TYPE, datatype)?;
         w.attr_be32(NFTA_SET_KEY_LEN, 1)?;
         w.attr_be32(NFTA_SET_ID, set_id)
     })?;
     b.command(NFT_MSG_NEWSETELEM, NLM_F_CREATE, |w| {
-        w.attr_str(NFTA_SET_ELEM_LIST_SET, ANONYMOUS_NAME)?;
+        w.attr_str(NFTA_SET_ELEM_LIST_SET, name)?;
         w.attr_be32(NFTA_SET_ELEM_LIST_SET_ID, set_id)?;
         w.nest(NFTA_SET_ELEM_LIST_ELEMENTS, |w| {
             for t in type_list(types) {
@@ -278,6 +289,33 @@ fn anonymous_set(b: &mut BatchWriter<'_>, types: &[u8; 32], datatype: u32, set_i
             Ok(())
         })
     })?;
+    Ok(())
+}
+
+/// The key type of a shared or anonymous ICMP set.
+fn icmp_datatype(family: Family) -> u32 {
+    match family {
+        Family::Ipv4 => NFT_DATATYPE_ICMP_TYPE,
+        Family::Ipv6 => NFT_DATATYPE_ICMP6_TYPE,
+    }
+}
+
+/// The shared ICMP sets: `ICMP_<n>` in order, constant, numbered after the
+/// ruleset's sets.
+fn shared_icmp_sets(b: &mut BatchWriter<'_>, lists: &[IcmpList], first_id: u32) -> Encode {
+    let mut set_id = first_id;
+    for (index, list) in lists.iter().enumerate() {
+        let name = icmp_set_name(index);
+        icmp_set(
+            b,
+            name.as_str().as_bytes(),
+            NFT_SET_CONSTANT,
+            &list.types,
+            icmp_datatype(list.family),
+            set_id,
+        )?;
+        set_id = set_id.saturating_add(1);
+    }
     Ok(())
 }
 
@@ -382,9 +420,19 @@ fn verdict(w: &mut Writer<'_>, code: u32, chain: Option<ChainName>) -> Encode {
     })
 }
 
+/// Where the sets of a batch are, for the lookups of its rules.
+#[derive(Clone, Copy)]
+struct SetRefs<'a> {
+    /// The ruleset's named sets.
+    named: &'a [SetDecl],
+    /// The shared ICMP sets; the first has the set ID `named.len() + 1`.
+    icmp: &'a [IcmpList],
+}
+
 /// The kernel expressions of one plan expression. `anonymous` is the set ID of
 /// the rule's next ICMP type list.
-fn kernel_exprs(w: &mut Writer<'_>, expr: &Expr, sets: &[SetDecl], anonymous: &mut u32) -> Encode {
+fn kernel_exprs(w: &mut Writer<'_>, expr: &Expr, refs: SetRefs<'_>, anonymous: &mut u32) -> Encode {
+    let sets = refs.named;
     match *expr {
         Expr::Nfproto(family) => {
             let value = match family {
@@ -444,9 +492,21 @@ fn kernel_exprs(w: &mut Writer<'_>, expr: &Expr, sets: &[SetDecl], anonymous: &m
                 cmp(w, NFT_CMP_EQ, &[only])
             }
         }
-        // Nothing produces this yet; refuse rather than encode a rule that
-        // lacks its match.
-        Expr::IcmpTypeInSet { .. } => Err(INVALID),
+        Expr::IcmpTypeInSet { index } => {
+            // An index without a set is refused, never encoded as a rule
+            // without its match.
+            let index = usize::from(index);
+            refs.icmp.get(index).ok_or(INVALID)?;
+            let set_id = refs
+                .named
+                .len()
+                .checked_add(index)
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(INVALID)?;
+            payload(w, NFT_PAYLOAD_TRANSPORT_HEADER, 0, 1)?;
+            lookup(w, icmp_set_name(index).as_str().as_bytes(), set_id)
+        }
         Expr::Hoplimit(limit) => {
             payload(w, NFT_PAYLOAD_NETWORK_HEADER, 7, 1)?;
             cmp(w, NFT_CMP_EQ, &[limit])
@@ -503,24 +563,32 @@ fn kernel_exprs(w: &mut Writer<'_>, expr: &Expr, sets: &[SetDecl], anonymous: &m
 fn rule(
     b: &mut BatchWriter<'_>,
     rule: &PlanRule,
-    sets: &[SetDecl],
+    refs: SetRefs<'_>,
     next_set_id: &mut u32,
     flags: u16,
 ) -> Result<u32, ApplyFailure> {
-    let datatype = if rule
+    let family = if rule
         .exprs()
         .contains(&Expr::L4proto(surma_ipc::ruleset::Protocol::Icmpv6 as u8))
     {
-        NFT_DATATYPE_ICMP6_TYPE
+        Family::Ipv6
     } else {
-        NFT_DATATYPE_ICMP_TYPE
+        Family::Ipv4
     };
+    let datatype = icmp_datatype(family);
     let mut anonymous = *next_set_id;
     for expr in rule.exprs() {
         if let Expr::IcmpType { types } = expr
             && needs_set(types)
         {
-            anonymous_set(b, types, datatype, *next_set_id)?;
+            icmp_set(
+                b,
+                ANONYMOUS_NAME,
+                NFT_SET_ANONYMOUS | NFT_SET_CONSTANT,
+                types,
+                datatype,
+                *next_set_id,
+            )?;
             *next_set_id = next_set_id.saturating_add(1);
         }
     }
@@ -528,7 +596,7 @@ fn rule(
         w.attr_str(NFTA_RULE_CHAIN, rule.chain().as_str().as_bytes())?;
         w.nest(NFTA_RULE_EXPRESSIONS, |w| {
             for expr in rule.exprs() {
-                kernel_exprs(w, expr, sets, &mut anonymous)?;
+                kernel_exprs(w, expr, refs, &mut anonymous)?;
             }
             Ok(())
         })?;
@@ -611,13 +679,21 @@ pub(super) fn encode(
     if covered != batch.elements.len() {
         return Err(INVALID);
     }
+    // The shared ICMP sets follow the named sets and come before the chains.
+    let icmp = batch.plan.icmp_lists();
+    shared_icmp_sets(&mut b, icmp, set_id)?;
+    set_id = set_id.saturating_add(u32::try_from(icmp.len()).map_err(|_| INVALID)?);
+    let refs = SetRefs {
+        named: batch.sets,
+        icmp,
+    };
     for name in CHAINS {
         chain(&mut b, batch, name)?;
     }
     for r in rules {
-        rule(&mut b, r, batch.sets, &mut set_id, 0)?;
+        rule(&mut b, r, refs, &mut set_id, 0)?;
     }
-    let ack_seq = rule(&mut b, last, batch.sets, &mut set_id, NLM_F_ACK)?;
+    let ack_seq = rule(&mut b, last, refs, &mut set_id, NLM_F_ACK)?;
     if end {
         b.frame(NFNL_MSG_BATCH_END)?;
     }
@@ -649,6 +725,10 @@ pub fn encode_batch(
 const FRAMING_MAX: usize = 256;
 /// NEWSET of a named set with a 31-character name.
 const NAMED_SET_MAX: usize = 100;
+/// NEWSET and the header of the NEWSETELEM of a shared ICMP set.
+const ICMP_SET_MAX: usize = 180;
+/// One element of a shared ICMP set.
+const ICMP_ELEMENT_MAX: usize = 16;
 /// A NEWSETELEM without its elements.
 const ELEMENTS_HEADER_MAX: usize = 80;
 /// The start and end elements of one IPv6 interval.
@@ -669,15 +749,23 @@ const PROBE_FLOOR: Limits = Limits {
     max_icmp_types: 32,
 };
 
-/// An upper bound on the length of any batch the limits and host allow. The
-/// worst case is that every record is a LOG_DROP listing all ICMP types, with
-/// the most set elements, none adjacent. Small limits are raised to what the
-/// startup probe needs.
+/// An upper bound on the length of any batch the limits and host allow
+/// (ADR 0002, U2). The worst case is that every record is a LOG_DROP, that the
+/// records use as many distinct ICMP lists as the limits allow, and that the
+/// sets have the most elements, none adjacent.
+/// Small limits are raised to what the startup probe needs.
 pub fn max_batch_len(limits: Limits, host: &Host) -> usize {
+    let raised = Limits {
+        max_sets: limits.max_sets.max(PROBE_FLOOR.max_sets),
+        max_set_elements: limits.max_set_elements.max(PROBE_FLOOR.max_set_elements),
+        max_rules: limits.max_rules.max(PROBE_FLOOR.max_rules),
+        max_icmp_types: limits.max_icmp_types.max(PROBE_FLOOR.max_icmp_types),
+    };
     let count = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
-    let sets = count(limits.max_sets.max(PROBE_FLOOR.max_sets));
-    let elements = count(limits.max_set_elements.max(PROBE_FLOOR.max_set_elements));
-    let records = count(limits.max_rules.max(PROBE_FLOOR.max_rules));
+    let sets = count(raised.max_sets);
+    let elements = count(raised.max_set_elements);
+    let records = count(raised.max_rules);
+    let icmp_types = count(raised.max_icmp_types);
 
     // Each set may need one partly filled NEWSETELEM.
     let named = sets.saturating_mul(NAMED_SET_MAX + ELEMENTS_HEADER_MAX);
@@ -690,7 +778,10 @@ pub fn max_batch_len(limits: Limits, host: &Host) -> usize {
         .saturating_add(host.failsafe_prefixes().len())
         .saturating_mul(RULE_MAX)
         .saturating_add(FIXED_ANONYMOUS_SETS * ANONYMOUS_SET_MAX);
-    let records = records.saturating_mul(2 * (RULE_MAX + ANONYMOUS_SET_MAX));
+    let record_rules = records.saturating_mul(2 * RULE_MAX);
+    let shared = icmp_set_limit(raised)
+        .saturating_mul(ICMP_SET_MAX)
+        .saturating_add(icmp_types.saturating_mul(ICMP_ELEMENT_MAX));
 
     [
         FRAMING_MAX,
@@ -698,7 +789,8 @@ pub fn max_batch_len(limits: Limits, host: &Host) -> usize {
         intervals,
         CHAINS.len().saturating_mul(CHAIN_MAX),
         fixed,
-        records,
+        record_rules,
+        shared,
     ]
     .into_iter()
     .fold(0, usize::saturating_add)

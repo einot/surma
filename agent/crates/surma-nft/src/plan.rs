@@ -262,9 +262,45 @@ pub struct Plan {
     capacity: usize,
     /// The bound on the encoded batch for the limits and host of `new`.
     max_batch_len: usize,
+    /// The shared ICMP sets, in order of first use. Allocated for
+    /// `icmp_capacity` entries and never grown.
+    icmp: Vec<IcmpList>,
+    icmp_capacity: usize,
     /// The last build could not represent its input. Such a plan is never
     /// sent: a missing rule could fail open.
     incomplete: bool,
+}
+
+/// The most shared ICMP sets a valid ruleset can need: each has at least two
+/// types, and each is used by at least one record (ADR 0002, U2).
+pub(crate) fn icmp_set_limit(limits: Limits) -> usize {
+    let types = usize::try_from(limits.max_icmp_types).unwrap_or(usize::MAX) / 2;
+    let rules = usize::try_from(limits.max_rules).unwrap_or(usize::MAX);
+    types.min(rules)
+}
+
+/// The name of the shared ICMP set at `index`: `ICMP_<index + 1>`.
+pub(crate) fn icmp_set_name(index: usize) -> Text<32> {
+    let mut text = Text::EMPTY;
+    // At most 25 bytes, so no write can fail.
+    let _ = write!(text, "ICMP_{}", index.saturating_add(1));
+    text
+}
+
+/// The index of the shared set of this list, added if it is new. `None` if the
+/// plan has no room for another, which makes it incomplete.
+fn intern_icmp(lists: &mut Vec<IcmpList>, capacity: usize, list: IcmpList) -> Option<u16> {
+    let index = match lists.iter().position(|l| *l == list) {
+        Some(index) => index,
+        None => {
+            if lists.len() >= capacity || lists.len() >= lists.capacity() {
+                return None;
+            }
+            lists.push(list);
+            lists.len().saturating_sub(1)
+        }
+    };
+    u16::try_from(index).ok()
 }
 
 /// The family of a match, `Err` if it names a set that is not declared.
@@ -308,7 +344,12 @@ fn port_exprs(exprs: &mut Exprs, field: PortField, range: PortRange) {
 }
 
 /// The expressions that select a record's packets, in the order of §25.
-fn record_matches(rule: &Rule, sets: &[SetDecl]) -> Exprs {
+fn record_matches(
+    rule: &Rule,
+    sets: &[SetDecl],
+    lists: &mut Vec<IcmpList>,
+    capacity: usize,
+) -> Exprs {
     let mut exprs = Exprs::new();
     let protocol_family = match rule.protocol {
         Protocol::Icmp => Some(Family::Ipv4),
@@ -332,10 +373,33 @@ fn record_matches(rule: &Rule, sets: &[SetDecl]) -> Exprs {
     address_exprs(&mut exprs, AddrField::Dst, rule.dst, sets);
     port_exprs(&mut exprs, PortField::Src, rule.src_ports);
     port_exprs(&mut exprs, PortField::Dst, rule.dst_ports);
-    if rule.icmp_types != [0; 32] {
+    let n_types = rule
+        .icmp_types
+        .iter()
+        .map(|b| b.count_ones())
+        .fold(0, u32::saturating_add);
+    if n_types == 1 {
         exprs.push(Expr::IcmpType {
             types: rule.icmp_types,
         });
+    } else if n_types >= 2 {
+        // A list of two or more types is one shared set per distinct list.
+        let family = match rule.protocol {
+            Protocol::Icmp => Some(Family::Ipv4),
+            Protocol::Icmpv6 => Some(Family::Ipv6),
+            _ => None,
+        };
+        let index = family.and_then(|family| {
+            let list = IcmpList {
+                family,
+                types: rule.icmp_types,
+            };
+            intern_icmp(lists, capacity, list)
+        });
+        match index {
+            Some(index) => exprs.push(Expr::IcmpTypeInSet { index }),
+            None => exprs.overflow = true,
+        }
     }
     exprs
 }
@@ -406,7 +470,7 @@ impl Plan {
     /// The shared ICMP sets; entry i is the set `ICMP_<i + 1>`. Empty for the
     /// failsafe.
     pub fn icmp_lists(&self) -> &[IcmpList] {
-        &[]
+        &self.icmp
     }
 
     /// Allocates room for the largest plan the limits and the host allow.
@@ -420,6 +484,7 @@ impl Plan {
             .max(host.failsafe_prefixes().len())
             .saturating_add(host.base_chain_rules())
             .saturating_add(1);
+        let icmp_capacity = icmp_set_limit(limits);
         Plan {
             marker: Marker {
                 generation: 0,
@@ -432,6 +497,8 @@ impl Plan {
             rules: Vec::with_capacity(capacity),
             capacity,
             max_batch_len: max_batch_len(limits, host),
+            icmp: Vec::with_capacity(icmp_capacity),
+            icmp_capacity,
             incomplete: false,
         }
     }
@@ -523,6 +590,7 @@ impl Plan {
         self.marker = marker;
         self.input_policy = input_policy;
         self.rules.clear();
+        self.icmp.clear();
         self.incomplete = false;
         self.push(
             ChainName::Meta,
@@ -545,7 +613,7 @@ impl Plan {
     }
 
     fn record(&mut self, chain: ChainName, rule: &Rule, sets: &[SetDecl]) {
-        let matches = record_matches(rule, sets);
+        let matches = record_matches(rule, sets, &mut self.icmp, self.icmp_capacity);
         let comment = Some(record_comment(rule));
         let verdict = match rule.action {
             Action::Accept => Expr::Accept,

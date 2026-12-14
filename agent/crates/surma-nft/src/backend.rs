@@ -13,7 +13,7 @@ use crate::kernel::{
     ApplyFailure, BaseChain, Batch, Hook, Kernel, Observed, QueryError, observed_capacity,
 };
 use crate::marker::{Marker, MarkerText};
-use crate::plan::{CHAINS, ChainName, Expr, Plan, Policy};
+use crate::plan::{CHAINS, ChainName, Expr, Plan, Policy, icmp_set_limit, icmp_set_name};
 use crate::text::Text;
 use crate::{HELPER_SCHEMA, probe};
 
@@ -101,6 +101,7 @@ impl Shape {
                     *count = count.saturating_add(1);
                 }
             }
+            // `IcmpTypeInSet` is a shared named set and never counts.
             for expr in rule.exprs() {
                 if let Expr::IcmpType { types } = expr {
                     let n: u32 = types
@@ -114,12 +115,33 @@ impl Shape {
             }
         }
         self.sets.clear();
-        // The plan was built from at most `max_sets` sets.
-        for set in sets.iter().take(self.sets.capacity()) {
+        // The plan was built from at most `max_sets` sets and holds at most
+        // the preallocated number of shared ICMP sets. Neither is pushed
+        // beyond the capacity.
+        for set in sets {
+            if self.sets.len() >= self.sets.capacity() {
+                break;
+            }
             let count = Intervals::new(intervals::of_set(elements, set.id)).count();
             self.sets.push(NamedSet {
                 name: Text::new(set.name()),
                 intervals: u32::try_from(count).unwrap_or(u32::MAX),
+            });
+        }
+        // The shared ICMP sets are named sets without the interval flag: the
+        // kernel lists each type as one element.
+        for (index, list) in plan.icmp_lists().iter().enumerate() {
+            if self.sets.len() >= self.sets.capacity() {
+                break;
+            }
+            let types = list
+                .types
+                .iter()
+                .map(|b| b.count_ones())
+                .fold(0, u32::saturating_add);
+            self.sets.push(NamedSet {
+                name: icmp_set_name(index),
+                intervals: types,
             });
         }
     }
@@ -306,7 +328,7 @@ impl<K: Kernel> NftBackend<K> {
                 .encode(),
                 input_policy: Policy::Drop,
                 rules: [0; 9],
-                sets: Vec::with_capacity(max_sets),
+                sets: Vec::with_capacity(max_sets.saturating_add(icmp_set_limit(limits))),
                 anonymous: 0,
             },
             host,
