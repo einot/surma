@@ -302,8 +302,8 @@ fn the_icmp_type_limit_rejects_the_sync_rule_whose_record_passes_it() {
     cfg.limits = limits(5);
     let mut rig = Rig::idle_with(cfg);
     assert!(rig.begin(&hdr).is_ok());
-    assert!(rig.op(OP_SYNC_SET, &min_set().to_vec()).is_ok());
-    assert!(rig.op(OP_SYNC_ELEMENT, &min_elem().to_vec()).is_ok());
+    assert!(rig.op(OP_SYNC_SET, min_set()).is_ok());
+    assert!(rig.op(OP_SYNC_ELEMENT, min_elem()).is_ok());
     assert!(rig.op(OP_SYNC_RULE, &rules[0]).is_ok());
     assert!(rig.op(OP_SYNC_RULE, &rules[1]).is_ok(), "5 of 5 is allowed");
     let r = rig.op(OP_SYNC_RULE, &rules[2]);
@@ -324,8 +324,8 @@ fn the_icmp_type_limit_rejects_the_sync_rule_whose_record_passes_it() {
     cfg.limits = limits(7);
     let mut rig = Rig::idle_with(cfg);
     assert!(rig.begin(&hdr).is_ok());
-    assert!(rig.op(OP_SYNC_SET, &min_set().to_vec()).is_ok());
-    assert!(rig.op(OP_SYNC_ELEMENT, &min_elem().to_vec()).is_ok());
+    assert!(rig.op(OP_SYNC_SET, min_set()).is_ok());
+    assert!(rig.op(OP_SYNC_ELEMENT, min_elem()).is_ok());
     for (i, rule) in rules.iter().enumerate() {
         let r = rig.op(OP_SYNC_RULE, rule);
         assert!(r.is_ok(), "record {i}: {r:?}");
