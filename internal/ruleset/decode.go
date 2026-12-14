@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 )
 
 // Code identifies why a ruleset was rejected. The codes and the order in
@@ -153,6 +154,7 @@ func Decode(b []byte, lim Limits) (*Ruleset, error) {
 
 	r.Rules = make([]Rule, 0, nRules)
 	var prevLayer Layer
+	var icmpTotal uint64 // types in lists of two or more; at most 256 per record, nRules < 2^32, so it cannot wrap
 	for i := uint64(0); i < nRules; i++ {
 		rl := Rule{Index: d.u32()}
 		copy(rl.RuleID[:], d.bytes(8))
@@ -217,6 +219,18 @@ func Decode(b []byte, lim Limits) (*Ruleset, error) {
 		}
 		if rl.Protocol != ProtocolICMP && rl.Protocol != ProtocolICMPv6 && rl.ICMPTypes != [32]byte{} {
 			return nil, errorf(CodeBadICMPTypes, "rule %d protocol %d has ICMP types", i, rl.Protocol)
+		}
+		// The last check of a record (spec §20, Limits): a list of two or
+		// more types counts in full, also when another record has the same.
+		var nTypes uint64
+		for _, c := range rl.ICMPTypes {
+			nTypes += uint64(bits.OnesCount8(c))
+		}
+		if nTypes >= 2 {
+			icmpTotal += nTypes
+			if icmpTotal > uint64(lim.MaxICMPTypes) {
+				return nil, errorf(CodeLimitExceeded, "rule %d: %d ICMP types in lists, limit %d", i, icmpTotal, lim.MaxICMPTypes)
+			}
 		}
 		r.Rules = append(r.Rules, rl)
 	}
