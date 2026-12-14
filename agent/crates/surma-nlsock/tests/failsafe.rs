@@ -216,3 +216,61 @@ fn a_restarted_helper_is_ready_reloads_and_then_restores() {
     assert_eq!(second.status().restore_count, 1);
     assert_golden("after the re-apply of the reloaded ruleset");
 }
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn the_failsafe_entered_after_a_restart_is_restored_with_the_old_markers_generation() {
+    let _lock = setup();
+    {
+        let (mut first, _reference) = committed("reference");
+        assert_eq!(first.failsafe_enter(), Ok(()));
+    }
+
+    let mut second = backend();
+    assert_eq!(second.failsafe_enter(), Ok(()));
+    let marker = marker_text(42, 1, 'e', 1, &vector_digest("reference"));
+    assert_failsafe_table(&mut second, &marker);
+
+    // The batch's own events cause no re-apply.
+    service(&mut second, 8_000, None);
+    assert_eq!(second.fatal(), None);
+    assert_eq!(second.status().restore_count, 0);
+
+    nft_ok(&["delete", "table", "inet", "surma"]);
+    service(&mut second, 10_000, None);
+
+    assert_eq!(second.fatal(), None);
+    assert_eq!(second.status().restore_count, 1);
+    assert_failsafe_table(&mut second, &marker);
+    assert!(second.table().failsafe_active);
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn the_failsafe_over_a_schema_outdated_table_keeps_its_generation_and_digest() {
+    let _lock = setup();
+    let old_marker = marker_text(7, 2, 'e', 0, &[0x5a; 32]);
+    nft_ok(&["add", "table", "inet", "surma"]);
+    nft_ok(&["add", "chain", "inet", "surma", "surma_meta"]);
+    nft_ok(&[
+        "add",
+        "rule",
+        "inet",
+        "surma",
+        "surma_meta",
+        "counter",
+        "comment",
+        &format!("\"{old_marker}\""),
+    ]);
+
+    let mut backend = backend();
+    let table = backend.table();
+    assert_eq!(table.state, TableState::SchemaOutdated);
+    assert_eq!(table.generation, 7);
+    assert_eq!(table.digest, [0x5a; 32]);
+    assert!(!backend.ready());
+
+    assert_eq!(backend.failsafe_enter(), Ok(()));
+    assert_eq!(backend.fatal(), None);
+    assert_failsafe_table(&mut backend, &marker_text(7, 1, 'e', 1, &[0x5a; 32]));
+}

@@ -18,7 +18,7 @@ mod common;
 use std::fmt::Write as _;
 
 use common::*;
-use surma_ipc::Backend;
+use surma_ipc::{ApplyError, Backend};
 use surma_nft::Socket;
 
 /// ENOBUFS: the event socket overflowed (spec §42).
@@ -220,4 +220,85 @@ fn a_set_whose_name_is_not_utf8_is_a_difference_and_is_removed() {
     service(&mut backend, 10_000, Some(&reference));
 
     assert_restored_once(&mut backend, &reference);
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn a_commit_the_kernel_refuses_changes_neither_the_table_nor_the_target() {
+    let _lock = setup();
+    let (mut backend, armed) = breaking_backend();
+    let reference = Rs::vector("reference");
+    assert_eq!(backend.commit(&reference.view()), Ok(()));
+    service(&mut backend, 8_000, Some(&reference));
+    assert_eq!(backend.status().restore_count, 0);
+    assert_golden("after the commit");
+
+    // The kernel refuses the renamed expression with ENOENT and aborts the batch.
+    // Disarmed again, so that a wrong re-apply would succeed and be seen.
+    armed.set(true);
+    let minimal = Rs::vector("minimal");
+    assert_eq!(
+        backend.commit(&minimal.view()),
+        Err(ApplyError { errno: 2 })
+    );
+    armed.set(false);
+    assert_eq!(backend.fatal(), None);
+    assert_golden("after the refused commit");
+
+    // A refused batch raises no event, so without a change of the table the next
+    // pass would read nothing and this test could not fail. Adding and deleting
+    // an empty chain makes it read a table that is equal to the target.
+    nft_ok(&["add", "chain", "inet", "surma", "scratch"]);
+    nft_ok(&["delete", "chain", "inet", "surma", "scratch"]);
+    let generation = generation_now();
+
+    service(&mut backend, 10_000, Some(&reference));
+
+    assert_eq!(backend.fatal(), None);
+    let status = backend.status();
+    assert_eq!(status.restore_count, 0);
+    assert!(!status.drift_detected);
+    assert!(status.protected);
+    assert_eq!(backend.next_deadline(), None);
+    assert_eq!(generation_now(), generation, "no batch was sent");
+    assert_golden("after the pass");
+    let table = backend.table();
+    assert_eq!(table.generation, 42);
+    assert_eq!(table.digest, vector_digest("reference"));
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn a_refused_re_apply_keeps_the_target_until_the_table_is_free_again() {
+    let _lock = setup();
+    let (mut backend, reference) = committed_reference();
+    let owner = own_table(true);
+    assert_eq!(read(&mut backend).table_flags, 2);
+
+    service(&mut backend, 10_000, Some(&reference));
+
+    assert_eq!(backend.fatal(), None);
+    let status = backend.status();
+    assert_eq!(status.restore_count, 0);
+    assert!(status.drift_detected);
+    assert!(!status.protected);
+    assert!(backend.next_deadline().is_some());
+
+    let minimal = Rs::vector("minimal");
+    assert_eq!(
+        backend.commit(&minimal.view()),
+        Err(ApplyError { errno: 1 })
+    );
+    assert_eq!(backend.fatal(), None);
+
+    drop(owner);
+    assert!(!table_exists());
+
+    service(&mut backend, 20_000, Some(&reference));
+
+    assert_eq!(backend.fatal(), None);
+    let status = backend.status();
+    assert_eq!(status.restore_count, 1);
+    assert!(status.protected);
+    assert_golden("after the re-apply of the target");
 }

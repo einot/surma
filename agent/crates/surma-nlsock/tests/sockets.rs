@@ -254,3 +254,30 @@ fn the_kernels_events_for_a_commit_are_classified_as_surmas() {
     assert!(got.surma_touched, "{got:?}");
     assert!(!got.overrun, "{got:?}");
 }
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn a_send_buffer_the_kernel_cannot_give_fails_with_enobufs() {
+    let _lock = setup();
+    // The kernel caps the buffer at 2,147,483,646 bytes, which is less than the
+    // requested size plus 32 (ADR 0002 N4). Nothing is allocated.
+    assert_eq!(NetlinkSocket::command(2_147_483_647).err(), Some(105));
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn a_datagram_of_exactly_the_requested_size_is_accepted_and_a_larger_one_is_not() {
+    let _lock = setup();
+    let mut command = open_command(100_000);
+    let mut buf = vec![0u8; BUF];
+
+    // Type 1 is NLMSG_NOOP, which the kernel ignores without a reply.
+    let fits = nlmsg(1, 0, 1, 0, &vec![0u8; 99_984]);
+    assert_eq!(fits.len(), 100_000);
+    assert_eq!(command.send(&fits), Ok(()));
+    assert_eq!(command.recv(&mut buf, false), Ok(Recv::WouldBlock));
+
+    let too_long = nlmsg(1, 0, 1, 0, &vec![0u8; 399_984]);
+    assert_eq!(too_long.len(), 400_000);
+    assert_eq!(command.send(&too_long), Err(90));
+}

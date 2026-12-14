@@ -22,7 +22,7 @@
 mod common;
 
 use common::*;
-use surma_ipc::{Backend, TableState};
+use surma_ipc::{ApplyError, Backend, TableState};
 use surma_nft::{
     AckCollector, ApplyFailure, BaseChain, Batch, Hook, Kernel, Plan, Policy, Recv, Socket,
     encode_batch,
@@ -366,4 +366,37 @@ fn merged_and_top_of_family_intervals_contain_exactly_their_addresses() {
     for (set, address) in outside {
         assert!(!contains(set, address), "{address} is not in {set}");
     }
+}
+
+#[test]
+#[ignore = "Tier 2: needs Linux and CAP_NET_ADMIN in a private network namespace"]
+fn a_commit_over_a_table_another_socket_owns_is_refused_and_not_drift() {
+    let _lock = setup();
+    // No table existed at startup, so there is no reference to differ from
+    // (spec §42, ADR 0002 T8). The owned table is made after the backend,
+    // because the startup probe would be refused over it.
+    let mut backend = backend();
+    let owner = own_table(false);
+    assert_eq!(read(&mut backend).table_flags, 2);
+    let listing = surma_listing();
+
+    let reference = Rs::vector("reference");
+    assert_eq!(
+        backend.commit(&reference.view()),
+        Err(ApplyError { errno: 1 })
+    );
+    assert_eq!(backend.fatal(), None);
+    assert_eq!(surma_listing(), listing);
+
+    service(&mut backend, 10_000, None);
+
+    assert_eq!(backend.fatal(), None);
+    let status = backend.status();
+    assert_eq!(status.restore_count, 0);
+    assert_eq!(backend.next_deadline(), None);
+    assert!(!status.drift_detected);
+    assert!(!status.protected);
+    assert_eq!(backend.table().state, TableState::SchemaOutdated);
+    assert_eq!(surma_listing(), listing);
+    drop(owner);
 }

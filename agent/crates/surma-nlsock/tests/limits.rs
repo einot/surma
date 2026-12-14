@@ -2,10 +2,13 @@
 //! (spec §25 The batch, §27, §40, §44 "worst-case batch at the configured
 //! limits"; ADR 0002 R6, N1, N4, N6).
 //!
-//! This test needs a netlink send buffer of about 53.4 MB, and the CI harness
-//! must provide it (ADR 0002 N1): inside `unshare -Urn` the forced size is
-//! refused and `SO_SNDBUF` is capped at `net.core.wmem_max`. Without it,
+//! This test needs a netlink send buffer of about 53.4 MB. The harness gives
+//! the test user `CAP_NET_ADMIN` in the initial user namespace (ADR 0002 N1,
+//! option b), so the forced send buffer works; without it
 //! `NetlinkSocket::command` fails with `ENOBUFS` (105).
+//!
+//! The test must be skipped by name until ADR 0002 T3 is decided, because it
+//! exhausts the host's memory (ADR 0002 T2).
 
 #![cfg(target_os = "linux")]
 #![allow(

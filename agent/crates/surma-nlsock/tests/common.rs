@@ -23,9 +23,11 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::process::{Command, Output};
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rustix::fd::OwnedFd;
@@ -194,9 +196,54 @@ pub fn generation_now() -> u32 {
 }
 
 /// One self-heal pass at `now` milliseconds.
-pub fn service(backend: &mut Live, now: u64, committed: Option<&Rs>) {
+pub fn service<K: Kernel>(backend: &mut NftBackend<K>, now: u64, committed: Option<&Rs>) {
     let view = committed.map(Rs::view);
     backend.service(Millis(now), view.as_ref());
+}
+
+/// The command socket of a backend whose next batches can be made to fail:
+/// while `armed`, it renames the first `counter` expression of every outgoing
+/// datagram to `counteX`, which the kernel refuses (`ENOENT`) and aborts the
+/// whole batch for.
+pub struct BreakingSocket {
+    inner: NetlinkSocket,
+    armed: Rc<Cell<bool>>,
+}
+
+impl Socket for BreakingSocket {
+    fn send(&mut self, datagram: &[u8]) -> Result<(), u16> {
+        if !self.armed.get() {
+            return self.inner.send(datagram);
+        }
+        let name = b"counter\0";
+        let mut copy = datagram.to_vec();
+        let at = copy
+            .windows(name.len())
+            .position(|w| w == name)
+            .expect("a counter expression to rename");
+        copy[at..at + name.len()].copy_from_slice(b"counteX\0");
+        self.inner.send(&copy)
+    }
+
+    fn recv(&mut self, buf: &mut [u8], wait: bool) -> Result<Recv, u16> {
+        self.inner.recv(buf, wait)
+    }
+}
+
+pub type Breaking = NftBackend<NetlinkKernel<BreakingSocket, NetlinkSocket>>;
+
+/// A backend with `SMALL` limits over a [`BreakingSocket`], and the switch that
+/// arms it (initially off).
+pub fn breaking_backend() -> (Breaking, Rc<Cell<bool>>) {
+    let armed = Rc::new(Cell::new(false));
+    let command = BreakingSocket {
+        inner: command_socket(SMALL, &host()),
+        armed: Rc::clone(&armed),
+    };
+    let kernel = NetlinkKernel::new(command, events_socket(), SMALL, &host());
+    let backend = NftBackend::new(host(), SMALL, kernel)
+        .unwrap_or_else(|e| panic!("NftBackend::new failed: {e:?}"));
+    (backend, armed)
 }
 
 /// Receives one whole datagram that must be queued already.
@@ -257,11 +304,44 @@ impl Foreign {
     }
 }
 
+/// `inet surma` as a table owned by the returned socket
+/// (`NFT_TABLE_F_OWNER`): while it is open, the kernel refuses every other
+/// socket's change to the table with `EPERM`, and `nft flush ruleset` does not
+/// remove it; closing the socket deletes the table. `exists` says whether
+/// `inet surma` exists now (a DELTABLE of a missing table would make the
+/// kernel refuse the batch). Create it only after the backend under test, whose
+/// startup probe it would refuse.
+pub fn own_table(exists: bool) -> Foreign {
+    let foreign = Foreign::open();
+    let mut batch = nlmsg(BATCH_BEGIN, NLM_F_REQUEST, 1, 0, &[0, 0, 0, 10]);
+    let mut seq: u32 = 2;
+    let mut payload = vec![INET, 0, 0, 0];
+    payload.extend_from_slice(&str_attr(1, "surma"));
+    if exists {
+        let delete = nlmsg(nft_type(DELTABLE), NLM_F_REQUEST, seq, 0, &payload);
+        batch.extend_from_slice(&delete);
+        seq += 1;
+    }
+    payload.extend_from_slice(&attr(2, &2u32.to_be_bytes()));
+    let create = nlmsg(
+        nft_type(NEWTABLE),
+        NLM_F_REQUEST | NLM_F_CREATE,
+        seq,
+        0,
+        &payload,
+    );
+    batch.extend_from_slice(&create);
+    seq += 1;
+    batch.extend_from_slice(&nlmsg(BATCH_END, NLM_F_REQUEST, seq, 0, &[0, 0, 0, 10]));
+    foreign.send(&batch, 0, 0);
+    foreign
+}
+
 // ---------------------------------------------------------------------------
 // Read-back
 // ---------------------------------------------------------------------------
 
-pub fn read(backend: &mut Live) -> Observed {
+pub fn read<K: Kernel>(backend: &mut NftBackend<K>) -> Observed {
     let mut observed = Observed::new();
     backend
         .kernel_mut()
@@ -671,6 +751,7 @@ pub const BATCH_BEGIN: u16 = 0x10;
 pub const BATCH_END: u16 = 0x11;
 
 pub const NEWTABLE: u16 = 0;
+pub const DELTABLE: u16 = 2;
 pub const NEWRULE: u16 = 6;
 pub const NEWSET: u16 = 9;
 pub const NEWGEN: u16 = 15;
