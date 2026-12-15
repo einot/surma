@@ -99,12 +99,22 @@ impl<C: Socket, E: EventSocket> NetlinkKernel<C, E> {
         }
     }
 
-    /// Sends a batch and reads every reply to it (§25 Outcome of a batch).
-    fn transact(&mut self, batch: &Batch<'_>, commit: bool) -> Result<(), ApplyFailure> {
+    /// Encodes a batch into the send buffer. A batch that cannot be encoded is
+    /// never sent. Returns the first sequence number and what was encoded.
+    fn encode(
+        &mut self,
+        batch: &Batch<'_>,
+        commit: bool,
+    ) -> Result<(u32, encode::Encoded), ApplyFailure> {
         let first_seq = self.seq;
-        // A batch that cannot be encoded is never sent.
         let encoded = encode::encode(batch, first_seq, &mut self.send_buf, self.max_len, commit)?;
         self.seq = encoded.next_seq;
+        Ok((first_seq, encoded))
+    }
+
+    /// Sends the encoded batch and reads every reply to it (§25 Outcome of a
+    /// batch). Touches the command socket only.
+    fn exchange(&mut self, first_seq: u32, encoded: &encode::Encoded) -> Result<(), ApplyFailure> {
         self.command
             .send(&self.send_buf)
             .map_err(|errno| ApplyFailure::Refused { errno })?;
@@ -264,11 +274,26 @@ impl<C: Socket, E: EventSocket> Kernel for NetlinkKernel<C, E> {
     }
 
     fn probe(&mut self, batch: &Batch<'_>) -> Result<(), ApplyFailure> {
-        self.transact(batch, false)
+        let (first_seq, encoded) = self.encode(batch, false)?;
+        self.exchange(first_seq, &encoded)
     }
 
+    /// Spec §25 steps 1 to 4; ADR 0002 `NetlinkKernel::apply`. After a
+    /// successful or failed `leave`, the only code before `join` is the
+    /// expression that computes `outcome`; `join` runs once, on every path.
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), ApplyFailure> {
-        self.transact(batch, true)
+        // Step 1: a batch that cannot be encoded touches neither socket.
+        let (first_seq, encoded) = self.encode(batch, true)?;
+        // Step 2: if leaving fails nothing is sent.
+        let outcome = match self.events.leave() {
+            Ok(()) => self.exchange(first_seq, &encoded),
+            Err(errno) => Err(ApplyFailure::Refused { errno }),
+        };
+        // Step 4: whatever the outcome, once, never retried.
+        match self.events.join() {
+            Ok(()) => outcome,
+            Err(errno) => Err(ApplyFailure::EventsLost { errno }),
+        }
     }
 
     fn read_table(&mut self, out: &mut Observed) -> Result<(), QueryError> {

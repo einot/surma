@@ -40,6 +40,9 @@ const EOPNOTSUPP: u16 = 95;
 #[derive(Debug)]
 pub struct NetlinkSocket {
     fd: OwnedFd,
+    /// The port ID of an event socket, read once after its bind (spec §27).
+    /// `None` on a command socket.
+    own_port: Option<u32>,
 }
 
 impl NetlinkSocket {
@@ -64,7 +67,7 @@ impl NetlinkSocket {
         if socket_send_buffer_size(&fd).map_err(errno)? < required {
             return Err(ENOBUFS);
         }
-        Ok(NetlinkSocket { fd })
+        Ok(NetlinkSocket { fd, own_port: None })
     }
 
     /// The event socket: close-on-exec, non-blocking, bound to a port the
@@ -75,7 +78,11 @@ impl NetlinkSocket {
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
             NFTABLES_GROUP_MASK,
         )?;
-        Ok(NetlinkSocket { fd })
+        let own_port = port_of(getsockname(&fd).map_err(errno)?)?;
+        Ok(NetlinkSocket {
+            fd,
+            own_port: Some(own_port),
+        })
     }
 
     /// The port ID the kernel assigned (assumption 46). The error is the
@@ -126,13 +133,25 @@ impl Socket for NetlinkSocket {
 }
 
 impl EventSocket for NetlinkSocket {
-    // Not implemented yet: both refuse with EOPNOTSUPP.
+    /// A second `bind` with the socket's own port ID and an empty group mask
+    /// (spec §27). The descriptor is not closed or replaced. A command socket
+    /// does nothing and returns `EOPNOTSUPP`.
     fn leave(&mut self) -> Result<(), u16> {
-        Err(EOPNOTSUPP)
+        self.rebind(0)
     }
 
+    /// A second `bind` with the socket's own port ID and the group's mask
+    /// (spec §27). A command socket does nothing and returns `EOPNOTSUPP`.
     fn join(&mut self) -> Result<(), u16> {
-        Err(EOPNOTSUPP)
+        self.rebind(NFTABLES_GROUP_MASK)
+    }
+}
+
+impl NetlinkSocket {
+    /// One `bind` on the open descriptor, with the port ID read at the start.
+    fn rebind(&self, groups: u32) -> Result<(), u16> {
+        let port = self.own_port.ok_or(EOPNOTSUPP)?;
+        bind(&self.fd, &SocketAddrNetlink::new(port, groups)).map_err(errno)
     }
 }
 

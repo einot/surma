@@ -286,6 +286,9 @@ pub struct NftBackend<K: Kernel> {
     backoff_until: Option<Millis>,
     /// When a waiting re-apply is due.
     pending: Option<Millis>,
+    /// A read after a batch is due: set where `Kernel::apply` returns without
+    /// a fatal outcome, cleared by the `service` pass that drains events.
+    read_due: bool,
 }
 
 impl<K: Kernel> NftBackend<K> {
@@ -350,6 +353,7 @@ impl<K: Kernel> NftBackend<K> {
             backoff_ms: BACKOFF_FIRST_MS,
             backoff_until: None,
             pending: None,
+            read_due: false,
         })
     }
 
@@ -380,17 +384,26 @@ impl<K: Kernel> NftBackend<K> {
             Ok(events) => events,
             Err(e) => return self.fail(Fatal::Query { errno: e.errno }),
         };
+        let after_batch = self.read_due;
+        self.read_due = false;
         if let Some(generation) = events.generation {
             self.kernel_generation = generation;
         }
-        if events.foreign_chains_touched || events.overrun {
+        // The value read now is the one kept.
+        if after_batch {
+            match self.kernel.generation() {
+                Ok(generation) => self.kernel_generation = generation,
+                Err(e) => return self.fail(Fatal::Query { errno: e.errno }),
+            }
+        }
+        if after_batch || events.foreign_chains_touched || events.overrun {
             match self.kernel.foreign_base_chains() {
                 Ok(count) => self.foreign_base_chains = count,
                 Err(e) => return self.fail(Fatal::Query { errno: e.errno }),
             }
         }
         let retry_due = self.pending.is_some_and(|at| now >= at);
-        if !(events.surma_touched || events.overrun || retry_due) {
+        if !(after_batch || events.surma_touched || events.overrun || retry_due) {
             return;
         }
         if let Err(e) = read_stable(&mut self.kernel, &mut self.observed) {
@@ -435,7 +448,13 @@ impl<K: Kernel> NftBackend<K> {
 
     /// When `service` next has something to do without an event.
     pub fn next_deadline(&self) -> Option<Millis> {
-        self.pending
+        if self.fatal.is_some() {
+            None
+        } else if self.read_due {
+            Some(Millis(0))
+        } else {
+            self.pending
+        }
     }
 
     /// Whether the helper may report `READY=1` (§4).
@@ -502,11 +521,20 @@ impl<K: Kernel> NftBackend<K> {
         if self.plan.is_incomplete() {
             return Err(ApplyFailure::Refused { errno: EMSGSIZE });
         }
-        self.kernel.apply(&Batch {
+        let result = self.kernel.apply(&Batch {
             plan: &self.plan,
             sets,
             elements,
-        })
+        });
+        // The one place where `Kernel::apply` returns: a read follows unless
+        // the outcome is fatal (§42).
+        if !matches!(
+            result,
+            Err(ApplyFailure::Ambiguous | ApplyFailure::EventsLost { .. })
+        ) {
+            self.read_due = true;
+        }
+        result
     }
 
     /// Sends the plan that was just built, for a request of the state machine.
