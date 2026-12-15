@@ -1632,7 +1632,7 @@ fn an_inconsistent_read_is_repeated() {
 /// Spec §42 Inconclusive reads: after an event that names the table, the
 /// target is re-applied even if the read stays inconsistent.
 #[test]
-fn a_read_that_stays_inconsistent_counts_as_different() {
+fn a_touched_table_is_re_applied_though_the_read_stays_inconsistent() {
     let (mut b, rs) = committed_minimal();
     b.kernel_mut().calls.clear();
     b.kernel_mut().table = Ok(inconsistent(minimal_table()));
@@ -3331,10 +3331,11 @@ fn protected_falls_when_the_passes_are_far_apart() {
     assert!(!b.status().protected);
 }
 
-/// Spec §42 Inconclusive reads: other tables alone, which cause no evidence,
-/// never replace an intact table; a consistent read decides afterwards.
+/// Spec §42 Inconclusive reads: inconclusive reads alone, which are no
+/// evidence, never replace an intact table; a consistent read decides
+/// afterwards.
 #[test]
-fn other_tables_alone_never_replace_an_intact_table() {
+fn inconclusive_reads_alone_never_replace_an_intact_table() {
     for accepted in [true, false] {
         for (what, table, batches) in [("intact", minimal_table(), 0), ("gone", absent(), 1)] {
             let what = format!("commit {accepted}, table {what}");
