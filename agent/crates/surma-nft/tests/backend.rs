@@ -1629,7 +1629,8 @@ fn an_inconsistent_read_is_repeated() {
     assert!(!b.status().drift_detected);
 }
 
-/// Spec §25 Reading the table: still inconsistent counts as different.
+/// Spec §42 Inconclusive reads: after an event that names the table, the
+/// target is re-applied even if the read stays inconsistent.
 #[test]
 fn a_read_that_stays_inconsistent_counts_as_different() {
     let (mut b, rs) = committed_minimal();
@@ -2304,6 +2305,7 @@ fn a_reapply_without_the_target_ruleset_is_fatal() {
         notify(&mut b, 10_000, given);
         assert_eq!(b.fatal(), Some(Fatal::TargetMismatch));
         assert_eq!(applies(&b), 1, "nothing is re-applied");
+        assert_eq!(b.next_deadline(), None, "fatal, though a read was due");
     }
 }
 
@@ -2391,6 +2393,11 @@ fn an_ambiguous_reapply_is_fatal() {
     notify(&mut b, 10_000, Some(&rs));
     assert_eq!(b.fatal(), Some(Fatal::Ambiguous));
     assert_eq!(b.status().restore_count, 0);
+    assert_eq!(
+        b.next_deadline(),
+        None,
+        "no read is due after a fatal batch"
+    );
     let calls = b.kernel().calls.len();
 
     notify(&mut b, 100_000, Some(&rs));
@@ -2763,4 +2770,773 @@ fn a_kernel_that_keeps_differing_does_not_make_a_busy_loop() {
         assert_eq!(b.next_deadline(), Some(Millis(next)), "refused {refuse}");
         assert_eq!(b.fatal(), None, "refused {refuse}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The read after a batch: fatal outcomes, the generation, a read that stays
+// inconsistent, a refused failsafe_leave, a refused commit during a backoff
+// (spec §35, §42; ADR 0002 "Public API for tests").
+// ---------------------------------------------------------------------------
+
+/// A batch that the kernel accepts, or refuses, with `minimal` the target.
+fn commit_again(b: &mut B, rs: &Rs, accepted: bool) {
+    if accepted {
+        b.commit(&rs.view()).unwrap();
+    } else {
+        b.kernel_mut().applies.push_back(Err(refused(17)));
+        assert!(b.commit(&Rs::vector("audit_mode").view()).is_err());
+    }
+}
+
+/// One pass; the number of batches it sent, which is never more than one.
+fn applied_in_pass(b: &mut B, now: u64, committed: &Rs) -> usize {
+    let before = applies(b);
+    tick(b, now, Some(committed));
+    let sent = applies(b) - before;
+    assert!(sent <= 1, "a pass with {sent} batches at {now}");
+    sent
+}
+
+/// Spec §35: `next_deadline` is `None` while `fatal()` is `Some`, even though a
+/// read after a batch was due. Without it the helper would run passes without
+/// end.
+#[test]
+fn a_target_mismatch_with_a_read_due_ends_the_deadline_and_the_calls() {
+    let wrong_digest = Rs {
+        digest: [0x99; 32],
+        ..Rs::vector("minimal")
+    };
+    let mut wrong_generation = Rs::vector("minimal");
+    wrong_generation.header.generation = 43;
+
+    for given in [None, Some(&wrong_generation), Some(&wrong_digest)] {
+        let (mut b, rs) = committed_minimal_unsettled();
+        assert_eq!(b.next_deadline(), Some(Millis(0)), "the read is due");
+        b.kernel_mut().calls.clear();
+
+        tick(&mut b, 10_000, given);
+        assert_eq!(b.fatal(), Some(Fatal::TargetMismatch));
+        assert!(b.kernel().calls.is_empty(), "{:?}", b.kernel().calls);
+        assert_eq!(b.next_deadline(), None);
+        assert_eq!(applies(&b), 1);
+
+        // Whatever a later pass is given.
+        tick(&mut b, 20_000, Some(&rs));
+        assert!(b.kernel().calls.is_empty(), "{:?}", b.kernel().calls);
+        assert_eq!(b.fatal(), Some(Fatal::TargetMismatch));
+        assert_eq!(b.next_deadline(), None);
+    }
+}
+
+/// Spec §42: `generation` sets `kernel_generation`; an event that carries an
+/// older generation in the same pass does not replace it.
+#[test]
+fn the_generation_kept_is_the_one_read_after_a_batch() {
+    for accepted in [true, false] {
+        let (mut b, rs) = if accepted {
+            committed_minimal_unsettled()
+        } else {
+            let (mut b, rs) = committed_minimal();
+            commit_again(&mut b, &rs, false);
+            (b, rs)
+        };
+        assert_eq!(b.next_deadline(), Some(Millis(0)), "accepted {accepted}");
+        b.kernel_mut().generation = Ok(1234);
+        b.kernel_mut().events.push_back(Ok(Events {
+            generation: Some(5),
+            ..quiet()
+        }));
+        b.kernel_mut().calls.clear();
+
+        tick(&mut b, 10_000, Some(&rs));
+        assert_eq!(count(&b, Call::Generation), 1, "accepted {accepted}");
+        assert_eq!(b.status().kernel_generation, 1234, "accepted {accepted}");
+        assert_eq!(b.fatal(), None);
+
+        // Without a read after a batch, the event's generation counts, and
+        // `generation` is not called.
+        b.kernel_mut().calls.clear();
+        b.kernel_mut().events.push_back(Ok(Events {
+            generation: Some(2000),
+            ..quiet()
+        }));
+        tick(&mut b, 10_001, Some(&rs));
+        assert_eq!(b.status().kernel_generation, 2000, "accepted {accepted}");
+        assert_eq!(b.kernel().calls, [Call::Drain], "accepted {accepted}");
+    }
+}
+
+/// Spec §42 Inconclusive reads: a read after a batch that stays inconsistent
+/// is no evidence. It changes neither the view, nor `protected`, nor
+/// `drift_detected`, and sends no batch; the repeat comes one second later,
+/// and a consistent read then decides.
+#[test]
+fn a_read_after_a_batch_that_stays_inconsistent_re_applies_nothing() {
+    for accepted in [true, false] {
+        for (what, table, batches) in [("intact", minimal_table(), 0), ("gone", absent(), 1)] {
+            let what = format!("commit {accepted}, table {what}");
+            let (mut b, rs) = committed_minimal();
+            let target = last_applied(&b).clone();
+            commit_again(&mut b, &rs, accepted);
+            let sent = applies(&b);
+            let view = view_of(&mut b);
+            assert!(b.status().protected, "{what}");
+            b.kernel_mut().table = Ok(inconsistent(absent()));
+            b.kernel_mut().calls.clear();
+
+            tick(&mut b, 10_000, Some(&rs));
+            assert_eq!(count(&b, Call::Read), 4, "{what}");
+            assert_eq!(applies(&b), sent, "{what}: no batch");
+            assert_eq!(view_of(&mut b), view, "{what}");
+            assert!(b.status().protected, "{what}");
+            assert!(!b.status().drift_detected, "{what}");
+            assert_eq!(b.next_deadline(), Some(Millis(11_000)), "{what}");
+            assert_eq!(b.fatal(), None, "{what}");
+
+            b.kernel_mut().table = Ok(table);
+            tick(&mut b, 11_000, Some(&rs));
+            assert_eq!(applies(&b), sent + batches, "{what}");
+            if batches == 0 {
+                assert_eq!(b.next_deadline(), None, "{what}");
+            } else {
+                assert_eq!(*last_applied(&b), target, "{what}");
+                assert_eq!(b.next_deadline(), Some(Millis(0)), "{what}");
+            }
+            assert_eq!(b.fatal(), None, "{what}");
+        }
+    }
+}
+
+/// Spec §42 Inconclusive reads: after an event that names the table, a table
+/// that stays inconsistent is re-applied, and the re-applies keep to one per
+/// second; no pass sends two batches.
+#[test]
+fn a_touched_table_that_stays_inconsistent_is_re_applied_once_per_second() {
+    for accepted in [true, false] {
+        let (mut b, rs) = committed_minimal();
+        commit_again(&mut b, &rs, accepted);
+        let sent = applies(&b);
+        let view = view_of(&mut b);
+        b.kernel_mut().table = Ok(inconsistent(absent()));
+
+        let what = format!("accepted {accepted}");
+        let mut now = 10_000;
+        // No re-apply was sent within the last second, so the rate limit does
+        // not hold this one back.
+        assert_eq!(notified_in_pass(&mut b, now, &rs), 1, "{what}");
+        assert_eq!(b.next_deadline(), Some(Millis(0)), "{what}");
+        // The pass that reads after it has no evidence and waits.
+        assert_eq!(applied_in_pass(&mut b, now, &rs), 0, "{what}");
+        assert!(!b.status().drift_detected, "{what}");
+        assert_eq!(b.next_deadline(), Some(Millis(now + 1_000)), "{what}");
+
+        for round in 1..=3 {
+            assert_eq!(notified_in_pass(&mut b, now + 500, &rs), 0, "{round}");
+            assert!(b.status().drift_detected, "round {round}");
+            assert_eq!(b.next_deadline(), Some(Millis(now + 1_000)), "{round}");
+            assert_eq!(applied_in_pass(&mut b, now + 999, &rs), 0, "{round}");
+            now += 1_000;
+            assert_eq!(applied_in_pass(&mut b, now, &rs), 1, "round {round}");
+            assert_eq!(applied_in_pass(&mut b, now, &rs), 0, "round {round}");
+        }
+        assert_eq!(applies(&b), sent + 4, "accepted {accepted}");
+        assert_eq!(view_of(&mut b), view, "accepted {accepted}");
+        assert!(b.status().protected, "accepted {accepted}");
+        assert_eq!(b.fatal(), None, "accepted {accepted}");
+    }
+}
+
+/// A refused `failsafe_leave` is a batch that reached the kernel: the read
+/// follows it, and the target is still the failsafe table.
+#[test]
+fn a_refused_failsafe_leave_is_followed_by_the_read_and_the_target_stays() {
+    for table_kept in [true, false] {
+        let (mut b, rs) = committed_minimal();
+        b.failsafe_enter().unwrap();
+        let entered = last_applied(&b).clone();
+        let failsafe = failsafe_table(42, &vector_digest("minimal"));
+        settle(&mut b, 0, Some(&rs), failsafe.clone());
+        assert_eq!(b.next_deadline(), None);
+
+        b.kernel_mut().applies.push_back(Err(refused(17)));
+        assert!(b.failsafe_leave(&rs.view()).is_err());
+        assert_eq!(b.next_deadline(), Some(Millis(0)), "kept {table_kept}");
+        assert!(b.table().failsafe_active, "kept {table_kept}");
+        let sent = applies(&b);
+        let reads = count(&b, Call::Read);
+        b.kernel_mut().table = Ok(if table_kept { failsafe } else { absent() });
+
+        tick(&mut b, 10_000, Some(&rs));
+        assert_eq!(count(&b, Call::Read), reads + 1, "kept {table_kept}");
+        assert_eq!(b.fatal(), None, "kept {table_kept}");
+        assert!(b.table().failsafe_active, "kept {table_kept}");
+        assert!(b.status().failsafe_active, "kept {table_kept}");
+        if table_kept {
+            assert_eq!(applies(&b), sent, "the table is the target");
+            assert!(!b.status().drift_detected);
+            assert_eq!(b.status().restore_count, 0);
+            assert_eq!(b.next_deadline(), None);
+        } else {
+            assert_eq!(applies(&b), sent + 1, "re-applied");
+            assert_eq!(
+                *last_applied(&b),
+                entered,
+                "the failsafe table, not minimal"
+            );
+            assert_eq!(b.status().restore_count, 1);
+            assert_eq!(b.next_deadline(), Some(Millis(0)));
+        }
+    }
+}
+
+/// A commit that the kernel refuses while a re-apply waits for its backoff
+/// makes a read due, and changes nothing about the wait.
+#[test]
+fn a_refused_commit_during_a_backoff_is_read_and_does_not_end_the_wait() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut().apply_default = Err(refused(1));
+    notify(&mut b, 10_000, Some(&rs));
+    tick(&mut b, 10_000, Some(&rs));
+    tick(&mut b, 11_000, Some(&rs));
+    tick(&mut b, 11_000, Some(&rs));
+    assert_eq!(b.next_deadline(), Some(Millis(13_000)));
+
+    assert!(b.commit(&Rs::vector("audit_mode").view()).is_err());
+    assert_eq!(b.next_deadline(), Some(Millis(0)));
+    let sent = applies(&b);
+    let reads = count(&b, Call::Read);
+
+    tick(&mut b, 11_500, Some(&rs));
+    assert_eq!(count(&b, Call::Read), reads + 1, "the pass reads");
+    assert_eq!(applies(&b), sent, "still waiting");
+    assert!(b.status().drift_detected);
+    assert_eq!(b.next_deadline(), Some(Millis(13_000)));
+
+    tick(&mut b, 12_999, Some(&rs));
+    assert_eq!(applies(&b), sent, "before the end of the backoff");
+    assert_eq!(b.next_deadline(), Some(Millis(13_000)));
+    assert_eq!(b.fatal(), None);
+
+    tick(&mut b, 13_000, Some(&rs));
+    assert_eq!(applies(&b), sent + 1, "at the end of the backoff");
+
+    // That one is refused too. The delay doubled to 4 s; the refused commit
+    // did not reset it.
+    assert_eq!(b.next_deadline(), Some(Millis(0)));
+    tick(&mut b, 13_000, Some(&rs));
+    assert_eq!(applies(&b), sent + 1, "the backoff holds");
+    assert_eq!(b.next_deadline(), Some(Millis(17_000)));
+    tick(&mut b, 16_999, Some(&rs));
+    assert_eq!(applies(&b), sent + 1, "before the end of 4 s");
+    tick(&mut b, 17_000, Some(&rs));
+    assert_eq!(applies(&b), sent + 2, "at the end of 4 s");
+}
+
+// ---------------------------------------------------------------------------
+// Inconclusive reads (spec §42 "Inconclusive reads", §19 Status; ADR 0002 V2):
+// a read that stays inconsistent after four attempts is repeated a second
+// later, is no evidence by itself, and withdraws `protected` after ten seconds.
+// ---------------------------------------------------------------------------
+
+/// One pass with an event that names Surma's table; the batches it sent.
+fn notified_in_pass(b: &mut B, now: u64, committed: &Rs) -> usize {
+    b.kernel_mut().events.push_back(Ok(touched()));
+    applied_in_pass(b, now, committed)
+}
+
+/// One pass with the given event.
+fn pass_with(b: &mut B, now: u64, committed: Option<&Rs>, events: Events) {
+    b.kernel_mut().events.push_back(Ok(events));
+    tick(b, now, committed);
+}
+
+fn overrun_event() -> Events {
+    Events {
+        overrun: true,
+        ..quiet()
+    }
+}
+
+/// Events about other tables only.
+fn other_tables() -> Events {
+    Events {
+        foreign_chains_touched: true,
+        generation: Some(5),
+        ..quiet()
+    }
+}
+
+/// Spec §42 Inconclusive reads: the repeat is a second after the pass; events
+/// about other tables neither cause a read nor move it; the consistent read at
+/// the repeat decides.
+#[test]
+fn a_read_that_stays_inconsistent_is_repeated_after_a_second_and_no_sooner() {
+    let mut b = start(minimal_table());
+    b.kernel_mut().applies.push_back(Err(refused(17)));
+    assert!(b.commit(&Rs::vector("minimal").view()).is_err());
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    b.kernel_mut().calls.clear();
+
+    tick(&mut b, 10_000, None);
+    assert_eq!(count(&b, Call::Read), 4);
+    assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+    assert_eq!(b.table().state, TableState::Present);
+    assert_eq!(b.status().table_state, 1);
+    assert!(b.status().protected);
+    assert!(!b.status().drift_detected);
+    assert_eq!(b.fatal(), None);
+
+    pass_with(&mut b, 10_500, None, other_tables());
+    assert_eq!(count(&b, Call::Read), 4, "other tables cause no read");
+    assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+
+    b.kernel_mut().calls.clear();
+    tick(&mut b, 10_999, None);
+    assert_eq!(b.kernel().calls, [Call::Drain]);
+
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut().calls.clear();
+    tick(&mut b, 11_000, None);
+    assert_eq!(b.kernel().calls, [Call::Drain, Call::Read]);
+    assert_eq!(b.table().state, TableState::Absent);
+    assert_eq!(b.status().table_state, 2);
+    assert!(!b.status().protected);
+    assert!(b.status().drift_detected);
+    assert_eq!(b.next_deadline(), None);
+    assert_eq!(applies(&b), 1, "only the refused commit");
+}
+
+/// Spec §42 Inconclusive reads: whatever causes the read, the repeat is a
+/// second later; only an event that names the table is evidence of a change,
+/// and without a table at startup there is never drift.
+#[test]
+fn every_cause_of_an_inconclusive_read_sets_the_repeat_without_a_target() {
+    for (present, startup) in [(true, minimal_table()), (false, absent())] {
+        for (cause, event) in [("touched", touched()), ("overrun", overrun_event())] {
+            let what = format!("{cause}, table at startup {present}");
+            let mut b = start(startup.clone());
+            b.kernel_mut().table = Ok(inconsistent(absent()));
+            pass_with(&mut b, 10_000, None, event);
+            assert_eq!(b.next_deadline(), Some(Millis(11_000)), "{what}");
+            let drift = cause == "touched" && present;
+            assert_eq!(b.status().drift_detected, drift, "{what}");
+            assert_eq!(b.fatal(), None, "{what}");
+            if !present {
+                b.kernel_mut().table = Ok(minimal_table());
+                tick(&mut b, 11_000, None);
+                assert_eq!(b.table().state, TableState::Present, "{what}");
+                assert_eq!(b.status().table_state, 1, "{what}");
+                assert!(b.status().protected, "{what}");
+                assert!(!b.status().drift_detected, "{what}");
+                assert_eq!(b.next_deadline(), None, "{what}");
+            }
+        }
+    }
+}
+
+/// Spec §42 Inconclusive reads: the repeat goes on while reads stay
+/// inconsistent; a read that an event causes takes its place; a consistent read
+/// removes it.
+#[test]
+fn inconclusive_reads_go_on_and_other_reads_take_the_place_of_the_repeat() {
+    let mut b = start(minimal_table());
+    b.kernel_mut().table = Ok(inconsistent(minimal_table()));
+    b.kernel_mut().calls.clear();
+    notify(&mut b, 10_000, None);
+    assert_eq!(count(&b, Call::Read), 4);
+    assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+    for now in [11_000, 12_000] {
+        let reads = count(&b, Call::Read);
+        tick(&mut b, now, None);
+        assert_eq!(count(&b, Call::Read), reads + 4, "{now}");
+        assert_eq!(b.next_deadline(), Some(Millis(now + 1_000)), "{now}");
+    }
+
+    // A late pass: the repeat counts from this pass.
+    tick(&mut b, 13_700, None);
+    assert_eq!(b.next_deadline(), Some(Millis(14_700)));
+    // A read that an event causes takes the repeat's place.
+    let reads = count(&b, Call::Read);
+    notify(&mut b, 14_000, None);
+    assert_eq!(count(&b, Call::Read), reads + 4);
+    assert_eq!(b.next_deadline(), Some(Millis(15_000)));
+    b.kernel_mut().table = Ok(minimal_table());
+    notify(&mut b, 14_500, None);
+    assert_eq!(b.next_deadline(), None);
+    b.kernel_mut().calls.clear();
+    tick(&mut b, 15_000, None);
+    assert_eq!(b.kernel().calls, [Call::Drain]);
+    assert_eq!(applies(&b), 0, "no batch was ever sent");
+}
+
+/// Spec §42 Inconclusive reads: passes with events about other tables make no
+/// read while a repeat waits.
+#[test]
+fn events_about_other_tables_make_no_busy_loop_while_a_repeat_waits() {
+    let mut b = start(minimal_table());
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    b.kernel_mut().calls.clear();
+    notify(&mut b, 10_000, None);
+    assert_eq!(count(&b, Call::Read), 4);
+    for now in 10_001..11_000 {
+        pass_with(&mut b, now, None, other_tables());
+        assert_eq!(count(&b, Call::Read), 4, "{now}");
+        assert_eq!(b.next_deadline(), Some(Millis(11_000)), "{now}");
+    }
+}
+
+/// The state after the pass at 14,000: a difference known since 10,000, a
+/// re-apply refused at 13,000 that waits until 17,000, and reads that have been
+/// inconsistent since 13,000.
+fn backoff_with_inconsistent_reads() -> (B, Rs) {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut().apply_default = Err(refused(1));
+    notify(&mut b, 10_000, Some(&rs));
+    tick(&mut b, 10_000, Some(&rs));
+    tick(&mut b, 11_000, Some(&rs));
+    tick(&mut b, 11_000, Some(&rs));
+    tick(&mut b, 13_000, Some(&rs));
+    assert_eq!(applies(&b), 4);
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    b.kernel_mut().calls.clear();
+
+    tick(&mut b, 13_000, Some(&rs));
+    assert_eq!(applies(&b), 4);
+    assert_eq!(b.next_deadline(), Some(Millis(14_000)));
+    b.kernel_mut().calls.clear();
+    tick(&mut b, 14_000, Some(&rs));
+    assert_eq!(b.kernel().calls[0], Call::Drain);
+    assert_eq!(count(&b, Call::Read), 4);
+    assert_eq!(b.kernel().calls.len(), 5, "{:?}", b.kernel().calls);
+    assert_eq!(applies(&b), 4);
+    assert_eq!(b.next_deadline(), Some(Millis(15_000)));
+    (b, rs)
+}
+
+/// Spec §42 Inconclusive reads: an inconclusive read neither shortens nor
+/// ends the backoff, and does not forget the difference.
+#[test]
+fn a_known_difference_is_re_applied_when_the_backoff_ends_though_reads_stay_inconsistent() {
+    for case in 0..3 {
+        let (mut b, rs) = backoff_with_inconsistent_reads();
+        match case {
+            0 => {
+                b.kernel_mut().table = Ok(minimal_table());
+                tick(&mut b, 15_000, Some(&rs));
+                assert!(!b.status().drift_detected);
+                assert!(b.status().protected);
+                assert_eq!(b.next_deadline(), None);
+                assert_eq!(applies(&b), 4);
+            }
+            1 => {
+                b.kernel_mut().table = Ok(absent());
+                tick(&mut b, 15_000, Some(&rs));
+                assert!(!b.status().protected);
+                assert_eq!(applies(&b), 4);
+                assert_eq!(b.next_deadline(), Some(Millis(17_000)));
+                assert_eq!(applied_in_pass(&mut b, 17_000, &rs), 1);
+            }
+            _ => {
+                assert_eq!(applied_in_pass(&mut b, 15_000, &rs), 0);
+                assert_eq!(applied_in_pass(&mut b, 16_000, &rs), 0);
+                assert_eq!(applied_in_pass(&mut b, 17_000, &rs), 1);
+            }
+        }
+        assert_eq!(b.fatal(), None, "case {case}");
+    }
+}
+
+/// Spec §42 Inconclusive reads: the deadline is the earlier of the waiting
+/// re-apply and the repeat; here the rate limit.
+#[test]
+fn the_rate_limit_is_the_deadline_when_it_is_earlier_than_the_repeat() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(absent());
+    notify(&mut b, 10_000, Some(&rs));
+    assert_eq!(applies(&b), 2);
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+
+    assert_eq!(notified_in_pass(&mut b, 10_500, &rs), 0);
+    assert!(b.status().drift_detected);
+    assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+    assert_eq!(applied_in_pass(&mut b, 11_000, &rs), 1);
+}
+
+/// Spec §42 Inconclusive reads: with nothing waiting, the repeat is the
+/// deadline, and the accepted batch before it left no evidence.
+#[test]
+fn the_repeat_is_the_deadline_when_no_re_apply_waits() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(absent());
+    notify(&mut b, 10_000, Some(&rs));
+    assert_eq!(applies(&b), 2);
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+
+    tick(&mut b, 10_500, Some(&rs));
+    assert!(!b.status().drift_detected);
+    assert_eq!(b.next_deadline(), Some(Millis(11_500)));
+    assert_eq!(applied_in_pass(&mut b, 11_000, &rs), 0);
+    assert_eq!(applied_in_pass(&mut b, 11_500, &rs), 0);
+}
+
+/// Spec §19 Status; ADR 0002 V2: `protected` falls when inconclusive reads
+/// have gone on for ten seconds, and a consistent read sets it again.
+#[test]
+fn protected_falls_after_ten_seconds_of_inconclusive_reads() {
+    let mut b = start(minimal_table());
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    notify(&mut b, 10_000, None);
+    assert!(b.status().protected);
+    for now in (11_000..=19_000).step_by(1_000) {
+        tick(&mut b, now, None);
+        assert!(b.status().protected, "{now}");
+    }
+    notify(&mut b, 19_999, None);
+    assert!(b.status().protected);
+    notify(&mut b, 20_000, None);
+    assert!(!b.status().protected);
+    assert_eq!(b.table().state, TableState::Present);
+    assert_eq!(b.status().table_state, 1);
+    assert!(b.ready());
+    assert_eq!(b.fatal(), None);
+    tick(&mut b, 21_000, None);
+    assert!(!b.status().protected, "it stays false");
+
+    b.kernel_mut().table = Ok(minimal_table());
+    tick(&mut b, 22_000, None);
+    assert!(b.status().protected);
+
+    // The ten seconds start anew.
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    for now in (23_000..=32_000).step_by(1_000) {
+        notify(&mut b, now, None);
+        assert!(b.status().protected, "{now}");
+    }
+    notify(&mut b, 33_000, None);
+    assert!(!b.status().protected);
+    assert!(b.ready());
+}
+
+/// Spec §19 Status; ADR 0002 V2: the ten seconds count from the first
+/// inconclusive read, however far apart the passes are.
+#[test]
+fn protected_falls_when_the_passes_are_far_apart() {
+    let mut b = start(minimal_table());
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    notify(&mut b, 10_000, None);
+    assert!(b.status().protected);
+    tick(&mut b, 25_000, None);
+    assert!(!b.status().protected);
+}
+
+/// Spec §42 Inconclusive reads: other tables alone, which cause no evidence,
+/// never replace an intact table; a consistent read decides afterwards.
+#[test]
+fn other_tables_alone_never_replace_an_intact_table() {
+    for accepted in [true, false] {
+        for (what, table, batches) in [("intact", minimal_table(), 0), ("gone", absent(), 1)] {
+            let what = format!("commit {accepted}, table {what}");
+            let (mut b, rs) = committed_minimal();
+            commit_again(&mut b, &rs, accepted);
+            let view = view_of(&mut b);
+            let sent = applies(&b);
+            b.kernel_mut().table = Ok(inconsistent(absent()));
+            for now in (10_000..=19_000).step_by(1_000) {
+                assert_eq!(applied_in_pass(&mut b, now, &rs), 0, "{what} {now}");
+                assert!(b.status().protected, "{what} {now}");
+            }
+            assert_eq!(applied_in_pass(&mut b, 20_000, &rs), 0, "{what}");
+            assert!(!b.status().protected, "{what}");
+            assert!(!b.status().drift_detected, "{what}");
+            assert_eq!(b.status().restore_count, 0, "{what}");
+            assert_eq!(view_of(&mut b), view, "{what}");
+            assert_eq!(applies(&b), sent, "{what}");
+
+            b.kernel_mut().table = Ok(table);
+            assert_eq!(applied_in_pass(&mut b, 21_000, &rs), batches, "{what}");
+            if batches == 0 {
+                assert!(b.status().protected, "{what}");
+            }
+        }
+    }
+}
+
+/// Spec §19 Status; ADR 0002 V2: an accepted batch restarts the ten seconds.
+#[test]
+fn an_accepted_batch_restarts_the_ten_seconds() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    for now in (10_000..=25_000).step_by(1_000) {
+        notify(&mut b, now, Some(&rs));
+        tick(&mut b, now, Some(&rs));
+        assert!(b.status().protected, "{now}");
+    }
+    assert_eq!(b.fatal(), None);
+}
+
+/// Spec §19 Status; ADR 0002 V2: a refused batch does not restart them.
+#[test]
+fn a_refused_batch_does_not_restart_the_ten_seconds() {
+    let mut b = start(minimal_table());
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    notify(&mut b, 10_000, None);
+    for now in (11_000..=14_000).step_by(1_000) {
+        tick(&mut b, now, None);
+    }
+    b.kernel_mut().applies.push_back(Err(refused(17)));
+    assert!(b.commit(&Rs::vector("minimal").view()).is_err());
+    tick(&mut b, 15_000, None);
+    for now in (16_000..=19_000).step_by(1_000) {
+        tick(&mut b, now, None);
+        assert!(b.status().protected, "{now}");
+    }
+    tick(&mut b, 20_000, None);
+    assert!(!b.status().protected);
+}
+
+/// Spec §19 Status; ADR 0002 V2, §42 Inconclusive reads: with evidence and
+/// refused re-applies, the re-applies follow the rate limit and the backoff,
+/// `protected` falls after ten seconds, and the first accepted re-apply sets
+/// it again.
+#[test]
+fn refused_re_applies_leave_protected_to_fall_and_a_success_sets_it() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    b.kernel_mut().apply_default = Err(refused(1));
+    let mut sent_at: Vec<u64> = Vec::new();
+    if notified_in_pass(&mut b, 10_000, &rs) == 1 {
+        sent_at.push(10_000);
+    }
+    for now in (10_000..=20_000).step_by(1_000) {
+        for _ in 0..2 {
+            if applied_in_pass(&mut b, now, &rs) == 1 {
+                sent_at.push(now);
+            }
+        }
+        if now < 20_000 {
+            assert!(b.status().protected, "{now}");
+        }
+    }
+    assert_eq!(sent_at, [10_000, 11_000, 13_000, 17_000]);
+    assert!(!b.status().protected);
+
+    b.kernel_mut().apply_default = Ok(());
+    for now in (21_000..=25_000).step_by(1_000) {
+        for _ in 0..2 {
+            if applied_in_pass(&mut b, now, &rs) == 1 {
+                sent_at.push(now);
+            }
+        }
+        if now < 25_000 {
+            assert!(!b.status().protected, "{now}");
+        }
+    }
+    assert_eq!(sent_at.last(), Some(&25_000));
+    assert_eq!(sent_at.len(), 5);
+    assert!(b.status().protected);
+    assert_eq!(b.fatal(), None);
+}
+
+/// Spec §42 Inconclusive reads: `overrun` alone is no evidence; the known
+/// difference of a later consistent read is.
+#[test]
+fn an_overrun_alone_is_no_evidence_but_a_consistent_read_after_it_decides() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    pass_with(&mut b, 10_000, Some(&rs), overrun_event());
+    assert_eq!(applies(&b), 1, "overrun alone is no evidence");
+    assert!(!b.status().drift_detected);
+    assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+    b.kernel_mut().table = Ok(absent());
+    assert_eq!(applied_in_pass(&mut b, 11_000, &rs), 1);
+}
+
+/// Spec §42 Inconclusive reads: an accepted batch ends the evidence.
+#[test]
+fn an_accepted_batch_ends_the_evidence_of_its_pass() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    assert_eq!(notified_in_pass(&mut b, 10_000, &rs), 1);
+    for now in (10_000..=15_000).step_by(1_000) {
+        assert_eq!(applied_in_pass(&mut b, now, &rs), 0, "{now}");
+        assert!(!b.status().drift_detected, "{now}");
+    }
+}
+
+/// Spec §42 Inconclusive reads: a refused batch leaves the evidence, and a
+/// consistent read that equals the target removes it.
+#[test]
+fn a_consistent_read_removes_the_evidence_of_a_refused_re_apply() {
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    b.kernel_mut().applies.push_back(Err(refused(1)));
+    assert_eq!(notified_in_pass(&mut b, 10_000, &rs), 1);
+    assert!(b.status().drift_detected, "a refused batch leaves it");
+
+    b.kernel_mut().table = Ok(minimal_table());
+    assert_eq!(applied_in_pass(&mut b, 10_000, &rs), 0);
+    assert!(!b.status().drift_detected);
+    assert_eq!(b.next_deadline(), None);
+
+    let sent = applies(&b);
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    pass_with(&mut b, 12_000, Some(&rs), overrun_event());
+    assert_eq!(applies(&b), sent, "no evidence is left");
+}
+
+/// The failsafe table as target, after its settled read, with the kernel
+/// showing a table that stays inconsistent; also the batch that built it.
+fn failsafe_target() -> (B, Rs, Applied) {
+    let (mut b, rs) = committed_minimal();
+    b.failsafe_enter().unwrap();
+    let entered = last_applied(&b).clone();
+    let failsafe = failsafe_table(42, &vector_digest("minimal"));
+    settle(&mut b, 0, Some(&rs), failsafe);
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    (b, rs, entered)
+}
+
+/// Spec §42 Inconclusive reads: with the failsafe as target, an event that
+/// names the table re-applies the failsafe table once, an overrun alone sends
+/// nothing.
+#[test]
+fn the_failsafe_target_follows_the_same_evidence() {
+    let (mut b, rs, entered) = failsafe_target();
+    assert_eq!(notified_in_pass(&mut b, 10_000, &rs), 1);
+    assert_eq!(*last_applied(&b), entered);
+
+    let (mut b, rs, _) = failsafe_target();
+    let sent = applies(&b);
+    pass_with(&mut b, 10_000, Some(&rs), overrun_event());
+    assert_eq!(applies(&b), sent);
+}
+
+/// Spec §42 Inconclusive reads, §35: a fatal outcome ends the repeat.
+#[test]
+fn a_fatal_outcome_ends_the_repeat() {
+    let mut b = start(minimal_table());
+    b.kernel_mut().table = Ok(inconsistent(absent()));
+    notify(&mut b, 10_000, None);
+    assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+    b.kernel_mut().table = Err(QueryError { errno: 9 });
+    tick(&mut b, 11_000, None);
+    assert_eq!(b.fatal(), Some(Fatal::Query { errno: 9 }));
+    assert_eq!(b.next_deadline(), None);
+
+    let (mut b, rs) = committed_minimal();
+    b.kernel_mut().table = Ok(inconsistent(minimal_table()));
+    pass_with(&mut b, 10_000, Some(&rs), overrun_event());
+    assert_eq!(b.next_deadline(), Some(Millis(11_000)));
+    assert_eq!(applies(&b), 1);
+    let wrong = Rs {
+        digest: [0x99; 32],
+        ..Rs::vector("minimal")
+    };
+    b.kernel_mut().calls.clear();
+    tick(&mut b, 11_000, Some(&wrong));
+    assert_eq!(b.fatal(), Some(Fatal::TargetMismatch));
+    assert!(b.kernel().calls.is_empty(), "{:?}", b.kernel().calls);
+    assert_eq!(b.next_deadline(), None);
 }

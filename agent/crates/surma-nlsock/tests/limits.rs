@@ -7,11 +7,9 @@
 //! option b), so the forced send buffer works; without it
 //! `NetlinkSocket::command` fails with `ENOBUFS` (105).
 //!
-//! The tests must be skipped until options A, B and C of T3 are implemented
-//! (`docs/development.md`): every test here that uses a ruleset at the limits
-//! has `worst_case` in its name, which is what the documented skip filters on.
-//! They print the time of each step with `eprintln!` and assert no time: the
-//! measurement of spec §40 is read from the output.
+//! The tests with `worst_case` in their name use rulesets at the limits. They
+//! print the time of each step with `eprintln!` and assert no time: the
+//! measurement of spec §40 is read from the output (`--nocapture`).
 
 #![cfg(target_os = "linux")]
 #![allow(
