@@ -114,9 +114,10 @@
     Failure behaviour       Fail-static: keep enforcing the
                             last committed ruleset, including
                             across reboots. The helper also
-                            restores its table from memory if
-                            another tool deletes it. Failsafe
-                            timer off by default.
+                            restores its table from memory once
+                            it knows another tool deleted it
+                            (spec §42). Failsafe timer off by
+                            default.
     Helper/agent failure    Shared fate: if either process
                             dies or misses heartbeats, both
                             exit and systemd restarts the
@@ -200,9 +201,9 @@ spec overlap, the spec governs the agent implementation.
     5. The agent's systemd unit reports ready only once the
        host is protected (Type=notify), has a watchdog, and
        never stops restarting (spec §4).
-    6. The helper restores its table from memory when another
-       tool deletes or changes it, without the controller
-       (Sections 8.4, 13.4).
+    6. The helper restores its table from memory once it knows
+       that another tool deleted or changed it, without the
+       controller (Sections 8.4, 13.4; spec §42).
     7. The table marker is a rule comment that includes a
        helper schema version, not a table comment
        (Section 13.1).
@@ -998,7 +999,8 @@ Landlock and systemd requirements.
     - Tell systemd the service is ready only once the host is
       protected (spec §4).
     - Watch nftables change events and restore its table from
-      memory if another tool deletes or changes it.
+      memory once it knows that another tool deleted or
+      changed it (spec §42).
 
 ### 8.3 Agent Self-Preservation
 
@@ -1141,14 +1143,17 @@ Properties:
        receives one after every ruleset change in its network
        namespace. It does not listen while it applies a batch
        of its own; it reads the whole table right after each
-       one instead, so no change goes unnoticed. If
+       one instead. When an event or a clear read shows that
        table inet surma has been deleted or changed, for
        example by a restart of the distribution's
        nftables.service (which flushes the whole ruleset), the
-       helper re-applies from memory, at once and without
-       waiting for the controller, the table its last batch
-       built: the committed ruleset, or the failsafe table
-       while the failsafe is active (spec §42). After a service
+       helper re-applies from memory, without waiting for the
+       controller, the table its last batch built: the
+       committed ruleset, or the failsafe table while the
+       failsafe is active. While other tools keep committing,
+       a read may not be clear; the helper then re-applies
+       nothing without evidence and reports the host as not
+       protected after a while (spec §42). After a service
        restart it re-applies nothing until the reload, a
        commit or a FAILSAFE_ENTER has given it that target;
        until then it only detects and reports the change.
@@ -2002,8 +2007,9 @@ or manage their own tables.
       so the flush at boot happens before Surma restores its
       table. Any later flush (systemctl restart nftables, a
       configuration-management run) deletes table inet surma;
-      the helper sees the change event and re-applies its
-      ruleset from memory (Section 8.4). Hosts should still move
+      the helper normally sees the change event and re-applies
+      its ruleset from memory (Section 8.4; spec §42 has the
+      limits). Hosts should still move
       their own rules out of /etc/nftables.conf and into Surma
       policy.
     - firewalld is not supported alongside Surma: running both
@@ -3425,7 +3431,8 @@ service separate from the controller (Open Question 14).
                                   network comes up.
 
     Another tool flushes the      Helper restores its table
-    host's ruleset                from memory.
+    host's ruleset                from memory once it knows
+                                  (spec §42).
 
     Bad ACL pushed to router      Commit confirmed with
                                   automatic rollback.

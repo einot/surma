@@ -18,8 +18,17 @@
   (T1-T8, with the measurements of T4 added the same day). The user
   decided T3 on 2026-12-13: options A, B and C together. The design that
   follows is in "Revisions for the T3 decision" (U1-U5); where it differs
-  from the text before it, it wins. **U4 is open: whether the agent
-  reports the new limit.**
+  from the text before it, it wins. The user decided U4 on 2026-12-14: the
+  agent will report the new limit, in a separate change that has not been
+  made yet. Options A, B and C are implemented. Revised on
+  2026-12-14: "Revisions after the measurement at the limits" (V1, the
+  measurement; V2, reads that stay inconsistent), which wins over the text
+  before it. The user decided on 2026-12-15, as the architect recommended:
+  the release condition of spec §20 includes the measurement on x86_64
+  and on a baseline kernel (V1 a); `protected` becomes 0 after 10 s
+  of inconclusive reads (V2 a); and a helper with a target re-applies
+  only on evidence of a difference, never after inconclusive reads alone
+  (V2 b). V1 (b), a minimum of memory for a host, is still open.
 - Date: 2026-12-13
 - Scope: Milestone 1a, implementation step 3 of
   `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed
@@ -108,10 +117,13 @@ three layers, each public so that it can be tested on its own:
    (`AckCollector`), dumping and decoding the table, and classifying
    events. It talks to the kernel through the raw byte `Socket` trait.
 
-`surma-nlsock` implements `Socket` for Linux. On other operating systems it
-compiles to an empty library, so the workspace builds and tests everywhere.
-It is the whole of the helper's netlink I/O: open, bind, set buffer sizes,
-send one datagram, receive one datagram.
+`surma-nlsock` implements `Socket` and `EventSocket` for Linux. On other
+operating systems it compiles to an empty library, so the workspace builds
+and tests everywhere. It is the whole of the helper's netlink I/O. During
+initialization: open, bind, set and read socket options, read the port ID.
+Afterwards: send one datagram, receive one datagram, and, on the event
+socket only, the `bind()` calls that leave and rejoin the nf_tables group
+around each batch (U1).
 
 `surma-ipc` does not change. The `Backend` trait can be implemented
 correctly as it stands; two things it cannot express are handled on the
@@ -229,7 +241,8 @@ helper. Names are handled as revision R7 says. A table whose
 classified by the marker's schema; anything else is unreadable (§42 Table
 marker: schema-outdated, generation 0). A read during which the nftables
 generation changed, or that the kernel marks interrupted, is repeated up to
-three times and then counts as a difference.
+three times. If it is still inconsistent it shows nothing; the self-heal
+makes it again a second later (V2).
 
 ### 7. Kernel features and versions (spec §1, §25 Kernel features)
 
@@ -290,8 +303,10 @@ the reference shape for drift, `restore_count`, `drift_detected`,
   calls when the event socket is readable or `next_deadline()` has passed.
   It drains events, recounts foreign base chains when another table's
   chains changed, re-reads the table when ours was touched, makes a
-  complete read after every batch of the helper's own (U1), sets the drift
-  flag, and re-applies the target if one exists, at most once per second.
+  complete read after every batch of the helper's own (U1), reads again a
+  second after a read that stayed inconsistent (V2), sets the drift
+  flag, and re-applies the target if one exists and there is evidence that
+  the table differs from it (V2), at most once per second.
   A re-apply the kernel refuses is retried with backoff (1 s doubling to
   64 s) while the drift lasts.
 - Readiness (§4): true once the table was found present with the current
@@ -300,7 +315,8 @@ the reference shape for drift, `restore_count`, `drift_detected`,
   batch or a re-apply alone does not make the helper ready (§19).
 - `protected` (§19 Status, revision R2): true exactly while the view is
   `Present` and the observation that set the view (an accepted batch or a
-  consistent read) found table flags 0.
+  consistent read) found table flags 0, and reads have not stayed
+  inconsistent for 10 seconds since (V2).
 - `failsafe_enter` without a failsafe policy (revision R1): `Err(ApplyError
   { errno: 95 })` (`EOPNOTSUPP`), no kernel call, not fatal, nothing
   changes.
@@ -884,7 +900,8 @@ user; the rest are decided here and open to review.
   estimates for a shape that was not measured: T4 loaded about 41,000
   objects, with simpler rules and over no old table. The worst case at the
   adopted limits has to be measured through the helper before a release
-  (spec §44). Not recommended: leaving the limits as they are.
+  (spec §44; V1 has the first measurement and what is still open). Not
+  recommended: leaving the limits as they are.
 - **T4. The measurements.** Taken by the session on 2026-12-13 on Ubuntu
   24.04, Linux 6.8.0-147, arm64, 4 CPUs, 6 GiB, with `nft -f` as root in a
   private network namespace. Intervals are single, non-adjacent addresses
@@ -987,20 +1004,31 @@ list the choices. None needs a new dependency or dependency feature.
     restore the table. Shared fate restarts the unit; the kernel keeps the
     rules.
   - *Events already queued* stay queued. The next pass drains them first,
-    as before. They can only make it read what it reads anyway.
-  - *The read after a batch.* After every batch handed to the kernel,
-    accepted or refused, a complete read is due: generation, foreign base
-    chains, table. Generation is read because the helper no longer receives
-    the event that carried it. `next_deadline()` is `Some(Millis(0))`, so the
-    loop runs the pass before the next message (spec §42, §53).
-  - *Why no change is missed.* Let J be the moment the socket has joined
-    again. The read starts after J. A change before J is in the kernel when
-    the read starts, so the read sees it (a change to Surma's table before
-    the batch committed is gone, because the batch replaced the table). A
-    change after J raises an event, which the next pass handles. A change
-    during the read makes it inconsistent and is also after J. Nothing
-    depends on how long the window is. At startup the socket is joined
-    before the first read, by the same argument.
+    as before. They make it read what it reads anyway. If one names Surma's
+    table and that read is inconclusive, they also cause one re-apply that
+    may not have been needed (V2).
+  - *The read after a batch.* After every batch handed to the kernel
+    interface (`Kernel::apply`), accepted or refused, a complete read is
+    due: generation, foreign base chains, table. That includes a batch
+    refused because the socket could not leave the group, which never
+    reaches the kernel. Generation is read because the helper no longer
+    receives the event that carried it. `next_deadline()` is
+    `Some(Millis(0))`, so the loop runs the pass before the next message;
+    after a re-apply, one waiting message comes first (spec §42, §53; V2).
+  - *Why no change to Surma's table is missed.* (Corrected 2026-12-14, V2.)
+    Let J be the moment the socket has joined again. The read starts after
+    J. A change before J is in the kernel when the read starts, so a
+    *consistent* read sees it (a change to Surma's table before the batch
+    committed is gone, because the batch replaced the table). A change to
+    Surma's table after J raises an event that names the table, and the next
+    pass reads again. A read that stays inconsistent shows nothing: it does
+    not mean that Surma's table changed after J, because a commit to any
+    table in the network namespace changes the generation, and the event of
+    such a commit makes no pass read Surma's table. Such a read is therefore
+    made again until one is consistent (V2), and that one sees the changes
+    before J. How long the window is does not matter. At startup the
+    socket is joined before the first read, and a read that stays
+    inconsistent there is a startup error.
   - *Why the read is not inside `commit`.* `commit` has to report what the
     kernel answered to the batch. A failed read afterwards does not change
     that answer, and could not be reported by `APPLY_FAILED`, which
@@ -1010,9 +1038,12 @@ list the choices. None needs a new dependency or dependency feature.
     if another process changed the table meanwhile. Readiness is never
     withdrawn. Between the response to `SYNC_COMMIT` and the read, the
     helper handles no other message, so no status is reported from that
-    moment.
-  - *No busy loop.* One batch causes one read. If the read finds a
+    moment. After a re-apply one may be (V2).
+  - *No busy loop.* One batch causes one read pass. If the read finds a
     difference, the re-apply is subject to the rate limit and the backoff.
+    If it stays inconsistent, the next one waits a second (V2). Where a
+    pass takes longer than a second, neither wait has an effect; V2 says
+    what holds then.
 - **U2. Shared ICMP sets (option B).**
   - *Which lists.* Lists of two or more types in records. The key is the
     protocol (ICMP or ICMPv6) and the 256-bit type map; every rule with
@@ -1063,7 +1094,8 @@ list the choices. None needs a new dependency or dependency feature.
     only ICMP record has one type.
   - *Remaining cost.* The kernel finds a named set by comparing names along
     the table's list. With 3072 sets and 8192 rules that is calculated as
-    at most about 38 million comparisons. Not measured.
+    at most about 38 million comparisons. Not measured on its own; the
+    commit times of V1 include it.
 - **U3. The limits (option C).** `Limits` gains `max_icmp_types`
   (`MaxICMPTypes` in Go) as its last field. Defaults: 1024, 16384, 4096,
   4096. Spec §20 has the exact counting rule.
@@ -1088,13 +1120,16 @@ list the choices. None needs a new dependency or dependency feature.
     of the file gains the fourth number. The other vectors keep their
     bytes. The Go tests generate the file.
   - *Estimate.* As in T3: about 60,000 objects, 0.1 GiB without another
-    listener, 0.6 GiB with one. To be measured through the helper.
-- **U4. Open, for the user: reporting the new limit.** The helper's
-  `Status` and the agent's `Limits` message in `proto/` carry the three old
-  limits only. The new one would be four more bytes in `Status` (77 to 81)
-  and a field 4 in `Limits`. That is a wire and a schema change the user was
-  not asked about, so nothing changes yet. Without it, a controller with a
-  larger limit than the helper's learns of it from a rejected ruleset
+    listener, 0.6 GiB with one. V1 measured about 60 MiB and 530 MiB on one
+    machine.
+- **U4. Reporting the new limit.** **Decided by the user on 2026-12-14: the
+  agent reports the ICMP limit to the controller, as a separate small change
+  before the first release (issue einot/surma#106).** The change has not
+  been made: the helper's `Status` and the agent's `Limits` message in
+  `proto/` still carry the three old limits only. As proposed, the new one
+  is four more bytes in `Status` (77 to 81) and a field 4 in `Limits`; that
+  change settles the details. Until then, a controller with a larger limit
+  than the helper's learns of it from a rejected ruleset
   (`limit_exceeded`): closed, but late.
 - **U5. Who counts as a listener.** T2 said "in the network namespace".
   That is wrong: the kernel keeps one listener mask per netlink protocol
@@ -1105,6 +1140,214 @@ list the choices. None needs a new dependency or dependency feature.
   `CAP_NET_ADMIN`, the memory cost can therefore be caused from there. So
   A lowers the usual cost, and only C bounds it. The figure to plan for is
   the one with a listener.
+
+## Revisions after the measurement at the limits (2026-12-14)
+
+- **V1. The measurement at the limits.** Taken by the session on 2026-12-14
+  with options A, B and C in place, in the virtual machine of
+  `docs/development.md`: Ubuntu 24.04, arm64, 4 CPUs, 6 GiB, Linux
+  6.8.0-147. The test program `agent/crates/surma-nlsock/tests/limits.rs`,
+  a debug build, drives the helper's backend and sockets; the helper
+  process does not exist yet. Largest ruleset (1024 sets of 16 intervals,
+  4096 `LOG_DROP` records, 2048 shared ICMP sets of two types) on the
+  largest host; the bound of a batch is 14,630,532 bytes. One run of each
+  test.
+
+  | Step | No other listener | Another listener open |
+  |---|---|---|
+  | First commit, over no table | 394 and 404 ms (two tests) | 488 ms |
+  | Commit that replaces such a table | 397 ms | 453 ms |
+  | The pass with the complete read after it | 172 ms | 172 ms |
+  | Largest drop of `MemAvailable` | about 60 MiB | about 530 MiB |
+
+  `MemAvailable` was sampled every 50 ms, so a shorter peak can be missed,
+  and the drop includes the test process. The kernel logged nothing about
+  memory or lockups. Before A, B and C, the worst-case test exhausted the
+  same 6 GiB after about three minutes (T2).
+
+  - *What it shows.* In these runs the host stayed intact, and the
+    estimates of T3 and U3 (well under 1 s, 0.1 GiB, 0.6 GiB) were of the
+    right size. The longest commit is about a tenth of the 5 s that spec
+    §41 gives as an example for `HEARTBEAT_TIMEOUT`.
+  - *What is still open.* x86_64; the baseline kernels (5.15, and RHEL 9's
+    5.14); a host with little memory; more than one run; the helper in its
+    own unit, which is what `MemoryMax=` needs (spec §40).
+  - *Another listener.* The roughly 530 MiB are the kernel's, and Surma can
+    neither prevent nor limit them beyond the limits of C (U5). They are
+    needed for a moment at every batch of this size, re-applies included. On
+    a host that does not have that much to spare, the kernel may kill any
+    process. Smaller rulesets need less, about in proportion to their
+    objects (T4). Decision: spec §40 requires the installation
+    documentation to tell the operator (assumption 67).
+  - **Decided by the user on 2026-12-15:** (a) the release condition of
+    spec §20 includes the measurement on x86_64 and on a baseline kernel,
+    as the architect recommended: Surma ships for x86_64, and 5.15 was
+    never measured.
+  - **Still open, for the user:** (b) whether Surma should state a minimum
+    of memory for a host. The architect proposes no number from one run on
+    one machine.
+- **V2. A read that stays inconsistent is made again.** A review of the
+  implementation of U1 found that, without a target, a read that stays
+  inconsistent was never repeated. The finding is right:
+  - *The gap.* The nftables generation is one counter for each network
+    namespace, and every commit raises it, whatever table it changes
+    (Sources). This still holds: another tool that keeps loading its own
+    tables can make all four attempts inconsistent, and its events name
+    only its own tables and cause no read of Surma's. What follows was the
+    behaviour before V2. If Surma's table was deleted while
+    the helper did not listen, nothing made the helper look again:
+    `service` returned with no deadline, and `GET_STATUS` went on reporting
+    `table_state` PRESENT and `protected` 1. A read after lost events had
+    the same gap. A read after an event about Surma's table had it too,
+    although there the event had shown that something changed. With a
+    target there was no permanent gap, because such a read counts as a
+    difference and leads to a re-apply and another read; but while a
+    refused re-apply waited for its backoff, the status could be wrong for
+    up to 64 s.
+  - *The rule* (spec §42). An *inconclusive read* is one that is still
+    inconsistent after its four attempts. After each one in a self-heal
+    pass, whatever caused it and with or without a target, the table is read
+    again in the first pass at least 1 s after the pass that made it, until
+    a read is consistent. `next_deadline()` is then the earlier of that time
+    and the time of a waiting re-apply. A read for any other reason is not
+    delayed and takes the repeat's place: if it is inconclusive too, the
+    second starts again from it. The repeat reads the table, not the
+    generation or the foreign base chains.
+  - *A second finding.* The first version of this rule kept assumption 17:
+    with a target, an inconclusive read counted as a difference. A review
+    showed what follows at the limits, calculated from V1. Such a pass reads
+    four times and re-applies, 4 x 172 ms + about 400 ms = 1.09 s. The pass
+    after it is due at once and starts more than a second after the last
+    re-apply, so the rate limit has run out and it re-applies again, and so
+    on while another tool keeps committing. The loop ran each such pass
+    before the next message, so the Network Agent was not answered at all,
+    and after `HEARTBEAT_TIMEOUT` both processes would have exited. The
+    finding is right. The next two rules settle it.
+  - *Evidence of a difference.* An inconclusive read causes no re-apply by
+    itself. The helper has evidence from the moment a consistent read finds
+    a difference, or an event names Surma's table, until a consistent read
+    finds none or a batch is accepted. `drift_detected` is exactly this
+    evidence, so it needs no further state. With evidence and a target the
+    re-apply follows at once, within the rate limit and the backoff, also
+    when the read of that pass is inconclusive. Without evidence the helper
+    only reads again. Lost events are no evidence: other tables' changes
+    cause them too. So a change of other tables alone never makes the
+    helper replace an intact table. (One re-apply can be unnecessary: an
+    event about Surma's table from before a batch, drained after it, next
+    to an inconclusive read.)
+  - *Messages and passes take turns* (spec §53). After a message, a due pass
+    runs before the next message; after any pass, one waiting message is
+    handled before the next pass, also when that pass is due at once. The
+    bound: the Network Agent has one request outstanding, so a request waits
+    for at most one pass, which is at most four reads and one batch. With
+    V1's figures, 4 x 172 ms + 488 ms = about 1.2 s; and about 1.7 s until
+    the answer if the request is a commit that takes 488 ms itself. The
+    example `HEARTBEAT_TIMEOUT` is 5 s. This is calculated from one run on
+    one machine. It leaves out waiting for another program's nftables
+    transaction, reading queued events and repeated counts of foreign base
+    chains, and it grows on a slower host.
+    What does not depend on speed is the order: never more than one pass
+    between two looks at the IPC socket. The price: a `GET_STATUS` between a
+    re-apply and the read after it reports the re-apply's outcome before it
+    is confirmed. A batch that a message caused is still followed by its
+    read before the next message.
+  - *How long a change can last.* A change that raised an event naming the
+    table is repaired as promptly as before, whatever the reads show. A
+    change without one, made in the window of a batch or among lost events,
+    waits for the first consistent read, one try a second, and is then
+    repaired in that pass, unless the rate limit or the backoff still has
+    time left. There is no fixed limit while another tool
+    keeps committing. For a *deleted* table a short pause is enough, because
+    reading a missing table takes three short requests; that is an argument
+    from the code, not a measurement. An *altered* table needs a pause as
+    long as a whole read, 172 ms at the limits in V1.
+  - *When reads are inconclusive at all.* Only a batch, an event that names
+    the table, lost events or a waiting re-apply start a read. Another
+    tool's commits therefore make no read inconclusive on a host where
+    nothing else happened since the last consistent one.
+  - *No busy loop.* An event about another table causes no read, so another
+    tool that keeps committing causes one repeat per second, of at most
+    four attempts. Events that name Surma's table, and lost events, cause a
+    read in the pass that handles them, as before; the helper's own reads
+    raise no event. At the limits, four attempts are calculated from V1 as
+    at most about 0.7 s in a debug build, so in the worst case the helper
+    is busy for most of each second while the other tool goes on. On a host
+    where a pass takes longer than a second it is busy all the time, and
+    only the turns above let it answer.
+  - *The status meanwhile.* The view and so `table_state` stay as they were,
+    and so does `drift_detected`, unless an event names the table; in the
+    scenario of the first finding it is therefore 0 until the first
+    consistent read. `protected` stays as it was for 10 s and then becomes
+    0: precisely, an inconclusive read made at least 10 s
+    after the first one since the last accepted batch or consistent read
+    sets it to 0. The next accepted batch or consistent read sets it as
+    usual (R2). Why: `protected` says that the table is in place now, and
+    after 10 s without a usable read the helper does not know that; an
+    unknown state must not be reported as the safe one. Why not at once: a
+    container start or a firewall reload would raise false alarms on a host
+    whose table is untouched. After 10 s the same can happen: an intact
+    table that cannot be read is reported as not protected. Readiness is
+    never withdrawn.
+  - *Rejected:*
+    - Repeating only without a target: a second rule for the same case, and
+      with a target a change without evidence would then never be read.
+    - Repeating at once, or with more attempts in one pass: a busy loop, or
+      a longer pass, against a tool that does not stop.
+    - Doubling the delay as for a re-apply: the wait exists to limit load,
+      and one pass per second does that; doubling would only keep the
+      status wrong for longer.
+    - Reading after every event about any table: every Docker rule would
+      cost a read of Surma's table.
+    - Delaying the reads that events cause while a repeat waits: it would
+      bound the load from lost events too, but it delays detection, and a
+      tool that overflows the event socket already costs this much today.
+    - Taking the generation out of the check: then a torn read would pass
+      for a whole one.
+    - Treating an inconclusive read as an absent table: the helper does not
+      know that, and an absent table admits any signed ruleset (§19 case a).
+    - A new status value for "unknown": a change of the IPC format and of
+      `proto/`; `protected` 0 beside `table_state` PRESENT says enough.
+    - Counting the rate limit from the end of the last re-apply, alone: it
+      breaks the chain, but an intact table is still replaced about every
+      two seconds, and the bound would depend on every later change of the
+      rules for passes. The backend has no clock either.
+    - Re-applying after inconclusive reads for a fixed time or number, for
+      example 10 s: an intact table is still replaced again and again, only
+      more slowly, each time with the kernel's time and memory for a whole
+      batch (V1). It was put to the user and rejected on 2026-12-15 (see the
+      decision record below).
+    - Only the turns, with inconclusive reads still a difference: the
+      Network Agent is answered, but the table is replaced without pause.
+    - Handling a message before the read that follows a commit: the status
+      of a commit could then be reported before it is confirmed, for no
+      gain, since one pass is bounded.
+    - Treating lost events as evidence: a tool whose own changes overflow the
+      event socket would have Surma's intact table replaced each time.
+    - Taking a missing table as certain even in an inconsistent read (the
+      kernel answers that with one reply): sound as far as the source was
+      read, but one more rule, and a missing table is quick to read
+      consistently anyway.
+  - *Known limits, accepted.* `foreign_base_chains` still uses its last count
+    if three dumps were interrupted (I6). If that happens right after a
+    batch, a foreign chain created while the helper did not listen can stay
+    uncounted until the next event about a chain or a table. The count is
+    informational. And `table_state` PRESENT with `protected` 0 now has two
+    meanings: a dormant table, or a table that could not be read for 10 s.
+  - **Decided by the user on 2026-12-15,** as the architect recommended:
+    - (a) `protected` becomes 0 after 10 s of inconclusive reads, counted
+      as in *The status meanwhile* above. The 1 s between repeats was not put
+      to the user and stays the architect's assumption (64).
+    - (b) A helper with a target re-applies only on evidence of a
+      difference, never after inconclusive reads alone. The price, accepted
+      with it: a change that raised no event the helper saw stays until a
+      read is consistent. That change can be a deleted table, which leaves
+      the host without Surma's rules. `protected` 0 after 10 s is then the
+      only sign. The rejected alternative was to re-apply once reads had
+      been inconclusive for 10 s. It would have limited that time, but
+      replaced an intact table about every 10 s for as long as the other
+      tool went on, each time with its counters restarted, about 0.4 s of
+      work and, with another listener, up to about 530 MiB of memory at
+      the limits.
 
 ## Assumptions
 
@@ -1156,8 +1399,10 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     dumps; a timeout is a failed read. The event socket is non-blocking.
     The receive buffer for dumps is 64 KiB; a truncated datagram is a
     failed read.
-17. **Inconsistent reads are retried three times**, then count as a
-    difference, which (with a target) causes a rate-limited re-apply. At
+17. **Inconsistent reads are retried three times**, then are made again a
+    second later (V2, assumption 64). *Changed on 2026-12-14:* they no
+    longer count as a difference, which with a target caused a re-apply
+    (assumption 69). At
     startup, where there is nothing to compare with, a read that stays
     inconsistent is a startup error rather than an unreadable marker,
     because an unreadable marker would admit any signed ruleset (§19 case
@@ -1166,7 +1411,8 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     startup. A helper that started with no table has no reference and
     reports no drift until it has a target.
 19. **`drift_detected`** is true from the check that found a difference
-    until a batch or re-apply succeeds or a later check finds none.
+    until a batch or re-apply succeeds or a later check finds none. Since V2
+    an event that names the table sets it too (assumption 69).
 20. **`restore_count`** counts successful re-applies only.
 21. **`protected`** (superseded by revision R2 on 2026-12-13; the first
     version was "true once the table was found present with the current
@@ -1174,6 +1420,8 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     startup", which could report 1 for a deleted table). Now: true exactly
     while the view is `Present` and the last batch or consistent read that
     set it found table flags 0; `STARTUP_COMPLETE` does not change it.
+    Since V2 (2026-12-14) it also falls when reads stay inconsistent for 10
+    s (assumption 66).
 22. **Backoff after a refused re-apply**: 1 s doubling to 64 s, reset by
     any successful batch. The rate limit of §42 (one per second) is the
     floor.
@@ -1294,23 +1542,24 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     which asks the kernel's set (its `get` operation) for the containing
     interval. It is not the packet path's `lookup` operation, so Tier 3
     repeats the check with packets.
-49. **Until options A, B and C of T3 are all implemented, the worst-case
-    tests are skipped by name** (`--skip worst_case`) in the documented
-    command. `docs/development.md` says how to check that in the tree.
-    Added 2026-12-13, changed when T3 was decided.
+49. *Settled on 2026-12-14: options A, B and C of T3 are implemented, and
+    the worst-case tests pass (V1).* Until then they were skipped by name in
+    the documented command. Nothing is skipped any more.
 50. **A build that compiles the lock-only crates first extends
     `cargo-deny`** (T6, spec §49). The rule is the architect's; neither the
     audit nor the user asked for it in this form.
 51. *Superseded by the user's decision of T3.* The default limits were not
     to ship before it. What remains, and is the user's, is the measurement
-    before a release.
+    before a release: V1 has the first one and what is still open.
 
 The following were added on 2026-12-13 with U1-U5. The user decided the
-options and the four limits, nothing below.
+options and the four limits, and on 2026-12-14 approved 52; nothing else
+below.
 
 52. **How ICMP types are counted** (U3): only lists of two or more, once for
     each record, before lists are shared. A list used by 100 records counts
-    100 times.
+    100 times. *Approved by the user on 2026-12-14:* a list counts once for
+    each rule that uses it.
 53. **Where the count is checked**: as the last check of each `RuleRecord`,
     with the existing code `limit_exceeded`.
 54. **The format version stays 1 and no feature bit is added** (U3).
@@ -1320,7 +1569,8 @@ options and the four limits, nothing below.
     the batch was refused (U1).
 57. **The read after a batch is a separate self-heal pass**, due at once,
     not part of `commit` (U1). The response to `SYNC_COMMIT` is therefore
-    sent before the read. The read follows refused batches too.
+    sent before the read. The read follows refused batches too. After a
+    re-apply one waiting message may come before it (V2, assumption 70).
 58. **The shared sets' names** `ICMP_<n>`, their order, their flags, and
     that ICMP and ICMPv6 lists are never shared (U2).
 59. **The fixed rules of `input` keep anonymous sets** (U2).
@@ -1338,6 +1588,53 @@ options and the four limits, nothing below.
     so delay the exit or hide the first cause. The new helper reads
     everything. Added 2026-12-14.
 
+The following were added on 2026-12-14 with V1 and V2. On 2026-12-15 the
+user decided the parts of 66, 68 and 69 marked there; nothing else below.
+
+64. **An inconclusive read is made again after 1 s**, always the same delay,
+    counted from the start of the pass that made it (V2). The figure is that
+    of the re-apply's rate limit.
+65. **The repeat is the same with and without a target**, reads only the
+    table, and does not delay or replace the reads that batches, events and
+    waiting re-applies cause (V2).
+66. **`protected` becomes 0 after 10 s of inconclusive reads**, counted from
+    the first one since the last accepted batch or consistent read, and
+    nothing else in the status changes (V2). The figure is a judgement call:
+    far longer than a usual burst of commits by another tool, and shorter
+    than the 30 s between two `GET_STATUS` polls. A refused batch does not
+    restart the count, because it is no evidence of a table. *Decided by the
+    user on 2026-12-15:* that `protected` becomes 0, and after 10 s. How the
+    10 s are counted is still the architect's.
+67. **The operator is told about other listeners, without a number for the
+    least memory** (V1, spec §40).
+68. **The release condition of spec §20 includes x86_64 and a baseline
+    kernel** (V1). *Decided by the user on 2026-12-15.*
+69. **An inconclusive read is no evidence of a difference**; an event that
+    names Surma's table is, and lost events are not (V2).
+    `drift_detected` reports this evidence. *Decided by the user on
+    2026-12-15:* a helper with a target re-applies only on evidence, never
+    after inconclusive reads alone. That lost events are no evidence is
+    still the architect's.
+70. **Messages and self-heal passes take turns in the helper's loop** (V2,
+    spec §53). The times given for it are calculated from V1. The helper's
+    loop does not exist yet, so nothing tests this rule so far.
+71. **`HEARTBEAT_TIMEOUT` has to cover one longest pass besides the longest
+    commit** (spec §41).
+
+The following was added on 2026-12-15 after a supervisor finding. The user
+has not decided it.
+
+72. **The helper judges its heartbeat timer only after it has handled a
+    waiting message, and `HEARTBEAT_TIMEOUT` is also larger than
+    `HEARTBEAT_INTERVAL` plus one longest pass** (spec §41, §53). Without
+    the first rule, a `PING` that arrived during a pass could be judged
+    late although the Network Agent sent it on time, because the timer
+    restarts only when the helper sends a response. The second is a
+    margin on top of the first, so that a configuration can be checked
+    from its values alone; with the example values it costs nothing
+    (about 2.2 s against 5 s). Nothing required `HEARTBEAT_TIMEOUT` to be
+    larger than `HEARTBEAT_INTERVAL` before.
+
 ## Consequences
 
 - The spec now pins the table byte-for-byte in principle (translation plus
@@ -1354,7 +1651,8 @@ options and the four limits, nothing below.
   kind (§56: such a process can delete the table); both are recorded.
 - The 1a drift check reads the whole table after every change to it. That
   is one read per batch of the helper's own, refused ones included (U1),
-  and one per foreign change to the table, bounded by the limits.
+  one per foreign change to the table, and one per second while reads stay
+  inconsistent (V2), bounded by the limits.
 - A policy that one host cannot hold within the limits of T3 fails when
   the controller compiles it; it is never sent.
 
@@ -1752,7 +2050,9 @@ Semantics the tests rely on, beyond spec §25 and §42:
   keeps its first value. The semantics below are those of a backend that
   is not fatal.
 - `commit`, `failsafe_enter` and `failsafe_leave` call `apply` exactly
-  once, unless the backend is fatal (then never). `table`, `status` and
+  once, except where they refuse without a kernel call: while the backend is
+  fatal (errno 0), `failsafe_enter` without a failsafe policy (95, R1), and
+  a plan that overflowed its capacity (90, R8). `table`, `status` and
   `startup_complete` make no kernel call.
 - A *read after a batch* becomes due with every return of `Kernel::apply`,
   `Ok` or `Err`, that leaves `fatal()` `None` (U1), from `commit`,
@@ -1764,13 +2064,32 @@ Semantics the tests rely on, beyond spec §25 and §42:
   read is due or the events report `foreign_chains_touched` or `overrun`;
   `read_table` once (or up to four times while the result is
   `inconsistent`) if that read is due, the events report `surma_touched` or
-  `overrun`, or a retry is due; and `apply` at most once. `drain_events`
+  `overrun`, a waiting re-apply is due, or a repeat is due (next item); and
+  `apply` at most once. `drain_events`
   comes first; `generation` sets `status().kernel_generation`; an `Err` of
   any of them is `Fatal::Query`.
+- *Inconclusive reads* (V2). A read in `service` that is still `inconsistent`
+  after the fourth `read_table` is inconclusive. It sets the time of the
+  *repeat* to `now + 1000` of that pass, whatever caused the read and
+  whether or not there is a target; a consistent read removes it. A pass
+  whose `now` is at or after that time reads the table, and for that reason
+  alone calls neither `generation` nor `foreign_base_chains`. An
+  inconclusive read changes neither the view nor `drift_detected`.
+- *Evidence and `drift_detected`* (V2). A pass whose events report
+  `surma_touched` sets `status().drift_detected` to true before its read;
+  `overrun` alone does not. A consistent read then sets it to whether the
+  table differs from the target, or without a target from the table at
+  startup; an accepted batch sets it to false; a refused batch leaves it.
+  Without a target and without a table at startup it is always false. After
+  a read, consistent or not, a pass re-applies exactly if there is a target,
+  `drift_detected` is true, and neither the rate limit nor the backoff has
+  time left. If one has, the re-apply waits until then, and the pass at that
+  time decides in the same way.
 - `next_deadline` is `None` while `fatal()` is `Some`;
-  `Some(Millis(0))` while a read after a batch is due; otherwise `Some`
-  exactly while a re-apply is waiting for the rate limit or the backoff,
-  with the time at which it may be sent. A refused re-apply therefore shows
+  `Some(Millis(0))` while a read after a batch is due; otherwise the
+  earlier of the time at which a re-apply waiting for the rate limit or the
+  backoff may be sent and the time of the repeat, or the one that exists,
+  or `None`. A refused re-apply therefore shows
   its backoff only after the next pass, which reads and finds the
   difference still there.
 - `Kernel::apply` returning `EventsLost { errno }` sets `Fatal::EventsLost
@@ -1820,13 +2139,18 @@ Semantics the tests rely on, beyond spec §25 and §42:
   `failsafe_leave` or a re-apply, and once true it stays true;
   `status().protected` follows R2.
 - `status().protected` (R2) is true exactly while `table().state` is
-  `Present` and the accepted batch or consistent read that last set the
-  view found table flags 0: true after any `Ok` from `commit`,
+  `Present`, the accepted batch or consistent read that last set the
+  view found table flags 0, and reads have not been inconclusive for 10 s
+  since (below): true after any `Ok` from `commit`,
   `failsafe_enter` or `failsafe_leave` and after a successful re-apply;
   set from the read by every consistent read in `service` (false for an
   absent table, a table whose marker is unreadable or of another schema,
-  or flags not 0); unchanged by a read that stays inconsistent, by a
-  refused batch and by `startup_complete`.
+  or flags not 0); unchanged by a refused batch and by `startup_complete`.
+  An inconclusive read leaves it unchanged, except that it becomes false
+  when that read's pass has a `now` at least 10,000 ms after the `now` of
+  the first inconclusive read since the last accepted batch or consistent
+  read (V2). It then stays false until the next accepted batch or
+  consistent read sets it.
 - `failsafe_enter` on a backend whose `Host` has no failsafe policy (R1)
   returns `Err(ApplyError { errno: 95 })`, makes no kernel call, leaves
   `fatal()` `None` and changes nothing; later calls work as usual.
@@ -2093,6 +2417,14 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   once for a set that is not anonymous; `nf_tables_commit` queues its
   notifications before it releases the commit lock; `__nf_tables_abort`
   sends none.
+- Revision V2 (read 2026-12-14, through summarizing fetches that quoted
+  excerpts, not the full text). Linux v5.15 and v6.8
+  `net/netfilter/nf_tables_api.c` (URLs above): the generation, `base_seq`,
+  is a field of the per-network-namespace `struct nftables_pernet`;
+  `nf_tables_commit` raises it for every commit that is not empty and
+  passes validation, without looking at the table. For v5.15 also:
+  `nf_tables_fill_gen_info` reports it as `NFTA_GEN_ID`, and
+  `nf_tables_abort` does not change it.
 - Ubuntu's restriction of unprivileged user namespaces, secondhand:
   https://github.com/actions/runner-images/issues/10443 and
   https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007
@@ -2122,9 +2454,11 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   and `include/linux/skbuff.h` could not be fetched at that version; what
   was read there, `NLMSG_GOODSIZE` and `__alloc_skb()`, matches v6.8); and
   whether kernels after 6.8 behave differently.
-- The object, memory and time estimates of T3 and U3 for a ruleset at the
-  new limits, including the cost of finding named sets by name (U2). The
-  measurement required before a release settles them.
+- The cost at the limits on x86_64, on Linux 5.14 and 5.15, and on a host
+  with little memory. V1 measured it once, on arm64 with Linux 6.8 and 6
+  GiB.
+- The scenario of V2 on a real kernel: how often another tool's commits make
+  four reads in a row inconsistent was not measured.
 - That leaving the group takes effect before the batch is sent, on 5.15.
   The `bind()` is synchronous in the source; a Tier 2 test shows the
   effect on the kernel it runs on.
