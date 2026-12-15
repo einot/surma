@@ -1,6 +1,11 @@
 //! The Firewall Helper's backend: the view of the table, the reconciliation
 //! target, the status and the self-heal (docs/linux-agent-security-spec.md §4,
-//! §19, §25, §42; ADR 0002 sections 6, 8 and 9, revisions R1, R2 and R8).
+//! §19, §25, §42; ADR 0002 sections 6, 8 and 9, revisions R1, R2, R8 and V2).
+//!
+//! A read that stays inconsistent after its attempts is inconclusive (§42
+//! "Inconclusive reads"): it is read again one second after its pass, causes
+//! no re-apply by itself, and leaves the view and the evidence of a
+//! difference as they were.
 
 use alloc::vec::Vec;
 
@@ -49,6 +54,11 @@ const BACKOFF_FIRST_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 64_000;
 /// One read and at most three repeats (§25 Reading the table).
 const READ_ATTEMPTS: u8 = 4;
+/// A read still inconsistent after its attempts is read again this long after
+/// the start of its pass (§42 Inconclusive reads).
+const REPEAT_INTERVAL_MS: u64 = 1_000;
+/// `protected` falls this long after the first inconclusive read (§42).
+const PROTECTED_LAPSE_MS: u64 = 10_000;
 /// The refusal of `failsafe_enter` without a failsafe policy (§19; ADR 0002
 /// R1).
 const EOPNOTSUPP: u16 = 95;
@@ -272,11 +282,19 @@ pub struct NftBackend<K: Kernel> {
     /// Room for later reads.
     observed: Observed,
     restore_count: u32,
+    /// The evidence of a difference (§42): set by `new` for a table found with
+    /// flags that are not 0; set by an event that names the table, unless there
+    /// is neither a target nor a table at startup; set to the result of the
+    /// comparison by a consistent read; cleared by an accepted batch. An
+    /// inconclusive read does not change it.
     drift_detected: bool,
     foreign_base_chains: u16,
     kernel_generation: u32,
     ready: bool,
-    /// Set together with `view`, by [`protects`].
+    /// Set together with `view`, by [`protects`], at startup and by a
+    /// consistent read; set to true by an accepted batch. An inconclusive read
+    /// leaves it, except that it becomes false 10 s after the first one (see
+    /// `first_inconclusive`).
     protected: bool,
     fatal: Option<Fatal>,
     last_reapply: Option<Millis>,
@@ -286,6 +304,13 @@ pub struct NftBackend<K: Kernel> {
     backoff_until: Option<Millis>,
     /// When a waiting re-apply is due.
     pending: Option<Millis>,
+    /// When the table is read again after an inconclusive read: `now + 1000`
+    /// of the pass that made it. Any consistent read removes it; a read that
+    /// another cause makes takes its place (§42 Inconclusive reads).
+    repeat: Option<Millis>,
+    /// The `now` of the first inconclusive read since the last accepted batch
+    /// or consistent read.
+    first_inconclusive: Option<Millis>,
     /// A read after a batch is due: set where `Kernel::apply` returns without
     /// a fatal outcome, cleared by the `service` pass that drains events.
     read_due: bool,
@@ -353,6 +378,8 @@ impl<K: Kernel> NftBackend<K> {
             backoff_ms: BACKOFF_FIRST_MS,
             backoff_until: None,
             pending: None,
+            repeat: None,
+            first_inconclusive: None,
             read_due: false,
         })
     }
@@ -403,34 +430,44 @@ impl<K: Kernel> NftBackend<K> {
             }
         }
         let retry_due = self.pending.is_some_and(|at| now >= at);
-        if !(after_batch || events.surma_touched || events.overrun || retry_due) {
+        let repeat_due = self.repeat.is_some_and(|at| now >= at);
+        if !(after_batch || events.surma_touched || events.overrun || retry_due || repeat_due) {
             return;
+        }
+        // An event that names the table is evidence of a difference, whatever
+        // the read finds; without a target and without a table at startup
+        // there is nothing to compare with (§42 Inconclusive reads).
+        let comparable = !matches!(self.target, Target::None) || self.startup.present;
+        if events.surma_touched && comparable {
+            self.drift_detected = true;
         }
         if let Err(e) = read_stable(&mut self.kernel, &mut self.observed) {
             return self.fail(Fatal::Query { errno: e.errno });
         }
-        if !self.observed.inconsistent {
+        if self.observed.inconsistent {
+            // Inconclusive: the view and the evidence stay as they were.
+            self.repeat = Some(Millis(now.0.saturating_add(REPEAT_INTERVAL_MS)));
+            let first = *self.first_inconclusive.get_or_insert(now);
+            if now.0 >= first.0.saturating_add(PROTECTED_LAPSE_MS) {
+                self.protected = false;
+            }
+        } else {
+            self.repeat = None;
+            self.first_inconclusive = None;
             self.view = view_of(&self.observed);
             self.protected = protects(&self.view, self.observed.table_flags);
-        }
-        let differs = match self.target {
-            // No table at startup, so nothing to compare with.
-            Target::None if !self.startup.present => false,
-            Target::None => {
-                self.observed.inconsistent
-                    || !unchanged_since_startup(&self.startup, &self.observed)
+            self.drift_detected = match self.target {
+                // No table at startup, so nothing to compare with.
+                Target::None if !self.startup.present => false,
+                Target::None => !unchanged_since_startup(&self.startup, &self.observed),
+                Target::Committed | Target::Failsafe(_) => !self.shape.matches(&self.observed),
+            };
+            if !self.drift_detected {
+                self.pending = None;
+                self.backoff_until = None;
             }
-            Target::Committed | Target::Failsafe(_) => {
-                self.observed.inconsistent || !self.shape.matches(&self.observed)
-            }
-        };
-        self.drift_detected = differs;
-        if !differs {
-            self.pending = None;
-            self.backoff_until = None;
-            return;
         }
-        if matches!(self.target, Target::None) {
+        if !self.drift_detected || matches!(self.target, Target::None) {
             return;
         }
 
@@ -453,7 +490,10 @@ impl<K: Kernel> NftBackend<K> {
         } else if self.read_due {
             Some(Millis(0))
         } else {
-            self.pending
+            match (self.pending, self.repeat) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
         }
     }
 
@@ -477,6 +517,7 @@ impl<K: Kernel> NftBackend<K> {
     fn fail(&mut self, fatal: Fatal) {
         self.fatal = Some(fatal);
         self.pending = None;
+        self.repeat = None;
     }
 
     /// Rebuilds the target and sends it again. `ruleset` is the committed one
@@ -568,6 +609,7 @@ impl<K: Kernel> NftBackend<K> {
             failsafe_active: marker.failsafe,
         };
         self.protected = true;
+        self.first_inconclusive = None;
         self.drift_detected = false;
         self.pending = None;
         self.backoff_until = None;
