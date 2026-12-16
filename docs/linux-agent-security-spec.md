@@ -591,6 +591,27 @@ The socketpair provides:
 
 The IPC socket SHALL NOT be passed to any additional process.
 
+### Exchange model
+
+The protocol is strict request and response. The Network Agent sends requests. The Firewall Helper answers every message it receives with exactly one response, in the order the messages arrived, and sends nothing else: no unsolicited message and never a second response.
+
+The Network Agent SHALL have at most one request outstanding: it sends the next request only after it has received the response to the previous one. The helper does not try to detect a violation; it answers each message in order, and a peer that stops reading its responses is handled under Sending, below.
+
+### Receiving
+
+The helper receives each message with a single `recvmsg()` call, with `MSG_CMSG_CLOEXEC`, into a data buffer of exactly `MAX_IPC_MESSAGE` bytes (§17, §18) and a fixed-size control buffer. It does not use `MSG_PEEK`, and it does not pass `MSG_TRUNC` as an input flag.
+
+* A message longer than the data buffer is cut to the buffer's size: the kernel discards the rest and sets `MSG_TRUNC` in `msg_flags` (recv(2)). This is how an oversized message is detected.
+* A return value of 0 is end of file. A zero-length message also returns 0 and cannot be told apart from end of file (recv(2)), so the helper treats both as the channel closing (§43). The Network Agent never sends an empty message.
+* `EINTR` is retried, and `EAGAIN` means there was nothing to read. Any other error is a channel failure (§43).
+* If ancillary data arrived, the helper closes every file descriptor it carried (`SCM_RIGHTS`) before it does anything else with the message. Descriptors that did not fit in the control buffer have already been closed by the kernel, which then sets `MSG_CTRUNC` (unix(7)). The helper never sets `SO_PASSCRED` or any other option that makes the kernel attach ancillary data by itself, so any ancillary data comes from the peer.
+
+The parser (§24) is given the bytes that were read and three facts about the call: whether `MSG_TRUNC` was set, whether `MSG_CTRUNC` was set, and whether any ancillary data arrived. It decides the response. Reading, closing descriptors and sending belong to the helper's event loop (§53), not to the parser.
+
+### Sending
+
+The helper's IPC socket is non-blocking. Each response is sent with a single `send()` call; `EINTR` is retried. If the send fails for any other reason, including `EAGAIN` because the Network Agent has stopped reading its responses, the helper treats the channel as failed (§43). A Network Agent that follows the exchange model never has more than one response queued.
+
 ---
 
 # 17. IPC Message Format
@@ -610,13 +631,27 @@ struct Header {
 
 The 30-byte header is followed by a fixed-format, operation-specific payload.
 
+```
+Offset  Size  Field
+0       1     version       1 (Version, below)
+1       1     operation     operation code (Operation codes, below; §19)
+2       2     flags         0 (Flags, below)
+4       16    session_id    §21
+20      8     request_id    §22
+28      2     payload_len   number of bytes that follow the header
+```
+
+A message is exactly `HEADER_SIZE + payload_len` bytes, where `HEADER_SIZE = 30`. Each operation's payload has one fixed size (§19); there are no optional or variable-length fields.
+
 A maximum message size SHALL be defined at compile time:
 
 ```
 const MAX_IPC_MESSAGE: usize = 256;
 ```
 
-Every response fits in one message and carries the `request_id` of the request it answers.
+The largest request is `SYNC_RULE` (152 bytes) and the largest response is the answer to `GET_STATUS` (111 bytes).
+
+Every response fits in one message and carries the `request_id` of the request it answers. The only exception is the answer to a message too short to contain a `request_id` (Responses, below).
 
 The helper SHALL reject:
 
@@ -629,6 +664,134 @@ The helper SHALL reject:
 * an unknown session ID;
 * operations that are not allowed in the current state (§23);
 * messages that carry ancillary data (§24).
+
+§24 fixes the order of these checks and the status each one returns.
+
+### Version
+
+The only defined version is 1. A message with any other version is rejected with `BAD_VERSION`.
+
+The Network Agent and the Firewall Helper are one executable, forked from one process (§8, §51), so they cannot disagree about the version or about anything else in this protocol. The version check and the flags rule exist so that a disagreement, however it arose, fails closed. The protocol has no negotiation.
+
+### Flags
+
+No flags are defined. In a request, `flags` SHALL be 0; a request with any bit set is rejected with `BAD_FLAGS`. In a response, the helper always sends 0, and the Network Agent SHALL reject a response with any bit set.
+
+Every flag bit is must-understand. A receiver rejects a message with any bit set that it does not implement, and there is no class of bits a receiver may ignore. A future flag is defined together with its handling on both sides, in the same release. An older receiver rejects the bit, so a message that depends on the flag can never be acted on without it. A change that an older receiver should not even try to parse gets a new version instead.
+
+### Operation codes
+
+Operation codes are one byte. The request codes are listed with their payloads in §19. The response to a request carries the request's code with the high bit set (`code | 0x80`).
+
+```
+0x00         never valid, so that a zeroed buffer is never a request
+0x01-0x0F    session and diagnostics      assigned: 0x01-0x03
+0x10-0x1F    ruleset staging (SYNC_*)     assigned: 0x10-0x15
+0x20-0x2F    lifecycle                    assigned: 0x20-0x22
+0x30-0x7E    unassigned
+0x7F         never assigned (0x7F | 0x80 would be ERROR)
+0x80-0xFE    responses: request code | 0x80
+0xFF         ERROR: the response to a message whose operation could not
+             be identified (Responses, below)
+```
+
+An unassigned or reserved code, or a response code sent as a request, is rejected with `BAD_OPERATION`. A new operation gets a new code, and codes are never reused or renumbered. An older helper rejects a code it does not know, so a new operation fails closed.
+
+### Responses
+
+A response is a `Header`, then a `ResponseStatus`, then, only when the status is `OK`, the operation's response body (§19). Its header fields are:
+
+```
+version      1
+operation    the request's code | 0x80, if the message held at least HEADER_SIZE
+             bytes, its version was 1 and its operation a request code;
+             otherwise 0xFF (ERROR)
+flags        0
+session_id   the helper's session ID after handling the message, if the message
+             passed the session check (§24 step 8) and a session exists;
+             otherwise all zero
+request_id   bytes 20-27 of the message, if it held at least HEADER_SIZE bytes;
+             otherwise 0
+payload_len  4, plus the size of the response body if there is one
+```
+
+A message that fails the session check, or any check before it, is answered with a zero `session_id`. The helper therefore never shows the session ID to a sender that did not present it.
+
+```
+struct ResponseStatus {
+    status:  u8,     // status code (below)
+    reason:  u8,     // detail for BAD_MESSAGE, BAD_PAYLOAD and REJECTED; otherwise 0
+    detail:  u16,    // errno for APPLY_FAILED; otherwise 0
+}
+```
+
+Status codes:
+
+```
+Value   Status          Meaning                                         reason
+0       OK              the request was carried out                     0
+1       BAD_MESSAGE     the message could not be framed (§24 steps 2-4)  BAD_MESSAGE reason
+2       BAD_VERSION     version is not 1                                0
+3       BAD_OPERATION   operation is not a request code                 0
+4       BAD_FLAGS       a flag bit is set                               0
+5       BAD_SESSION     session_id is not the expected one (§21)         0
+6       BAD_REQUEST_ID  request_id is not greater than the last (§22)    0
+7       BAD_STATE       not allowed in the current state (§19, §23)      0
+8       BAD_LENGTH      payload_len is not the operation's size (§19)    0
+9       BAD_PAYLOAD     a HELLO or STARTUP_COMPLETE field is invalid    BAD_PAYLOAD reason
+10      REJECTED        the ruleset was rejected (§19, §20)              rejection code
+11      UNSUPPORTED     not available in this helper's configuration:   0
+                        no failsafe policy is configured (§19)
+12      APPLY_FAILED    the kernel refused the netlink batch; nothing   0
+                        changed (§42)
+13-255  reserved; never sent
+```
+
+`detail` is 0 except for `APPLY_FAILED`, where it is the positive `errno` the kernel returned, or 0 if there was none or it does not fit in a `u16`.
+
+`BAD_MESSAGE` reasons, in the order they are checked (§24):
+
+```
+1  TRUNCATED           MSG_TRUNC was set: the message was longer than MAX_IPC_MESSAGE
+2  CONTROL_TRUNCATED   MSG_CTRUNC was set
+3  ANCILLARY_DATA      the message carried ancillary data
+4  TOO_SHORT           fewer than HEADER_SIZE bytes
+5  TOO_LONG            more than MAX_IPC_MESSAGE bytes
+6  LENGTH_MISMATCH     the length is not HEADER_SIZE + payload_len
+```
+
+`TOO_LONG` cannot occur on the socket, where a longer message arrives `TRUNCATED` (§16). It applies when the parser is given more bytes than a message can hold.
+
+`BAD_PAYLOAD` reasons, in the order they are checked:
+
+```
+1  PROTOCOL_VERSION    Hello.protocol_version is not 1
+2  SESSION_ID          Hello.session_id is all zero
+3  STARTUP_REASON      StartupComplete.reason is not a defined value
+```
+
+`REJECTED` reasons are the ruleset rejection codes of §20, numbered for the wire. The names are those used by the shared test vectors (`testdata/ruleset/vectors.txt`); `unexpected_record` occurs only over IPC (§23).
+
+```
+1  truncated            11  bad_name            21  bad_direction
+2  unsupported_format   12  duplicate_name      22  bad_action
+3  unknown_feature      13  undeclared_set      23  bad_protocol
+4  bad_host_id          14  element_order       24  bad_label
+5  bad_generation       15  bad_prefix          25  bad_match
+6  bad_mode             16  family_mismatch     26  bad_ports
+7  limit_exceeded       17  element_overlap     27  bad_icmp_types
+8  bad_length           18  bad_rule_index      28  unknown_key
+9  bad_set_id           19  bad_layer           29  bad_signature
+10 bad_family           20  layer_order         30  unexpected_record
+```
+
+A new rejection code gets the next free number, and numbers are never reused. `truncated` cannot occur over IPC, because every record arrives in a payload of exactly its size; it keeps its number so that the table covers every code.
+
+### Response checks in the Network Agent
+
+The Network Agent SHALL accept a response only if it is the next message after its request; its length is at least `HEADER_SIZE + 4` and equals `HEADER_SIZE + payload_len`; `version` is 1 and `flags` is 0; `operation` is its request's code `| 0x80`, or `0xFF`; `request_id` is its request's; `session_id` is its session ID when the status is `OK`, and its session ID or all zero otherwise; `status` is a defined value; and, when the status is `OK`, the body has exactly the size given in §19 and every field in it is in range. A response that fails these checks means that the helper or the agent's own encoder is broken; the agent treats this as a broken internal invariant (§35) and the channel as failed (§43).
+
+`REJECTED`, `UNSUPPORTED` and `APPLY_FAILED` can be caused by input from the controller, by configuration, or by the kernel. The Network Agent reports them and SHALL NOT exit because of them (§35).
 
 ---
 
@@ -647,6 +810,19 @@ The exact size is a protocol decision.
 The parser SHALL NOT allocate memory based directly on an attacker-controlled length field.
 
 A length field may determine which part of the fixed buffer is interpreted, but SHALL NOT determine the allocation size.
+
+### Allocation
+
+* The parser reads every field at a fixed offset. No field sizes an allocation, a copy or a loop. `payload_len` only has to equal the operation's fixed payload size (§19, §24); the payload is then read as a fixed-size record.
+* Everything the helper uses to stage and keep rulesets is allocated once, at initialization, from the compile-time limits `MAX_SETS`, `MAX_SET_ELEMENTS` and `MAX_RULES` (§20): two record buffers, each with room for that many decoded `SetDecl`, `SetElement` and `RuleRecord` records. One holds the committed ruleset, which the helper re-applies from memory while it is the reconciliation target (§42) and which `FAILSAFE_LEAVE` re-applies; the other is staged into. A successful `SYNC_COMMIT` swaps their roles. The committed ruleset is therefore intact for the whole time a new one is staged, whether the new one is then committed, aborted or rejected.
+* `SYNC_BEGIN` creates the record validator's working state (`Validator` in `surma-ruleset`). Its size is fixed by the same limits, not by the header being validated, and it is released when staging ends. Handling a message allocates nothing else.
+* A header that announces more records than the limits is rejected (`limit_exceeded`), and a record beyond the announced count is rejected (`unexpected_record`, §23). The records staged therefore never exceed the limits, and the buffers never grow.
+
+### Pending operations and rate
+
+At most one request is outstanding (§16), so the helper never queues work.
+
+The helper does not rate-limit IPC requests. Its only peer is the Network Agent, and each request does a bounded amount of work. The costliest are the duplicate-name check of `SYNC_SET` (at most `MAX_SETS` comparisons), signature verification at `SYNC_COMMIT`, and the netlink batches of `SYNC_COMMIT`, `FAILSAFE_ENTER` and `FAILSAFE_LEAVE`. A Network Agent that sends requests as fast as it can only keeps the helper busy, and it can already deny service by withholding rulesets or by exiting (§41, §56). The unit's CPU limits (§40) bound the cost to the host. Re-applies after changes by other tools are rate-limited separately (§42).
 
 ---
 
@@ -671,6 +847,50 @@ GET_STATUS                                       status (below)
 ```
 
 Policy is always sent as a complete **ruleset**, never as individual changes. The records are defined in §20.
+
+### Operation codes and payloads
+
+```
+Operation         Code  Request payload   Size   Response body (OK)   Size
+HELLO             0x01  Hello               18   none                    0
+PING              0x02  none                 0   none                    0
+GET_STATUS        0x03  none                 0   Status                 77
+SYNC_BEGIN        0x10  RulesetHeader       46   none                    0
+SYNC_SET          0x11  SetDecl             35   none                    0
+SYNC_ELEMENT      0x12  SetElement          20   none                    0
+SYNC_RULE         0x13  RuleRecord         122   none                    0
+SYNC_COMMIT       0x14  Signature           64   CommitResult           40
+SYNC_ABORT        0x15  none                 0   none                    0
+STARTUP_COMPLETE  0x20  StartupComplete      1   none                    0
+FAILSAFE_ENTER    0x21  none                 0   none                    0
+FAILSAFE_LEAVE    0x22  none                 0   none                    0
+```
+
+A request's `payload_len` SHALL equal the size shown; any other value is rejected with `BAD_LENGTH` (§24). The response to `PING` is called `PONG` (code 0x82). Every response payload starts with the 4-byte `ResponseStatus` (§17), so its `payload_len` is 4 plus the body size shown, and a response whose status is not `OK` has no body.
+
+```
+struct Hello {                      // 18 bytes
+    protocol_version:  u16,         // 1, the same as the header version
+    session_id:        [u8; 16],    // not all zero (§21)
+}
+
+struct Signature {                  // 64 bytes
+    signature:         [u8; 64],    // Ed25519 (below)
+}
+
+struct CommitResult {               // 40 bytes
+    generation:        u64,         // the generation now active
+    digest:            [u8; 32],    // the SHA-256 value the signature was verified over
+}
+
+struct StartupComplete {            // 1 byte
+    reason:            u8,          // NO_RULESET = 1, RULESET_INVALID = 2
+}
+```
+
+`NO_RULESET` means that nothing was saved: the host has not enrolled yet, or the file is missing. `RULESET_INVALID` means that the saved ruleset could not be read or that the helper rejected it. The helper handles both in the same way; the reason is logged and reported.
+
+`PING` carries no nonce: the `request_id` already pairs it with its `PONG`.
 
 ### Ruleset header
 
@@ -710,7 +930,7 @@ The helper SHALL reject a ruleset, discarding everything staged and leaving the 
 
 * `format_version` is not supported, or `required_features` contains a bit the helper does not implement. New match conditions always come with a new format version or feature bit, so an older helper rejects a ruleset it cannot apply exactly instead of applying it with conditions missing;
 * `host_id` differs from the host ID read at bootstrap;
-* `generation` is not greater than the active generation. Exceptions: the table is absent (restore at boot), or the generation is equal and the table's marker shows an older helper schema (§42);
+* `generation` is not greater than the active generation. Exceptions: the table is absent (restore at boot); the generation is equal and the table's marker shows an older helper schema (§42); or the marker shows the current helper schema, this helper process holds no ruleset, and the ruleset is the one the marker records, with the same generation and the same digest (reload after a service restart, §42). None of the exceptions applies once this helper process has committed a ruleset: every later ruleset must have a greater generation than that one, whatever the table's state. The exact rule is under Order of checks, below;
 * `n_sets`, `n_elements` or `n_rules` exceed `MAX_SETS`, `MAX_SET_ELEMENTS` or `MAX_RULES`. The staging buffers are allocated once, at these sizes, during initialization;
 * records arrive out of order. The order is all `SetDecl`, then all `SetElement`, then all `RuleRecord`, with rule indices consecutive from 0 and rules grouped by layer in layer order (PLATFORM, TENANT, TEAM);
 * a set ID or set name repeats, an element names an undeclared set or has the wrong family, or an element overlaps or duplicates an element already staged in the same set. The kernel rejects overlapping intervals in one set; `nft` merges them in userspace, which the helper does not use. The controller therefore merges prefixes before signing (ARCHITECTURE.md §11.2);
@@ -719,38 +939,99 @@ The helper SHALL reject a ruleset, discarding everything staged and leaving the 
 
 The commit is one nftables netlink batch that replaces `table inet surma` (§42). The helper SHALL NOT touch any other table.
 
+### Order of checks
+
+Over IPC, the checks above are made in this order. The first that fails decides the rejection code (§17), and the staged ruleset is discarded (§23).
+
+```
+SYNC_BEGIN     the §20 header checks, in their shared order: format version,
+               required features, host ID not zero, generation not zero,
+               enforcement mode, limits
+               host_id equal to the host ID read at bootstrap    bad_host_id
+               the generation rule (below)                       bad_generation
+SYNC_SET       the §20 checks on the record, in their shared order; a record
+SYNC_ELEMENT   before the records it must follow, or beyond the announced
+SYNC_RULE      count, is unexpected_record (§23)
+SYNC_COMMIT    every announced record staged                     bad_length
+               the generation rule again, against the table
+               as it is at this moment, now with the digest      bad_generation
+               a key with signing_key_id was read at bootstrap   unknown_key
+               the signature verifies                            bad_signature
+```
+
+Only then is the batch built and committed. If the kernel refuses it, nothing changed (§42): the helper answers `APPLY_FAILED`, discards the staged ruleset and keeps the ruleset it had committed before, if any. If the kernel accepts it, the committed ruleset becomes the new one (§18), and the response carries its generation and digest (`CommitResult`), so that the Network Agent can confirm what was applied.
+
+The generation rule. A ruleset with generation `G` and digest `D` (the SHA-256 value its signature is verified over, above) passes it if and only if both hold:
+
+```
+1. this helper process has committed no ruleset, or G is greater than the
+   generation of the ruleset it committed last; and
+2. one of:
+   a. the table is absent;
+   b. the table's schema is outdated, and G >= the generation in its marker;
+   c. the table is present with the current schema, and G > the generation
+      in its marker;
+   d. the table is present with the current schema, this helper process has
+      committed no ruleset, G equals the generation in its marker, and D
+      equals the digest in its marker.
+```
+
+The table's state and marker are the helper's current view (§42) at the moment of the check. Condition 1 closes a window that the table-based exceptions would otherwise open: between another tool deleting the table and the helper restoring it from memory (restores are rate-limited, §42), the table is absent, and without condition 1 an older ruleset signed for this host could be restored in its place. Until this helper process has committed a ruleset, condition 1 does not apply: while the table is absent, or its marker records generation 0 (a table whose marker is unreadable, §42 Table marker, or a failsafe table built over an absent table or over one with an unreadable marker, §42 Failsafe batch), any correctly signed ruleset for this host passes, an older one included. This window is accepted (§56).
+
+`D` is known only once every announced record has been staged. At `SYNC_BEGIN` the rule is therefore evaluated without the last condition of case d, so a header whose generation equals the marker's is accepted tentatively. At `SYNC_COMMIT` the whole rule is evaluated again, with `D`, after the record count and before the signing key and the signature (the table above). Every refusal under the rule, including an equal generation with a different digest, is `bad_generation`; there is no separate code.
+
+Case d is the reload after a service restart (§42). The rules survived in the kernel, but the new helper process holds no ruleset, so it could neither restore the table after another tool changed it nor re-apply it with `FAILSAFE_LEAVE`. `G` is part of the signed bytes and `D` is the hash of all of them, so a ruleset that passes case d and then the signature check is exactly the ruleset the marker records: applying it changes no policy and cannot roll anything back. An equal generation with a different digest is refused, because the controller never reuses a generation (§42) and two rulesets with one generation are a fault the helper does not try to resolve. Case d succeeds at most once per process: afterwards a ruleset is committed, and condition 1 refuses an equal generation. A reload that passes is an ordinary commit: the table is replaced in one batch (§42), the helper holds the ruleset from then on, and the response is `OK` with `CommitResult`.
+
 ### Enforcement mode
 
 In AUDIT mode (ARCHITECTURE.md §4.4), the helper builds Layer 3 as log-and-accept instead of log-and-drop. Explicit rules in every layer, the preamble and the self-preservation rules are unchanged.
+
+The failsafe table is the exception: its default deny is always built as in ENFORCE, whatever the enforcement mode of the committed ruleset or of the table it replaces (§42 Failsafe batch). A successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` builds the default deny in the mode of the ruleset it applies, taken from that ruleset's signed header.
 
 ### Startup and failsafe
 
 `STARTUP_COMPLETE` (reason `NO_RULESET` or `RULESET_INVALID`) is accepted once, before the first commit, and only while the table is absent or its schema is outdated. The helper then reports readiness (§4) and marks the host unprotected in `GET_STATUS`.
 
-`FAILSAFE_ENTER` replaces the layer chains with the local failsafe policy read at bootstrap (§9); `FAILSAFE_LEAVE` re-applies the committed ruleset. Neither changes the active generation; the table marker records whether the failsafe is active. A compromised Network Agent can enter the failsafe, but it could already withhold rulesets, so this adds no capability.
+Exactly: in IDLE (§23), `STARTUP_COMPLETE` is allowed only if no `STARTUP_COMPLETE` has been accepted yet, this helper process has committed no ruleset, and the helper's current view of the table (§42) is absent or schema-outdated; otherwise it is rejected with `BAD_STATE`. A `STARTUP_COMPLETE` rejected for any reason does not count as the one accepted.
+
+`FAILSAFE_ENTER` is not one of these conditions, but it changes the view they read. A successful `FAILSAFE_ENTER` on an absent or schema-outdated table leaves the table present with the current schema (§42 Failsafe batch), so a `STARTUP_COMPLETE` sent after it is rejected with `BAD_STATE` and the helper does not report readiness for it (§4). The Network Agent therefore sends no `FAILSAFE_ENTER` until its startup sequence has ended (§42 Startup, Failsafe at startup). If a `FAILSAFE_ENTER` comes first anyway, for example from a compromised Network Agent, the helper reports readiness only after a later successful `SYNC_COMMIT` (§4, case 2). Without one, the start times out (`TimeoutStartSec`, §4), systemd restarts the unit, which leaves the kernel's rules as they are (§4 Stopping), and the new helper finds the failsafe table present with the current schema and reports readiness at startup (§4, case 1). A Network Agent that withholds the restore and `STARTUP_COMPLETE` already delays readiness at least as long, so this adds no capability.
+
+`FAILSAFE_ENTER` replaces the layer chains with the local failsafe policy read at bootstrap (§9), in one batch that rebuilds the whole table (§42 Failsafe batch); `FAILSAFE_LEAVE` re-applies the committed ruleset. Neither changes the active generation; the table marker records whether the failsafe is active. While the failsafe is active, the helper restores the failsafe table, never the committed ruleset, if another tool changes or deletes the table (§42 Changes by other tools). A compromised Network Agent can enter the failsafe, but it could already withhold rulesets, so this adds no capability, with two exceptions, both of which cut the host down to the traffic the failsafe policy allows (§56): where the table is absent, `FAILSAFE_ENTER` creates the failsafe table on a host that had none of Surma's rules; and on a host in AUDIT mode, the failsafe's default deny drops instead of logging and accepting (Enforcement mode, above).
+
+Exactly:
+
+* If no failsafe policy is configured (§9), both are rejected with `UNSUPPORTED`.
+* `FAILSAFE_ENTER` is allowed in IDLE whether or not the failsafe is already active; if it is, the policy is applied again.
+* `FAILSAFE_LEAVE` is allowed in IDLE only while the failsafe is active and this helper process holds a committed ruleset in memory; otherwise it is rejected with `BAD_STATE`.
+* A successful `SYNC_COMMIT` installs the new ruleset's layer chains and so ends the failsafe; the marker records it as inactive. This includes a reload after a service restart (case d of the generation rule, §42), which is also what gives a restarted helper the committed ruleset that `FAILSAFE_LEAVE` needs.
+* Whether the failsafe is active is read from the helper's current view of the table (§42). The view reflects every batch the kernel has accepted: after a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` it shows the failsafe inactive, and after a successful `FAILSAFE_ENTER` it shows it active, until the next of these succeeds. In the view, the failsafe flag follows the helper's reconciliation target (§42 Changes by other tools), the record of the last batch it applied, not the marker now in the kernel, so a change or deletion of the table by another tool does not change it.
+* A helper process that has applied no batch, after a service restart, has no reconciliation target. Until it has one, the view shows the failsafe flag recorded in the marker, and the failsafe as inactive if the table is absent or its marker cannot be read in full. Such a helper neither ends nor restores the failsafe by itself: the reload (§42 Startup) or another successful `SYNC_COMMIT` ends it, and a successful `FAILSAFE_ENTER` makes the failsafe table its target.
+* If the kernel refuses either batch, the response is `APPLY_FAILED` and nothing changed, neither the table nor the reconciliation target.
 
 ### Status
 
 ```
-struct Status {
-    active_generation:     u64,
-    enforcement_mode:      u8,
-    table_state:           u8,        // PRESENT | ABSENT | SCHEMA_OUTDATED
-    protected:             u8,        // 0 after STARTUP_COMPLETE without a ruleset
-    failsafe_active:       u8,
-    restore_count:         u32,       // re-applies from memory (§42)
-    drift_detected:        u8,
-    foreign_base_chains:   u16,       // other tables' base chains on Surma's hooks
-    kernel_generation:     u32,       // last nftables ruleset generation seen
-    ruleset_digest:        [u8; 32],
-    helper_schema:         u16,
-    format_version:        u16,
-    supported_features:    u64,
-    max_sets:              u16,
-    max_set_elements:      u32,
-    max_rules:             u32,
+struct Status {                                // 77 bytes; offset in bytes
+    active_generation:     u64,        //  0   0 if no ruleset is active
+    enforcement_mode:      u8,         //  8   0 = none, ENFORCE = 1, AUDIT = 2
+    table_state:           u8,         //  9   PRESENT = 1 | ABSENT = 2 | SCHEMA_OUTDATED = 3
+    protected:             u8,         // 10   0 after STARTUP_COMPLETE without a ruleset
+    failsafe_active:       u8,         // 11
+    restore_count:         u32,        // 12   re-applies from memory (§42)
+    drift_detected:        u8,         // 16
+    foreign_base_chains:   u16,        // 17   other tables' base chains on Surma's hooks
+    kernel_generation:     u32,        // 19   last nftables ruleset generation seen
+    ruleset_digest:        [u8; 32],   // 23   all zero if no ruleset is active
+    helper_schema:         u16,        // 55
+    format_version:        u16,        // 57
+    supported_features:    u64,        // 59
+    max_sets:              u16,        // 67
+    max_set_elements:      u32,        // 69
+    max_rules:             u32,        // 73
 }
 ```
+
+The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
 
 The Network Agent polls `GET_STATUS` (every 30 seconds by default) and reports changes to the controller. The helper never sends unsolicited messages.
 
@@ -912,6 +1193,17 @@ Every subsequent request SHALL include it.
 
 Requests with an unknown session ID SHALL be rejected.
 
+### Rules
+
+* The helper starts without a session (NO_SESSION, §23). Until a session exists, the expected session ID is all zero; afterwards it is the stored one. "Unknown" means different from the expected session ID, and is rejected with `BAD_SESSION`. So before `HELLO`, a request with a non-zero `session_id` is rejected; after it, a request with an all-zero or any other `session_id` is rejected.
+* `HELLO` carries an all-zero `session_id` in its header and the new session ID in its payload (§19). The helper accepts it if it passes every check of §24 and its payload is valid: `protocol_version` is 1, and the session ID is not all zero (`BAD_PAYLOAD` otherwise). It then stores the session ID and enters IDLE. The response to `HELLO` carries the new session ID in its header.
+* A `HELLO` rejected for any reason does not establish a session. The helper stays in NO_SESSION and accepts a later valid `HELLO`, which needs a greater request ID (§22).
+* `HELLO` is accepted once per process lifetime. A second `HELLO` carries an all-zero `session_id`, which is no longer the expected one, so it is rejected with `BAD_SESSION`; if it carries the current session ID instead, it is rejected with `BAD_STATE` (§23). There is no way to end or replace a session, and under shared fate (§41) one is never needed.
+* The helper compares session IDs in constant time: it combines all 16 bytes before deciding, with no early exit and no branch on the data.
+* A response to a message that failed the session check, or any earlier check, carries an all-zero `session_id` (§17).
+
+The session ID is defence in depth, not the main authentication. The socketpair already gives the helper exactly one peer for its whole life (§16), and that peer chose the session ID. The session ID guards against that assumption failing, for example through a descriptor passed on or inherited by mistake. The constant-time comparison keeps a timing difference from revealing the ID to such a sender; with the intended single peer there is no one it could reveal it to, and it costs nothing.
+
 ---
 
 # 22. Request IDs
@@ -932,6 +1224,14 @@ response:
 ```
 
 The request ID SHALL NOT itself be used as an authorization mechanism.
+
+### Rules
+
+* The helper keeps the last consumed request ID, which is 0 when the process starts. A message passes the request-ID check (§24 step 9) only if its `request_id` is strictly greater than the last consumed one. 0 is therefore never valid.
+* A message that passes the check consumes its ID: the last consumed ID becomes its `request_id`, whatever the later checks decide and whether or not the operation succeeds. A message rejected by an earlier check (§24 steps 2-8) consumes nothing.
+* A duplicate or older ID is rejected with `BAD_REQUEST_ID` and consumes nothing.
+* Gaps are allowed. The Network Agent SHOULD start at 1 and add 1 for each request, but the helper requires only that each ID is greater than the last consumed one. In particular, the first request after `HELLO` needs only an ID greater than the one `HELLO` consumed.
+* There is no wraparound. `u64::MAX` (18446744073709551615) is a valid ID. Once it has been consumed, no message can pass the check: every one is rejected with `BAD_REQUEST_ID`, none restarts the heartbeat timer (§41), and the processes exit and restart. Wrapping to 0 or 1 would let an ID be used twice. At one request per microsecond, counting from 1 to `u64::MAX` takes more than 500,000 years, so only a peer that jumps there on purpose reaches it, and that peer could end the service by exiting anyway.
 
 ---
 
@@ -961,6 +1261,86 @@ No other operation is accepted. A rejected operation during STAGING discards the
 
 Authorization SHALL be implemented inside the helper rather than relying on the Network Agent to enforce policy.
 
+The rest of this section makes the table above exact.
+
+### States
+
+```
+NO_SESSION   initial; no session exists
+IDLE         a session exists; nothing is staged
+STAGING      a ruleset header was accepted; records are being staged
+```
+
+There is no terminal state. The machine stays in these three states for the life of the process, which ends only through shared fate (§41) or a broken invariant (§35).
+
+### State check
+
+The state check is step 10 of §24. It runs only for a message that passed steps 1-9: well framed, with version 1, a request code, no flags, the expected session ID and a fresh request ID. The `—` cells of the table above are `BAD_STATE`:
+
+```
+Operation          NO_SESSION   IDLE                                STAGING
+HELLO              allowed      BAD_STATE                           BAD_STATE
+PING               BAD_STATE    allowed                             allowed
+GET_STATUS         BAD_STATE    allowed                             allowed
+SYNC_BEGIN         BAD_STATE    allowed                             BAD_STATE
+SYNC_SET           BAD_STATE    BAD_STATE                           allowed (order: below)
+SYNC_ELEMENT       BAD_STATE    BAD_STATE                           allowed (order: below)
+SYNC_RULE          BAD_STATE    BAD_STATE                           allowed (order: below)
+SYNC_COMMIT        BAD_STATE    BAD_STATE                           allowed (count: below)
+SYNC_ABORT         BAD_STATE    BAD_STATE                           allowed
+STARTUP_COMPLETE   BAD_STATE    allowed if the §19 conditions hold  BAD_STATE
+FAILSAFE_ENTER     BAD_STATE    UNSUPPORTED if no failsafe policy   BAD_STATE
+                                is configured; otherwise allowed
+FAILSAFE_LEAVE     BAD_STATE    UNSUPPORTED if no failsafe policy   BAD_STATE
+                                is configured; otherwise allowed if
+                                the §19 conditions hold
+```
+
+In IDLE, a failed `STARTUP_COMPLETE` or `FAILSAFE_LEAVE` condition is `BAD_STATE`. For `FAILSAFE_*`, the state column is checked first, then configuration (`UNSUPPORTED`), then the conditions. A `HELLO` in IDLE or STAGING normally carries an all-zero `session_id` and is therefore stopped earlier, at the session check, with `BAD_SESSION` (§21); it reaches the state check only if it carries the current session ID.
+
+### Transitions
+
+For a message that passed the state check:
+
+```
+State       Request            Outcome                                      Next state
+NO_SESSION  HELLO              OK                                           IDLE
+NO_SESSION  HELLO              BAD_LENGTH, BAD_PAYLOAD                      NO_SESSION
+IDLE        PING               OK (PONG)                                    IDLE
+IDLE        GET_STATUS         OK, with Status                              IDLE
+IDLE        SYNC_BEGIN         OK                                           STAGING
+IDLE        SYNC_BEGIN         BAD_LENGTH, REJECTED                         IDLE
+IDLE        STARTUP_COMPLETE   OK, BAD_LENGTH, BAD_PAYLOAD                  IDLE
+IDLE        FAILSAFE_ENTER     OK, BAD_LENGTH, APPLY_FAILED                 IDLE
+IDLE        FAILSAFE_LEAVE     OK, BAD_LENGTH, APPLY_FAILED                 IDLE
+STAGING     PING               OK (PONG)                                    STAGING
+STAGING     GET_STATUS         OK, with Status                              STAGING
+STAGING     SYNC_SET           OK                                           STAGING
+STAGING     SYNC_ELEMENT       OK                                           STAGING
+STAGING     SYNC_RULE          OK                                           STAGING
+STAGING     SYNC_COMMIT        OK, with CommitResult                        IDLE; the staged ruleset is committed
+STAGING     SYNC_ABORT         OK                                           IDLE; the staged ruleset is discarded
+```
+
+Every other response in STAGING — any status other than `OK`, for any message, whatever check failed — discards the staged ruleset and returns to IDLE. This includes a message too short to have a header, one with a wrong session ID or a stale request ID, a `PING` with a wrong `payload_len`, a record rejected by §20, and a `SYNC_COMMIT` that the kernel refused. The committed ruleset and the kernel are unchanged, and the Network Agent must start again with `SYNC_BEGIN`.
+
+In NO_SESSION and IDLE, a rejected message changes no state, except that it consumes its request ID if it passed step 9 (§22).
+
+### Staging order
+
+The conditions in the STAGING column of the first table ("while staging sets", "after sets, before rules", "after elements", "all announced records staged") are checked by the record validator in step 13 (§24), not by the state check. A violation is a ruleset rejection (`REJECTED`):
+
+```
+SYNC_SET       after n_sets sets, or after any element or rule    unexpected_record
+SYNC_ELEMENT   before n_sets sets, after n_elements elements,
+               or after any rule                                  unexpected_record
+SYNC_RULE      before n_sets sets and n_elements elements,
+               or after n_rules rules                             unexpected_record
+SYNC_COMMIT    before every announced record was staged           bad_length
+```
+
+Like every rejection in STAGING, it discards the staged ruleset.
+
 ---
 
 # 24. IPC Parser Requirements
@@ -975,14 +1355,332 @@ The parser SHALL:
 6. validate operation;
 7. validate flags;
 8. validate session ID;
-9. check that the operation is allowed in the current state (§23);
-10. validate request ID (strictly increasing);
+9. validate request ID (strictly increasing);
+10. check that the operation is allowed in the current state (§23);
 11. validate exact payload length;
 12. decode fixed-format structures;
 13. perform semantic validation (§19, §20);
 14. execute the operation only after validation.
 
 The parser SHALL contain no shell parsing and no generic expression language.
+
+### Checks and statuses
+
+The checks run in the order above. The first that fails decides the response, and no later check runs. Every message gets exactly one response (§16), built as described in §17.
+
+```
+Step  Check                                                   Status on failure
+2     MSG_TRUNC set                                           BAD_MESSAGE, TRUNCATED
+      MSG_CTRUNC set                                          BAD_MESSAGE, CONTROL_TRUNCATED
+3     ancillary data present (descriptors already closed)     BAD_MESSAGE, ANCILLARY_DATA
+4     length >= HEADER_SIZE                                   BAD_MESSAGE, TOO_SHORT
+      length <= MAX_IPC_MESSAGE                               BAD_MESSAGE, TOO_LONG
+      length == HEADER_SIZE + payload_len                     BAD_MESSAGE, LENGTH_MISMATCH
+5     version == 1                                            BAD_VERSION
+6     operation is a request code (§19)                       BAD_OPERATION
+7     flags == 0                                              BAD_FLAGS
+8     session_id == the expected session ID (§21)             BAD_SESSION
+9     request_id > the last consumed request ID (§22)         BAD_REQUEST_ID
+10    allowed in the current state (§23), including the       BAD_STATE, or
+      §19 conditions and configuration                        UNSUPPORTED
+11    payload_len == the operation's payload size (§19)       BAD_LENGTH
+12    decode the payload as its fixed-size structure          (cannot fail after 11)
+13    Hello and StartupComplete fields (§19, §21)             BAD_PAYLOAD
+      ruleset checks, in the order of §19                     REJECTED
+14    kernel accepts the batch (SYNC_COMMIT, FAILSAFE_*)      APPLY_FAILED
+```
+
+Steps 9 and 10 are in this order so that every message that is in the session and carries a fresh request ID consumes that ID, whatever the later checks decide (§22). A message rejected at the state check can therefore never have its request ID accepted a second time.
+
+Nothing is read outside the received bytes. After step 4, the payload is exactly the bytes that follow the header.
+
+A message that passes steps 1-9 shows that the Network Agent is alive, and, once a session exists, that it is in the session. Once the helper has sent the response to such a message, whatever its status, it restarts its heartbeat timer (§41) if a session exists at that point: for every such message after `HELLO`, and for the `HELLO` that establishes the session. Before a session exists, a message that passes steps 1-9 without establishing one (a `HELLO` rejected at step 11 or 13, or any other operation, which is `BAD_STATE`) consumes its request ID (§22) but does not restart the timer. No other message restarts it.
+
+### Implementation
+
+```
+agent/crates/surma-ipc/               Rust: parser and state machine (ADR 0001)
+```
+
+The crate performs no I/O. It takes one received message and the three facts from `recvmsg()` (§16), writes the response into a fixed buffer, and performs netlink operations and status queries only through an interface that the helper implements. Its public interface is defined in `docs/adr/0001-ipc-wire-format.md`. The helper's event loop (§53) does the `recvmsg()`, closes descriptors, sends the response and runs the timers.
+
+### Worked examples
+
+These examples are normative: an implementation SHALL produce exactly these responses. Each message is written one field per line, in hex, in wire order; concatenate the lines to get the bytes. `00×n` means `n` zero bytes.
+
+Common setup:
+
+```
+Host ID            00112233445566778899aabbccddeeff
+Verification keys  key 1 = the "key 1" line of testdata/ruleset/vectors.txt
+Limits             MAX_SETS = 1024, MAX_SET_ELEMENTS = 65536, MAX_RULES = 4096
+Failsafe policy    none configured
+Table              absent, failsafe inactive; the kernel accepts every batch
+                   unless an example says otherwise
+Session ID         S = a0a1a2a3a4a5a6a7a8a9aaabacadaeaf
+```
+
+The ruleset is the vector `minimal` in `testdata/ruleset/vectors.txt` (223 bytes: header 46, one SetDecl 35, one SetElement 20, one RuleRecord 122). The payloads of E3-E7 below are its bytes, and the signature in E7 is that vector's `signature` line. The Status in E8 is an example of values the helper might supply; the IPC layer encodes whatever the helper supplies.
+
+**E1. HELLO** (request 48 bytes, response 34 bytes). NO_SESSION → IDLE.
+
+```
+Request                                   Response
+01          version 1                     01          version 1
+01          HELLO                         81          HELLO | 0x80
+0000        flags                         0000        flags
+00×16       session_id (zero in HELLO)    S           session_id (the new session)
+0100000000000000  request_id 1            0100000000000000  request_id 1
+1200        payload_len 18                0400        payload_len 4
+0100        protocol_version 1            00          status OK
+S           session_id                    00          reason
+                                          0000        detail
+```
+
+**E2. PING / PONG** (30 and 34 bytes). IDLE → IDLE.
+
+```
+Request                                   Response
+01 02 0000 S                              01 82 0000 S
+0200000000000000  request_id 2            0200000000000000  request_id 2
+0000        payload_len 0                 0400 00 00 0000
+```
+
+**E3-E7. A complete SYNC sequence.** Each response is `01`, the request code `| 0x80`, `0000`, `S`, the request's `request_id`, then `0400 00 00 0000` (OK, no body), except for E7.
+
+E3. `SYNC_BEGIN`, request_id 3 (76 bytes). IDLE → STAGING. Response operation `90`.
+
+```
+01 10 0000 S 0300000000000000 2e00
+0100                               format_version 1
+0000000000000000                   required_features
+00112233445566778899aabbccddeeff   host_id
+2a00000000000000                   generation 42
+01                                 enforcement_mode ENFORCE
+01                                 signing_key_id 1
+0100                               n_sets 1
+01000000                           n_elements 1
+01000000                           n_rules 1
+```
+
+E4. `SYNC_SET`, request_id 4 (65 bytes). STAGING → STAGING. Response operation `91`.
+
+```
+01 11 0000 S 0400000000000000 2300
+0000                               set_id 0
+04                                 family IPV4
+705f6d676d745f686f7374735f7634     name "p_mgmt_hosts_v4"
+00×17                              name padding
+```
+
+E5. `SYNC_ELEMENT`, request_id 5 (50 bytes). STAGING → STAGING. Response operation `92`.
+
+```
+01 12 0000 S 0500000000000000 1400
+0000                               set_id 0
+04                                 family IPV4
+18                                 prefix_length 24
+0a2e0a00                           address 10.46.10.0
+00×12                              rest of address
+```
+
+E6. `SYNC_RULE`, request_id 6 (152 bytes). STAGING → STAGING. Response operation `93`.
+
+```
+01 13 0000 S 0600000000000000 7a00
+00000000                           index 0
+6f1c2a9e0b7d4e11                   rule_id
+6d676d742d737368                   label "mgmt-ssh"
+00×16                              label padding
+01 01 01 06                        PLATFORM, INBOUND, ACCEPT, TCP
+02 0000 00×18                      src: SET 0
+00×21                              dst: ANY
+0000 ffff                          src_ports 0-65535
+1600 1600                          dst_ports 22-22
+00×32                              icmp_types
+```
+
+E7. `SYNC_COMMIT`, request_id 7 (94 bytes). STAGING → IDLE; the ruleset is committed. Response 74 bytes.
+
+```
+Request
+01 14 0000 S 0700000000000000 4000
+c2e76ddaa21bddca1fbda334973b495ace152b6e247c2fc0cdad08e13c2ae8374ab5f72b44458828ac5a19c89c52453999d06c544e0b174798ee440f373b1c05
+
+Response
+01 94 0000 S 0700000000000000 2c00
+00 00 0000                         OK
+2a00000000000000                   generation 42
+f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050   digest
+```
+
+**E8. GET_STATUS**, request_id 8 (30 bytes, response 111 bytes). IDLE → IDLE. The helper supplies: generation 42, ENFORCE, table present, protected, failsafe inactive, 3 restores, drift detected, 2 foreign base chains, kernel generation 0x1234, the digest from E7, helper schema 1, format version 1, no features, the limits above.
+
+```
+Request
+01 03 0000 S 0800000000000000 0000
+
+Response
+01 83 0000 S 0800000000000000 5100
+00 00 0000                         OK
+2a00000000000000                   active_generation 42
+01                                 enforcement_mode ENFORCE
+01                                 table_state PRESENT
+01                                 protected
+00                                 failsafe_active
+03000000                           restore_count 3
+01                                 drift_detected
+0200                               foreign_base_chains 2
+34120000                           kernel_generation 0x1234
+f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050   ruleset_digest
+0100                               helper_schema 1
+0100                               format_version 1
+0000000000000000                   supported_features
+0004                               max_sets 1024
+00000100                           max_set_elements 65536
+00100000                           max_rules 4096
+```
+
+**E9. Reload after a service restart** (§19 generation rule, case d; §42). The common setup, except that the helper's view of the table is present with the current schema, marker generation 42 and marker digest `f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050` (the digest from E7), failsafe inactive. This is a fresh process, so nothing is committed. E1-E7 are sent unchanged, and every response is byte for byte the one shown for E1-E7. E3 is accepted at `SYNC_BEGIN` because its generation equals the marker's and nothing is committed; E7 is accepted because the digest of the staged records equals the marker's and the signature verifies. The commit is carried out: the backend applies the ruleset (the table is replaced by the identical ruleset), and afterwards the helper holds generation 42 with that digest. E3's request sent again with request_id 8 is then rejected, as in X15:
+
+```
+Request                                   Response
+01 10 0000 S 0800000000000000 2e00        01 90 0000 S 0800000000000000
+<E3 payload>                              0400 0a 05 0000
+```
+
+**Rejected messages.** Unless stated otherwise, each example starts independently from the state after E1-E8: IDLE, session S, last consumed request ID 8, generation 42 committed, and the helper's view of the table present with the current schema, marker generation 42 and the digest from E7. An example that starts "from the state after E1-En" is instead a fresh run of those examples under the common setup, so the table is absent and nothing is committed. "Consumed" says whether the message consumed its request ID (§22) and whether it restarts the heartbeat timer (§41); a session exists in every example below, so the two coincide. Where it is not stated, it is "yes" if the response carries `S` and "no" otherwise.
+
+```
+X1   BAD_MESSAGE, TOO_SHORT. Consumed: no.
+     Request (2 bytes):   01 02
+     Response:            01 ff 0000 00×16 0000000000000000 0400 01 04 0000
+
+X2   BAD_MESSAGE, TRUNCATED. The 30 bytes of a PING with request_id 9,
+     received with MSG_TRUNC set. Consumed: no.
+     Request:             01 02 0000 S 0900000000000000 0000
+     Response:            01 82 0000 00×16 0900000000000000 0400 01 01 0000
+
+X3   BAD_MESSAGE, CONTROL_TRUNCATED. As X2, with MSG_CTRUNC set instead.
+     Response:            01 82 0000 00×16 0900000000000000 0400 01 02 0000
+
+X4   BAD_MESSAGE, ANCILLARY_DATA. As X2, with ancillary data instead.
+     Response:            01 82 0000 00×16 0900000000000000 0400 01 03 0000
+
+X5   BAD_MESSAGE, TOO_LONG. 257 bytes given to the parser directly.
+     Request:             01 02 0000 S 0900000000000000 e300 00×227
+     Response:            01 82 0000 00×16 0900000000000000 0400 01 05 0000
+
+X6   BAD_MESSAGE, LENGTH_MISMATCH. payload_len 1, no payload.
+     Request (30 bytes):  01 02 0000 S 0900000000000000 0100
+     Response:            01 82 0000 00×16 0900000000000000 0400 01 06 0000
+
+X7   BAD_VERSION.
+     Request:             02 02 0000 S 0900000000000000 0000
+     Response:            01 ff 0000 00×16 0900000000000000 0400 02 00 0000
+
+X8   BAD_OPERATION. Operation 0x7f; 0x00 and 0x82 give the same response.
+     Request:             01 7f 0000 S 0900000000000000 0000
+     Response:            01 ff 0000 00×16 0900000000000000 0400 03 00 0000
+
+X9   BAD_FLAGS.
+     Request:             01 02 0100 S 0900000000000000 0000
+     Response:            01 82 0000 00×16 0900000000000000 0400 04 00 0000
+
+X10  BAD_SESSION. A PING with an all-zero session_id. Consumed: no.
+     Request:             01 02 0000 00×16 0900000000000000 0000
+     Response:            01 82 0000 00×16 0900000000000000 0400 05 00 0000
+     A second HELLO (E1's request with request_id 9) gets:
+                          01 81 0000 00×16 0900000000000000 0400 05 00 0000
+
+X11  BAD_REQUEST_ID. request_id 8 again. Consumed: no.
+     Request:             01 02 0000 S 0800000000000000 0000
+     Response:            01 82 0000 S 0800000000000000 0400 06 00 0000
+
+X12  BAD_STATE. SYNC_ABORT in IDLE. Consumed: yes.
+     Request:             01 15 0000 S 0900000000000000 0000
+     Response:            01 95 0000 S 0900000000000000 0400 07 00 0000
+
+X13  BAD_LENGTH. A PING with a 1-byte payload (31 bytes). Consumed: yes.
+     Request:             01 02 0000 S 0900000000000000 0100 00
+     Response:            01 82 0000 S 0900000000000000 0400 08 00 0000
+
+X14  BAD_PAYLOAD, STARTUP_REASON. From the state after E1 only: IDLE, last
+     consumed request ID 1, table absent, nothing committed. Consumed: yes.
+     Request:             01 20 0000 S 0200000000000000 0100 03
+     Response:            01 a0 0000 S 0200000000000000 0400 09 03 0000
+     STARTUP_COMPLETE is still allowed afterwards. With reason 01 and
+     request_id 3, the response is
+                          01 a0 0000 S 0300000000000000 0400 00 00 0000
+
+X15  REJECTED, bad_generation. E3's payload again: generation 42 is not
+     greater than the committed 42 (condition 1). Case d does not apply,
+     although the marker shows generation 42 and the digest from E7,
+     because a ruleset is committed. Stays IDLE. Consumed: yes.
+     Request:             01 10 0000 S 0900000000000000 2e00 <E3 payload>
+     Response:            01 90 0000 S 0900000000000000 0400 0a 05 0000
+
+X16  REJECTED, unexpected_record. From the state after E1-E3 (STAGING, last
+     consumed request ID 3): E6's rule before any set. STAGING → IDLE; a
+     following SYNC_SET is BAD_STATE. Consumed: yes.
+     Request:             01 13 0000 S 0400000000000000 7a00 <E6 payload>
+     Response:            01 93 0000 S 0400000000000000 0400 0a 1e 0000
+
+X17  REJECTED, bad_length. From the state after E1-E5 (the rule not staged):
+     SYNC_COMMIT with request_id 6 and E7's signature. STAGING → IDLE.
+     Response:            01 94 0000 S 0600000000000000 0400 0a 08 0000
+
+X18  REJECTED, bad_signature. From the state after E1-E6: E7 with the first
+     signature byte c3 instead of c2. STAGING → IDLE; nothing committed.
+     Response:            01 94 0000 S 0700000000000000 0400 0a 1d 0000
+
+X19  UNSUPPORTED. FAILSAFE_ENTER with no failsafe policy configured.
+     Request:             01 21 0000 S 0900000000000000 0000
+     Response:            01 a1 0000 S 0900000000000000 0400 0b 00 0000
+
+X20  APPLY_FAILED. From the state after E1-E6, E7 is sent and the kernel
+     refuses the batch with ENOBUFS (105). STAGING → IDLE; nothing
+     committed.
+     Response:            01 94 0000 S 0700000000000000 0400 0c 00 6900
+
+X21  REJECTED, bad_generation at SYNC_COMMIT: equal generation, different
+     digest. A fresh run under the E9 setup, except that the marker digest
+     is E7's digest with its last byte 51 instead of 50. E1 and E3-E6 are
+     answered as shown (E3 is accepted tentatively). E7 then gets the
+     response below. STAGING → IDLE; nothing committed; the backend is not
+     asked to apply anything. The response is the same when E7's first
+     signature byte is c3 instead of c2: the digest is compared before the
+     signature is verified.
+     Response:            01 94 0000 S 0700000000000000 0400 0a 05 0000
+
+X22  REJECTED, bad_generation: equal generation with the table absent while
+     a ruleset is committed. The state after E1-E8, except that the helper's
+     view of the table is absent (another tool deleted it and the restore
+     from memory has not run yet). E3's payload again (condition 1).
+     Request:             01 10 0000 S 0900000000000000 2e00 <E3 payload>
+     Response:            01 90 0000 S 0900000000000000 0400 0a 05 0000
+
+X23  REJECTED, bad_generation at SYNC_BEGIN: the ruleset is older than the
+     table. A fresh run under the E9 setup, except that the marker
+     generation is 43. After E1, E3 gets the response below and the machine
+     stays IDLE with nothing committed. STARTUP_COMPLETE is not allowed
+     while the table is present, so a following STARTUP_COMPLETE with
+     reason 01 and request_id 4 is BAD_STATE.
+     Request:             01 10 0000 S 0300000000000000 2e00 <E3 payload>
+     Response:            01 90 0000 S 0300000000000000 0400 0a 05 0000
+     STARTUP_COMPLETE:    01 20 0000 S 0400000000000000 0100 01
+     Response:            01 a0 0000 S 0400000000000000 0400 07 00 0000
+
+X24  REJECTED, bad_generation at SYNC_COMMIT: the table changed while
+     staging. A fresh run under the E9 setup. E1 and E3-E6 are answered as
+     shown; then the helper's view of the table changes to present with the
+     current schema and marker generation 43. E7 gets the response below.
+     STAGING → IDLE; nothing committed. If the view changes to absent
+     instead, E7 is accepted with E7's response (case a).
+     Response:            01 94 0000 S 0700000000000000 0400 0a 05 0000
+```
+
+A message rejected in STAGING returns the machine to IDLE whatever the reason. For example, X10's request sent after E3 gets X10's response and discards the staged ruleset.
 
 ---
 
@@ -1392,7 +2090,9 @@ The two processes share one fate: **if either one fails, both exit and systemd r
 Failure is detected in three ways:
 
 * **Death.** If one process exits, its end of the socketpair closes, and the survivor sees EOF or `ECONNRESET` immediately. The Network Agent also sets `PR_SET_PDEATHSIG` and checks `getppid()` afterwards (§9).
-* **Hang of either process.** The Network Agent sends `PING` every `HEARTBEAT_INTERVAL` (e.g. 1 s), and the helper answers `PONG`. If either side hears nothing from the other for `HEARTBEAT_TIMEOUT` (e.g. 5 s), measured on the monotonic clock, it treats the peer as dead. Any valid message resets the timer, not just `PING` and `PONG`.
+* **Hang of either process.** The Network Agent sends `PING` every `HEARTBEAT_INTERVAL` (e.g. 1 s), and the helper answers `PONG`. If either side hears nothing from the other for `HEARTBEAT_TIMEOUT` (e.g. 5 s), measured on the monotonic clock, it treats the peer as dead. Any valid message resets the timer, not just `PING` and `PONG`. Exactly:
+  * The helper's timer starts when it enters its IPC loop. It restarts each time the helper has sent the response to a message that passed checks 1-9 of §24 (framing, version, operation, flags, session and a fresh request ID), whatever the rest of the checks decided, provided that a session exists once the message has been handled. Before a session exists, therefore, only the `HELLO` that establishes it restarts the timer; any other message that passes checks 1-9 before then consumes its request ID (§22) but does not restart the timer. Nothing else restarts it: a peer that sends only malformed messages, or does not establish a session within `HEARTBEAT_TIMEOUT` of the helper entering its IPC loop, is treated as dead. The Network Agent sends `HELLO` as its first request (§42 Startup). Because the timer restarts after the response has been sent, the time the helper spends carrying out a request, such as a commit, does not count against the peer.
+  * The Network Agent sends `PING` whenever it has sent no request for `HEARTBEAT_INTERVAL`. It treats the helper as dead if its outstanding request has not been answered within `HEARTBEAT_TIMEOUT`. Any response that passes its response checks (§17) counts, whatever its status.
 * **Hang of the helper.** A stuck helper cannot notice that the agent has gone. The helper feeds the systemd watchdog only while the heartbeat is healthy, so systemd restarts the unit (§4).
 
 The survivor SHALL exit immediately with a non-zero status and SHALL NOT change firewall state while exiting. The unit uses `Restart=always`, `StartLimitIntervalSec=0` and `KillMode=control-group` (§4), so the whole service is torn down and started fresh.
@@ -1417,7 +2117,11 @@ generation, ruleset digest, enforcement mode, failsafe flag, helper schema versi
 
 The marker is stored as the comment (userdata) of a rule in a chain that nothing jumps to. Rule comments work on every supported kernel. Table comments need Linux 5.10 or later and are not used.
 
+The ruleset digest in the marker is the full 32-byte value the signature was verified over (`CommitResult.digest`, §19), not a shortened form, because the generation rule compares it (§19, case d). The helper reports the table as present with the current schema only if it has read the whole marker, digest included.
+
 The helper schema version identifies the fixed parts that the helper builds itself: preamble, self-preservation rules and default deny. When an agent upgrade changes them, the marker's schema no longer matches, and the table is rebuilt from the saved ruleset even though the generation has not changed.
+
+A schema change changes the fixed parts, never the marker's encoding. Every helper schema encodes the generation, the full digest, the enforcement mode, the failsafe flag and the schema version in the same way; a later schema may add fields after them but never changes theirs. A helper can therefore read the generation and the digest from a marker that an earlier helper wrote, and does so for the failsafe batch (below). A marker that does not have this form, or that cannot be read in full, for example one damaged by another tool, is unreadable. A table whose marker is unreadable is reported as schema-outdated with generation 0, never as present with the current schema (above). The helper therefore does not report readiness for it at startup (§4), the Network Agent restores its saved ruleset over it or sends `STARTUP_COMPLETE` (§19), and any correctly signed ruleset for this host passes the generation rule for it (case b), an older one included. Only a process with `CAP_NET_ADMIN` can damage a marker, and such a process could as well delete the table, which opens the same window (case a, §56).
 
 ### Startup
 
@@ -1429,16 +2133,25 @@ HELLO
 Network Agent: GET_STATUS
     ├─ restore needed and saved ruleset present
     │     → SYNC_BEGIN ... SYNC_COMMIT → helper sends READY=1 on success
-    └─ nothing restorable, or the restore was rejected
-          → STARTUP_COMPLETE → READY=1, host reported unprotected
+    ├─ nothing restorable, or the restore was rejected
+    │     → STARTUP_COMPLETE → READY=1, host reported unprotected
+    └─ table present, schema matches, and saved ruleset present
+          → SYNC_BEGIN ... SYNC_COMMIT (reload, below); if it is rejected,
+            nothing changes and no STARTUP_COMPLETE is sent
 Network Agent connects to the controller and reports the active
     generation and supported features
 Controller sends a newer signed ruleset if its desired generation is higher
 ```
 
+Reload. After a service restart the rules are still in the kernel, but the new helper process holds no ruleset in memory. Until it holds one, it cannot restore the ruleset after another tool changes the table (Changes by other tools, below) and cannot perform `FAILSAFE_LEAVE` (§19); unless a `FAILSAFE_ENTER` has succeeded in the meantime, it can only detect and report the change. The Network Agent therefore sends its saved ruleset even though the table is present. If that ruleset is the one the marker records, with the same generation and digest, the helper accepts it (§19, generation rule case d), replaces the table with it in one batch, and holds it from then on. The replacement changes no policy. Like every commit it re-creates the table, so the rules' counters start again from zero, and it ends the failsafe if the failsafe was active (§19). If the saved ruleset is not the one the marker records, for example because the Network Agent exited between a commit and saving the file, the helper rejects it with `bad_generation`, the table stays as it is, and the helper holds no ruleset until the controller's ruleset is committed (Resend, below).
+
+Failsafe at startup. The Network Agent sends `FAILSAFE_ENTER` only after the branch it took above has ended: after a successful `SYNC_COMMIT`, after an accepted `STARTUP_COMPLETE`, or, on the branch for a present table, after the reload has been answered, whatever its status. The helper does not enforce this order. A `FAILSAFE_ENTER` accepted while the helper is still waiting for the Network Agent (table absent or schema outdated, nothing committed, no `STARTUP_COMPLETE` accepted) builds the failsafe table (Failsafe batch, below). The table is then present with the current schema, so `STARTUP_COMPLETE` is rejected with `BAD_STATE`, and readiness waits for a successful `SYNC_COMMIT` or, failing that, for the start timeout and the restart that follows, after which the new helper finds the failsafe table and reports readiness at startup (§4, §19).
+
+Resend. A helper that holds no committed ruleset reports `active_generation` 0, whatever the marker records (§19 Status), and the Network Agent reports that value to the controller unchanged. The controller SHALL send its desired ruleset whenever the reported active generation is lower than its desired generation, so it also sends it to a helper that holds nothing: after a service restart whose reload was refused or could not be sent, including while the failsafe is active. The rest of the controller's procedure (what it does with the outcome: outcome attribution, streams, resend limits, recompile, alert, recovery and controller state) was moved to `docs/controller-recovery-design.md` on 2026-10-05.
+
 ### Generations
 
-The helper SHALL reject a ruleset whose generation is not greater than the active one, except when restoring: the table is absent, or its schema is outdated and the generation is equal. This stops a stale ruleset, from a delayed message or a race between controller instances, from replacing a newer one. The controller never reuses a generation; a rollback recompiles the old content under a new generation (ARCHITECTURE.md §16.5).
+The helper SHALL reject a ruleset whose generation is not greater than the active one, except when restoring: the table is absent; its schema is outdated and the generation is equal; or, in the reload after a service restart, the table is present with the current schema and the ruleset is the one its marker records, with the same generation and digest. None of these exceptions applies once the helper process has committed a ruleset; the exact rule is in §19. This stops a stale ruleset, from a delayed message or a race between controller instances, from replacing a newer one. The controller never reuses a generation; a rollback recompiles the old content under a new generation (ARCHITECTURE.md §16.5).
 
 ### Reboots
 
@@ -1454,15 +2167,19 @@ If the saved ruleset is missing or rejected, the agent sends `STARTUP_COMPLETE`,
 
 Any process with `CAP_NET_ADMIN` can change or delete `table inet surma`. The most common cause is the distribution's `nftables.service`, whose configuration usually starts with `flush ruleset`. Restoring the table SHALL NOT depend on the controller:
 
-* The helper keeps the committed ruleset in its preallocated staging buffers.
+* The helper keeps the committed ruleset in its preallocated staging buffers. After a service restart it has one only from the reload (Startup, above) or a newer commit onwards.
+* It keeps a **reconciliation target**: the table that the last batch it applied built. After a successful `SYNC_COMMIT` (the reload included) or `FAILSAFE_LEAVE`, the target is the committed ruleset; after a successful `FAILSAFE_ENTER`, it is the failsafe table (Failsafe batch, below), which needs no committed ruleset. The target changes in the same step in which the kernel accepts the batch, before the helper handles another event. A batch the kernel refuses leaves the target unchanged, and so does a re-apply. A helper process that has applied no batch has no target: after a service restart, until the reload, another commit or a `FAILSAFE_ENTER` succeeds.
 * It subscribes to the `NFNLGRP_NFTABLES` netlink group and receives an event after every ruleset change on the host.
-* After each event it checks `table inet surma`. If the table is missing, or its marker or object counts differ from the committed ruleset, the helper re-applies the ruleset from memory at once, increments `restore_count`, and logs the event.
+* After each event it checks `table inet surma` against its target. If the table is missing, or its marker or object counts differ from the target, the helper re-applies the target from memory at once, increments `restore_count`, and logs the event. While the target is the failsafe table, the helper therefore restores the failsafe table, never the committed ruleset; only a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` ends the failsafe (§19). The events that the helper's own batches raise go through the same check and find the table equal to the target, so they cause no re-apply.
+* A helper without a target re-applies nothing. It detects and reports the change (`table_state`, `drift_detected`, the logs) and leaves the table as it is. In particular, a restarted helper whose table's marker records the failsafe as active neither restores the failsafe table nor ends the failsafe until it has a target (§19).
 * Re-applies are rate-limited to at most one per second, so the helper and another tool cannot fight at full speed. The count and the logs make such a conflict visible.
 * To remove Surma's rules deliberately, stop the unit first (§4).
 
+The helper's current view of the table, which §19 uses, is the table's state and marker as the helper last saw them: updated by every batch the kernel accepts and by every event the helper handles. Events are handled between messages, never while a message is being handled. The one exception is the failsafe flag, which follows the target while there is one (§19 Startup and failsafe).
+
 The helper also counts base chains from other tables on Surma's hooks, because their drops affect Surma's policy (ARCHITECTURE.md §4.2). The helper's single-threaded loop waits on the IPC socket, the event socket and its timers with `poll()` (§53).
 
-Milestone 1a compares table presence, the marker and object counts. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each committed rule's netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
+Milestone 1a compares table presence, the marker and object counts with the target. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
 
 ### Commit batch
 
@@ -1475,6 +2192,30 @@ base chains: preamble, jumps, default deny
 ```
 
 Deleting a table that does not exist would fail the whole batch, so the batch always creates the table first. This is the same idiom `nft -f` uses. The kernel applies the batch atomically: either the complete new ruleset is in place, or the old one is untouched.
+
+### Failsafe batch
+
+```
+NEWTABLE inet surma       (does nothing if the table exists)
+DELTABLE inet surma
+NEWTABLE inet surma
+failsafe layer chains, marker chain
+base chains: preamble, jumps, default deny
+```
+
+`FAILSAFE_ENTER` (§19) and every re-apply of the failsafe table (Changes by other tools, above) use this batch. It has the shape of the commit batch, so it is atomic and applies in the same way whether the table is present, schema-outdated or absent. Its layer chains are the failsafe policy read at bootstrap (§9, ARCHITECTURE.md §25.3), which uses no sets; nothing of the committed ruleset is part of it. The preamble, self-preservation rules and default deny are the helper's own, the same as a commit builds, except that the default deny is always built as in ENFORCE, whatever the enforcement mode of the committed ruleset or of the table the batch replaces (§19 Enforcement mode).
+
+The marker records the failsafe as active, the current helper schema, and the enforcement mode ENFORCE, the mode its default deny is built in. Its generation and digest are taken from the first of these that applies:
+
+1. the ruleset this helper process holds committed;
+2. the failsafe table that is already the reconciliation target, whose marker is then written again unchanged;
+3. the helper's current view of the table: the generation the view reports for it, and the digest from its marker if the marker is readable, that is, for a table present with the current schema and for a schema-outdated table whose marker an earlier helper wrote (Table marker, above); for an absent table, or a table whose marker is unreadable (which the view reports as schema-outdated with generation 0, Table marker, above), generation 0 and an all-zero digest.
+
+The failsafe batch therefore keeps the generation that the helper knows the table to have, and it never makes the §19 generation rule accept a ruleset that the rule would refuse for the table the batch replaces. With a committed ruleset, condition 1 decides, whatever the marker shows. Without one, for a table present with the current schema, the marker keeps its generation and digest. For a schema-outdated table, the table now has the current schema, so cases c and d take the place of case b: case c accepts a greater generation, as case b did, and case d accepts an equal generation only for the ruleset the old marker records, with the same digest, where case b accepted any ruleset with that generation. For an absent table, case c with generation 0 accepts exactly the rulesets that case a accepted, and for a table whose marker is unreadable, exactly the rulesets that case b with generation 0 accepted; case d cannot apply to either, because no ruleset's digest is all zero (short of a SHA-256 preimage), and none is needed, since case c already accepts every generation above 0. Without a committed ruleset, the marker's generation is therefore always the one the view reported for the table the first failsafe batch replaced, so no ruleset with a smaller generation becomes acceptable, and an equal generation is accepted only with the digest that table's marker recorded. Restoring the failsafe table needs neither the committed ruleset nor the table itself: the helper holds the failsafe policy from bootstrap and knows the marker its last failsafe batch wrote.
+
+After a service restart the failsafe table is still in the kernel (§4 Stopping), and the new helper ends the failsafe only with a successful `SYNC_COMMIT` (§19). The failsafe marker lets the reload (Startup, above) pass whenever the saved ruleset is the one the helper knew the table to have: the committed ruleset (source 1), the ruleset the old marker records (source 3, by case d), or, for an absent table or one whose marker was unreadable, any correctly signed ruleset for this host (case c with generation 0), without the controller. If the reload is refused or cannot be sent, the controller's ruleset ends the failsafe (Startup, Resend). What the controller does if that ruleset is refused was moved to `docs/controller-recovery-design.md` on 2026-10-05.
+
+The failsafe marker's mode is never carried forward. The next successful `SYNC_COMMIT` (the reload included) or `FAILSAFE_LEAVE` builds the default deny in the mode of the ruleset it applies, from that ruleset's signed header, and writes that mode to the marker; no batch takes its enforcement mode from a failsafe marker.
 
 ---
 
@@ -1489,6 +2230,8 @@ exit with a non-zero status
 ```
 
 and systemd restarts the service (§41). No idle state or in-process recovery path exists.
+
+The channel counts as closed when `recvmsg()` returns 0 or fails with an error other than `EINTR` or `EAGAIN`, or when a response cannot be sent (§16). For the Network Agent, a response that fails its response checks (§17) also counts as a channel failure.
 
 The exact fail-safe policy for firewall rules while the controller is unreachable must be a product requirement. See ARCHITECTURE.md.
 
@@ -1524,6 +2267,9 @@ invalid set names and rule labels
 unknown format version or required feature bit
 wrong host ID
 generation not greater than the active one
+equal generation: accepted only as the reload of §42 (nothing committed,
+    table present with the current schema, same generation and digest
+    as its marker)
 invalid or missing signature; unknown signing key
 fewer records than announced at SYNC_COMMIT
 ```
@@ -1565,6 +2311,41 @@ a platform DROP cuts an established connection; a team DROP does not
 table deleted by another tool (nft flush ruleset,
     systemctl restart nftables) → restored from memory
 table altered by another tool → restored, drift reported
+failsafe entered → no re-apply follows the failsafe batch's own event;
+    table then deleted or altered by another tool → the failsafe table
+    is restored, the committed ruleset is not applied, and the
+    failsafe stays active until FAILSAFE_LEAVE or a commit
+service restart with the table present → reload of the saved ruleset;
+    table then deleted by another tool → restored from memory
+service restart while the failsafe is active, before the reload →
+    failsafe reported active from the marker, nothing re-applied if the
+    table changes; after FAILSAFE_ENTER, table deleted → failsafe table
+    restored with the marker's generation and digest
+FAILSAFE_ENTER with the table absent or schema-outdated → failsafe
+    table built with the marker of §42 Failsafe batch
+FAILSAFE_ENTER on a host in AUDIT mode → the failsafe's default deny
+    drops and the marker records ENFORCE; FAILSAFE_LEAVE, or a commit of
+    an AUDIT ruleset, → the default deny logs and accepts again and the
+    marker records AUDIT
+schema-outdated table, nothing committed, FAILSAFE_ENTER → the failsafe
+    marker keeps the old marker's generation and digest; service
+    restart → the reload of the saved ruleset at that generation passes
+    (case d) and ends the failsafe; the same generation with another
+    digest, or a smaller generation, is refused
+table whose marker is unreadable (damaged by another tool) → reported
+    schema-outdated with generation 0; no READY=1 at startup; the saved
+    ruleset is restored over it (case b)
+FAILSAFE_ENTER on a table whose marker is unreadable, nothing committed,
+    no failsafe target → failsafe marker
+    with generation 0 and an all-zero digest; service restart → the
+    reload of the saved ruleset passes case c without the controller and
+    ends the failsafe
+marker written by each earlier helper schema → the current helper reads
+    its generation, digest, mode, failsafe flag and schema in full
+service restart with the table present and the reload refused or not
+    sent → GET_STATUS reports active_generation 0, an all-zero
+    ruleset_digest and enforcement_mode 0 (ENFORCE if the failsafe is
+    active) until a commit succeeds
 helper schema upgrade → table rebuilt from the saved ruleset
 kernel error during commit
 ```
@@ -1579,7 +2360,12 @@ restore hangs: boot continues after TimeoutStartSec
 helper hangs: the watchdog restarts the unit
 repeated crashes: the unit keeps restarting
 nftables.service enabled at boot: Surma's table is present afterwards
+service restart while the failsafe is active, reload refused → the
+    controller resends its ruleset (active generation 0), whose commit
+    ends the failsafe
 ```
+
+The controller-side test entries (recompile, alert, attribution, resend limits, streams, controller state) were moved to `docs/controller-recovery-design.md` on 2026-10-05.
 
 ### Test harness
 
@@ -1986,9 +2772,9 @@ the ability to install a ruleset the controller did not sign
 Within `table inet surma`, the attacker can:
 
 * withhold updates, leaving the current ruleset in place;
-* enter the local failsafe policy;
-* report false status to the controller;
-* at boot, while the table is absent, restore an older ruleset signed for this host;
+* enter the local failsafe policy, which the helper then restores against other tools' changes until a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` (§42); where the table is absent, this creates the failsafe table, cutting a host that had none of Surma's rules down to what the failsafe policy allows, and on a host in AUDIT mode it does the same, because the failsafe's default deny always drops (§19). The failsafe table also stays in the kernel across service restarts, until a `SYNC_COMMIT` of an acceptable ruleset (the reload at startup, or the controller's ruleset, §42 Startup) or, where its conditions hold, a `FAILSAFE_LEAVE`;
+* report false status to the controller, including a false `active_generation` and false refusals. The controller therefore bases no limit on these reports (`docs/controller-recovery-design.md`, moved there on 2026-10-05);
+* while this helper process has committed no ruleset and the table is absent or its marker records generation 0, restore an older ruleset signed for this host (§19, generation rule cases a, b and c): at boot; after a service restart if another tool deleted the table, or damaged its marker, before the reload (an unreadable marker counts as generation 0, §42 Table marker); or after a `FAILSAFE_ENTER` on such a table, whose failsafe marker records generation 0 (§42 Failsafe batch);
 * change `/var/lib/surma/host-id`, which the service user can write, so that after the next restart the helper accepts rulesets signed for a different host.
 
 Every ruleset the attacker can install was signed by the controller. The attacker can also use whatever the Network Agent itself can do: outbound connections allowed by `IPAddressAllow=`, and files in `/var/lib/surma`.
@@ -2087,9 +2873,9 @@ The implementation is considered security-architecture compliant only if all of 
 
 [ ] The unit reports ready only after the host is protected, or after the agent reported that nothing can be restored.
 
-[ ] The helper rejects rulesets with an invalid signature, another host's ID, an older generation, or unknown required features.
+[ ] The helper rejects rulesets with an invalid signature, another host's ID, an older generation, or unknown required features. The one accepted exception for an older generation is the window of §56: nothing committed yet by this helper process, and the table absent or its marker at generation 0.
 
-[ ] If another tool deletes or changes table inet surma, the helper restores it from memory without the controller.
+[ ] If another tool deletes or changes table inet surma, the helper restores it from memory without the controller: the committed ruleset, or the failsafe table while the failsafe is active.
 
 [ ] A hung helper is restarted by the systemd watchdog.
 

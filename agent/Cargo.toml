@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/surma-ruleset"]
+members = ["crates/surma-ruleset", "crates/surma-ipc"]
 
 [workspace.package]
 edition = "2024"
