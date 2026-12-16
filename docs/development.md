@@ -9,7 +9,7 @@ managers themselves.
 
 | What | Pinned in | Verified by |
 |---|---|---|
-| Go toolchain | `go.mod` (`go 1.27.1`) | Go checksum database, when a toolchain is downloaded |
+| Go toolchain | `go.mod` (`go 1.27.5`) | Go checksum database, when a toolchain is downloaded |
 | Go dependencies | `go.mod`, `go.sum` | Go checksum database (`sum.golang.org`) |
 | buf, protoc-gen-go, protoc-gen-go-grpc | `tools/go.mod`, `tools/go.sum` | Go checksum database |
 | Rust toolchain | `rust-toolchain.toml` (`1.98.1`) | rustup, SHA-256 against the release manifest |
@@ -26,7 +26,7 @@ Before adding or upgrading a dependency:
 - review what it pulls in (`go mod graph`, `cargo tree`).
 
 To pin the exact Go toolchain rather than a minimum, set
-`GOTOOLCHAIN=go1.27.1`, as CI will.
+`GOTOOLCHAIN=go1.27.5`, as CI will.
 
 ## Common tasks
 
