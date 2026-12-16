@@ -1,0 +1,2 @@
+# Build output, including local fuzzing work directories.
+/target/

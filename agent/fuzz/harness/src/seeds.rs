@@ -1,0 +1,349 @@
+//! Deterministic seed corpora, generated from `testdata/ruleset/vectors.txt`
+//! and the worked examples of §24.
+
+use crate::examples::{
+    HOST, SESSION, ZERO_SESSION, e, event, failsafe, frame, hello, message, minimal, raw_message,
+    records, staging,
+};
+use crate::spec::*;
+use crate::vectors::{Expect, vectors};
+use crate::{SessionSummary, TARGETS};
+
+/// What a session seed must make `run_session` report.
+pub struct Expected {
+    pub responses: Vec<(u8, u8, u16)>,
+    pub commits: usize,
+    pub accepted_commits: usize,
+    pub failsafe_enters: usize,
+    pub failsafe_leaves: usize,
+    pub startup_completes: usize,
+}
+
+impl Expected {
+    /// Compares a summary with the expectation; the error says what differs.
+    pub fn check(&self, name: &str, s: &SessionSummary) -> Result<(), String> {
+        let want = SessionSummary {
+            responses: self.responses.clone(),
+            commits: self.commits,
+            accepted_commits: self.accepted_commits,
+            failsafe_enters: self.failsafe_enters,
+            failsafe_leaves: self.failsafe_leaves,
+            startup_completes: self.startup_completes,
+        };
+        if *s == want {
+            Ok(())
+        } else {
+            Err(format!("seed {name}: got {s:?}, expected {want:?}"))
+        }
+    }
+}
+
+pub struct Seed {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub expected: Option<Expected>,
+}
+
+fn seed(name: impl Into<String>, bytes: Vec<u8>) -> Seed {
+    Seed {
+        name: name.into(),
+        bytes,
+        expected: None,
+    }
+}
+
+fn ok(n: usize) -> Vec<(u8, u8, u16)> {
+    vec![(0, 0, 0); n]
+}
+
+/// All seeds, per target, in the order of `TARGETS`.
+pub fn all() -> Vec<(&'static str, Vec<Seed>)> {
+    let seeds = [
+        ruleset_decode(),
+        ruleset_verify(),
+        ruleset_validator(),
+        ipc_frame(),
+        ipc_session(),
+    ];
+    TARGETS
+        .iter()
+        .zip(seeds)
+        .map(|((name, _), s)| (*name, s))
+        .collect()
+}
+
+fn ruleset_decode() -> Vec<Seed> {
+    vectors()
+        .vectors
+        .iter()
+        .map(|v| seed(format!("vector-{}", v.name), v.ruleset.clone()))
+        .collect()
+}
+
+fn ruleset_verify() -> Vec<Seed> {
+    vectors()
+        .vectors
+        .iter()
+        .map(|v| {
+            let Ok(l) = u8::try_from(v.signature.len()) else {
+                panic!("harness: signature of vector {} is too long", v.name);
+            };
+            let mut b = vec![l];
+            b.extend_from_slice(&v.signature);
+            b.extend_from_slice(&v.ruleset);
+            seed(format!("vector-{}", v.name), b)
+        })
+        .collect()
+}
+
+fn ruleset_validator() -> Vec<Seed> {
+    let mut out = Vec::new();
+    for v in &vectors().vectors {
+        let Some(recs) = records(v) else { continue };
+        let mut b = Vec::new();
+        for (kind, rec) in recs {
+            b.push(kind);
+            b.extend_from_slice(rec);
+        }
+        b.push(4);
+        out.push(seed(format!("vector-{}", v.name), b));
+    }
+    out
+}
+
+/// `ctl` of an `ipc_frame` input for a prepared state and flag bits.
+fn frame_ctl(state: u8, flags: u8) -> u8 {
+    (state << 3) | flags
+}
+
+fn ipc_frame() -> Vec<Seed> {
+    let mut out = Vec::new();
+    for state in 0..4u8 {
+        for n in 1..=8u64 {
+            let mut b = vec![frame_ctl(state, 0)];
+            b.extend_from_slice(&e(n));
+            out.push(seed(format!("e{n}-state{state}"), b));
+        }
+    }
+    let s1 = frame_ctl(1, 0);
+    let with = |ctl: u8, m: Vec<u8>| {
+        let mut b = vec![ctl];
+        b.extend_from_slice(&m);
+        b
+    };
+    let ping = |rid: u64| message(OP_PING, &SESSION, rid, &[]);
+    out.push(seed("x1", with(s1, vec![1, 2])));
+    out.push(seed("x2", with(s1 | 1, ping(9))));
+    out.push(seed("x3", with(s1 | 2, ping(9))));
+    out.push(seed("x4", with(s1 | 4, ping(9))));
+    out.push(seed(
+        "x5",
+        with(
+            s1,
+            raw_message(1, OP_PING, [0, 0], &SESSION, 9, 227, &[0; 227]),
+        ),
+    ));
+    out.push(seed(
+        "x6",
+        with(s1, raw_message(1, OP_PING, [0, 0], &SESSION, 9, 1, &[])),
+    ));
+    out.push(seed(
+        "x7",
+        with(s1, raw_message(2, OP_PING, [0, 0], &SESSION, 9, 0, &[])),
+    ));
+    out.push(seed(
+        "x8",
+        with(s1, raw_message(1, 0x7f, [0, 0], &SESSION, 9, 0, &[])),
+    ));
+    out.push(seed(
+        "x9",
+        with(s1, raw_message(1, OP_PING, [1, 0], &SESSION, 9, 0, &[])),
+    ));
+    out.push(seed(
+        "x10",
+        with(s1, message(OP_PING, &ZERO_SESSION, 9, &[])),
+    ));
+    out.push(seed(
+        "x13",
+        with(s1, raw_message(1, OP_PING, [0, 0], &SESSION, 9, 1, &[0])),
+    ));
+    out.push(seed("x19", with(s1, failsafe(OP_FAILSAFE_ENTER, 9))));
+    out.push(seed(
+        "startup-complete",
+        with(s1, message(OP_STARTUP_COMPLETE, &SESSION, 2, &[1])),
+    ));
+    let s3 = frame_ctl(3, 0x20);
+    out.push(seed(
+        "failsafe-enter-state3",
+        with(s3, failsafe(OP_FAILSAFE_ENTER, 8)),
+    ));
+    out.push(seed(
+        "failsafe-leave-state3",
+        with(s3, failsafe(OP_FAILSAFE_LEAVE, 8)),
+    ));
+    out
+}
+
+/// A `run_session` input under construction.
+struct Session(Vec<u8>);
+
+impl Session {
+    fn new(config: u8) -> Self {
+        Session(vec![config])
+    }
+
+    fn msg(&mut self, m: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(&frame(0, None, m));
+        self
+    }
+
+    fn msgs(&mut self, ms: &[Vec<u8>]) -> &mut Self {
+        for m in ms {
+            self.msg(m);
+        }
+        self
+    }
+
+    fn with(&mut self, ctl: u8, ev: Option<[u8; 42]>, m: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(&frame(ctl, ev.as_ref(), m));
+        self
+    }
+}
+
+/// `counts` are the commit calls, the accepted commits, the failsafe
+/// enters and leaves and the startup completes.
+fn seed_session(name: &str, s: Session, responses: Vec<(u8, u8, u16)>, counts: [usize; 5]) -> Seed {
+    let [
+        commits,
+        accepted_commits,
+        failsafe_enters,
+        failsafe_leaves,
+        startup_completes,
+    ] = counts;
+    Seed {
+        name: name.to_string(),
+        bytes: s.0,
+        expected: Some(Expected {
+            responses,
+            commits,
+            accepted_commits,
+            failsafe_enters,
+            failsafe_leaves,
+            startup_completes,
+        }),
+    }
+}
+
+fn digest_of_minimal() -> [u8; 32] {
+    minimal().digest
+}
+
+fn ipc_session() -> Vec<Seed> {
+    let mut out = Vec::new();
+    let v = vectors();
+    let e_all: Vec<Vec<u8>> = (1..=8).map(e).collect();
+
+    // S1: the worked examples E1-E8.
+    let mut s = Session::new(0);
+    s.msgs(&e_all);
+    out.push(seed_session("spec-e1-e8", s, ok(8), [1, 1, 0, 0, 0]));
+
+    // S2: E9, a reload after a service restart.
+    let ev = event(1, 42, &digest_of_minimal(), 0);
+    let mut s = Session::new(0);
+    s.with(0, Some(ev), &e(1));
+    for n in [3, 4, 5, 6, 7] {
+        s.msg(&e(n));
+    }
+    let mut again = e(3);
+    again[20..28].copy_from_slice(&8u64.to_le_bytes());
+    s.msg(&again);
+    let mut r = ok(6);
+    r.push((ST_REJECTED, 5, 0));
+    out.push(seed_session("spec-e9", s, r, [1, 1, 0, 0, 0]));
+
+    // S3: every vector that is accepted and fits the session's limits.
+    for vec in &v.vectors {
+        if vec.decode != Expect::Ok || vec.verify != Expect::Ok {
+            continue;
+        }
+        let h = &vec.ruleset;
+        let ns = usize::from(u16::from_le_bytes([h[36], h[37]]));
+        let ne = u32::from_le_bytes([h[38], h[39], h[40], h[41]]);
+        let nr = u32::from_le_bytes([h[42], h[43], h[44], h[45]]);
+        if h[10..26] != HOST || ns > 8 || ne > 16 || nr > 16 {
+            continue;
+        }
+        let Some(stage) = staging(vec, 2) else {
+            continue;
+        };
+        let next = 2 + stage.len() as u64;
+        let mut s = Session::new(0);
+        s.msg(&hello(1))
+            .msgs(&stage)
+            .msg(&crate::examples::get_status(next));
+        let n = stage.len() + 2;
+        out.push(seed_session(
+            &format!("vector-{}", vec.name),
+            s,
+            ok(n),
+            [1, 1, 0, 0, 0],
+        ));
+    }
+
+    // S4: two commits.
+    let audit = v.by_name("audit_mode");
+    let mut s = Session::new(0);
+    s.msg(&hello(1));
+    let first = staging(minimal(), 2).unwrap_or_default();
+    let second = staging(audit, 2 + first.len() as u64).unwrap_or_default();
+    s.msgs(&first).msgs(&second);
+    let n = 1 + first.len() + second.len();
+    out.push(seed_session("two-commits", s, ok(n), [2, 2, 0, 0, 0]));
+
+    // S5: failsafe.
+    let mut s = Session::new(1);
+    s.msg(&e(1)).msg(&failsafe(OP_FAILSAFE_ENTER, 2));
+    let staged: Vec<Vec<u8>> = (3..=7).map(e).collect();
+    s.msgs(&staged);
+    s.msg(&failsafe(OP_FAILSAFE_ENTER, 8))
+        .msg(&failsafe(OP_FAILSAFE_LEAVE, 9))
+        .msg(&crate::examples::get_status(10));
+    out.push(seed_session("failsafe", s, ok(10), [1, 1, 2, 1, 0]));
+
+    // S6: startup.
+    let mut s = Session::new(0);
+    s.msg(&e(1))
+        .msg(&message(OP_STARTUP_COMPLETE, &SESSION, 2, &[3]))
+        .msg(&message(OP_STARTUP_COMPLETE, &SESSION, 3, &[1]));
+    out.push(seed_session(
+        "startup",
+        s,
+        vec![(0, 0, 0), (ST_BAD_PAYLOAD, BP_STARTUP_REASON, 0), (0, 0, 0)],
+        [0, 0, 0, 0, 1],
+    ));
+
+    // S7: the kernel refuses the commit.
+    let mut s = Session::new(0);
+    s.msg(&e(1));
+    for n in 3..=6 {
+        s.msg(&e(n));
+    }
+    s.with(0x08, None, &e(7));
+    let mut r = ok(5);
+    r.push((ST_APPLY_FAILED, 0, REFUSED_ERRNO));
+    out.push(seed_session("apply-failed", s, r, [1, 0, 0, 0, 0]));
+
+    // S8: the table changed during staging.
+    let mut s = Session::new(0);
+    s.with(0, Some(event(1, 42, &digest_of_minimal(), 0)), &e(1));
+    for n in 3..=6 {
+        s.msg(&e(n));
+    }
+    s.with(0, Some(event(1, 43, &digest_of_minimal(), 0)), &e(7));
+    let mut r = ok(5);
+    r.push((ST_REJECTED, 5, 0));
+    out.push(seed_session("table-changed", s, r, [0, 0, 0, 0, 0]));
+
+    out
+}

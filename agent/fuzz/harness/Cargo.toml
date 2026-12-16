@@ -1,0 +1,31 @@
+# The fuzz targets' harness: input layouts, oracles taken from the spec, the
+# seed generator and the regression-input loader (ADR 0003). It depends only
+# on the Surma crates, so that the seed tool builds without libFuzzer.
+[package]
+name = "surma-fuzz-harness"
+version = "0.1.0"
+description = "Oracles and seed corpora for the Surma fuzz targets"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[[bin]]
+name = "surma-fuzz-corpus"
+path = "src/bin/surma-fuzz-corpus.rs"
+test = false
+
+[dependencies]
+surma-ipc = { path = "../../crates/surma-ipc", version = "=0.1.0" }
+surma-ruleset = { path = "../../crates/surma-ruleset", version = "=0.1.0" }
+
+[lints.rust]
+unsafe_code = "forbid"
