@@ -197,9 +197,6 @@ relies on someone remembering.
   would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
   gains Go and Cargo rules, with tests, in agent-kit-skills. Until then
   `supervisor` reviews every `coder` dispatch against the git diff.
-- **govulncheck** will fail once the controller runs a gRPC server, because
-  `GO-2026-6443` is fixed only in an unreleased gRPC. Pin gRPC 1.85.0 when
-  it is released.
 
 ## Merge bar
 
