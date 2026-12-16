@@ -54,11 +54,12 @@ fn parse() -> Vectors {
         }
         let f: Vec<&str> = line.split_whitespace().collect();
         match (f.as_slice(), cur.as_mut()) {
-            (["limits", s, e, r], None) => {
+            (["limits", s, e, r, i], None) => {
                 limits = Some(Limits {
                     max_sets: s.parse().unwrap(),
                     max_set_elements: e.parse().unwrap(),
                     max_rules: r.parse().unwrap(),
+                    max_icmp_types: i.parse().unwrap(),
                 });
             }
             (["key", id, k], None) => {

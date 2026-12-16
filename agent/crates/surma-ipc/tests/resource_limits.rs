@@ -1,6 +1,6 @@
 //! The maximum ruleset size of spec §44 ("Resource tests": maximum ruleset
 //! size at MAX_SETS, MAX_SET_ELEMENTS, MAX_RULES), with the limits of §20
-//! ("Limits": 1024 sets, 65536 elements, 4096 rules), the buffers of §18
+//! ("Limits": 1024 sets, 16384 elements, 4096 rules), the buffers of §18
 //! ("Allocation"), the order of checks of §19 and the staging order of §23.
 //!
 //! A valid ruleset at exactly the limits is built from the records of
@@ -34,7 +34,7 @@ use surma_ipc::ruleset::Limits;
 use surma_ipc::{Capacity, State, StatusCode};
 
 const SETS: usize = 1024;
-const ELEMENTS_PER_SET: usize = 64;
+const ELEMENTS_PER_SET: usize = 16;
 const ELEMENTS: usize = SETS * ELEMENTS_PER_SET;
 const RULES: usize = 4096;
 
@@ -128,7 +128,7 @@ fn commit_is_bad_signature(rig: &mut Rig, label: &str) {
 fn over_the_limits_is_limit_exceeded(rig: &mut Rig) {
     for (label, h) in [
         ("1025 sets", header(43, SETS + 1, ELEMENTS, RULES)),
-        ("65537 elements", header(43, SETS, ELEMENTS + 1, RULES)),
+        ("16385 elements", header(43, SETS, ELEMENTS + 1, RULES)),
         ("4097 rules", header(43, SETS, ELEMENTS, RULES + 1)),
     ] {
         let commits = rig.b.commits.len();
@@ -176,11 +176,11 @@ fn capacity_unchanged(rig: &Rig, snapshot: &[Capacity; 2], label: &str) {
 #[test]
 fn the_maximum_ruleset_is_built_with_the_limits_as_counts() {
     let bytes = max_ruleset(1);
-    assert_eq!(counts(&bytes), (1024, 65536, 4096));
-    assert_eq!(bytes.len(), 46 + 35 * 1024 + 20 * 65536 + 122 * 4096);
+    assert_eq!(counts(&bytes), (1024, 16384, 4096));
+    assert_eq!(bytes.len(), 46 + 35 * 1024 + 20 * 16384 + 122 * 4096);
     let recs = records(&bytes);
     assert_eq!(recs.sets.len(), 1024);
-    assert_eq!(recs.elements.len(), 65536);
+    assert_eq!(recs.elements.len(), 16384);
     assert_eq!(recs.rules.len(), 4096);
     assert_eq!(&bytes[10..26], &HOST_ID);
 }
@@ -260,11 +260,11 @@ fn a_ruleset_at_the_limits_stages_in_both_buffers_and_fails_only_at_the_signatur
 fn record_capacity_is_at_least_the_default_limits_right_after_construction() {
     // ADR 0001 `record_capacity`: from `Machine::new` on, every component of
     // each of the two capacities is at least the limit in `config.limits`
-    // (spec §18, §20: 1024 sets, 65536 elements, 4096 rules).
+    // (spec §18, §20: 1024 sets, 16384 elements, 4096 rules).
     let rig = Rig::new();
     let pair = rig.m.record_capacity();
     for (i, c) in pair.iter().enumerate() {
-        assert_at_least(c, 1024, 65536, 4096, &format!("buffer {i}"));
+        assert_at_least(c, 1024, 16384, 4096, &format!("buffer {i}"));
     }
 }
 
@@ -321,6 +321,7 @@ fn record_capacity_with_limits_of_one_stays_unchanged_across_a_commit() {
         max_sets: 1,
         max_set_elements: 1,
         max_rules: 1,
+        max_icmp_types: 1,
     };
     let mut rig = Rig::with(cfg);
     let snapshot = rig.m.record_capacity();

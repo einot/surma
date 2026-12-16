@@ -181,14 +181,23 @@ type Limits struct {
 	MaxSets        uint32
 	MaxSetElements uint32
 	MaxRules       uint32
+	// MaxICMPTypes bounds the number of ICMP types in lists: the sum, over
+	// all rule records with two or more types, of the number of types set. A
+	// record counts in full even if another record has the same list (spec
+	// §20; ADR 0002, U3).
+	MaxICMPTypes uint32
 }
 
 // DefaultLimits are the helper's compiled-in limits.
-var DefaultLimits = Limits{MaxSets: 1024, MaxSetElements: 65536, MaxRules: 4096}
+var DefaultLimits = Limits{MaxSets: 1024, MaxSetElements: 16384, MaxRules: 4096, MaxICMPTypes: 4096}
 
 // Encode writes r in canonical form. It does not validate r; the controller
 // calls Decode on the result before signing it. Encode fails only if a value
 // cannot be represented in its fixed-size field.
+//
+// The caller must pass the result through Decode with the same limits
+// before signing it. Encode checks no limit, so that is where a ruleset
+// over a limit fails (spec §20, Limits).
 func Encode(r *Ruleset) ([]byte, error) {
 	if len(r.Sets) > 0xFFFF || len(r.Elements) > 0xFFFFFFFF || len(r.Rules) > 0xFFFFFFFF {
 		return nil, fmt.Errorf("ruleset: too many records")

@@ -221,6 +221,7 @@ fn limits_of_zero_reject_the_header_with_limit_exceeded() {
         max_sets: 0,
         max_set_elements: 0,
         max_rules: 0,
+        max_icmp_types: 0,
     };
     let mut rig = Rig::idle_with(cfg);
     let r = rig.begin(min_hdr());
@@ -237,6 +238,7 @@ fn each_limit_is_enforced_separately_and_minimal_fits_exactly() {
             max_sets: s,
             max_set_elements: e,
             max_rules: r,
+            max_icmp_types: 0,
         };
         let mut rig = Rig::idle_with(cfg);
         let reply = rig.begin(min_hdr());
@@ -248,6 +250,7 @@ fn each_limit_is_enforced_separately_and_minimal_fits_exactly() {
         max_sets: 1,
         max_set_elements: 1,
         max_rules: 1,
+        max_icmp_types: 0,
     };
     let mut rig = Rig::idle_with(cfg);
     let r = rig.full(min_bytes(), min_sig());
@@ -256,10 +259,77 @@ fn each_limit_is_enforced_separately_and_minimal_fits_exactly() {
 
 #[test]
 fn the_default_limits_are_the_ones_of_the_spec() {
-    // §20 Limits: MAX_SETS 1024, MAX_SET_ELEMENTS 65536, MAX_RULES 4096.
+    // §20 Limits: MAX_SETS 1024, MAX_SET_ELEMENTS 16384, MAX_RULES 4096,
+    // MAX_ICMP_TYPES 4096.
     assert_eq!(DEFAULT_LIMITS.max_sets, 1024);
-    assert_eq!(DEFAULT_LIMITS.max_set_elements, 65536);
+    assert_eq!(DEFAULT_LIMITS.max_set_elements, 16384);
     assert_eq!(DEFAULT_LIMITS.max_rules, 4096);
+    assert_eq!(DEFAULT_LIMITS.max_icmp_types, 4096);
+}
+
+/// An ICMP ACCEPT record (§20): `minimal`'s rule with index `i`, protocol ICMP,
+/// both matches ANY, both port ranges 0..=65535 and `first_byte` as the first
+/// byte of the type bitmap (types 0 to 7).
+fn icmp_rule(i: u32, first_byte: u8) -> Vec<u8> {
+    let mut r = min_rule().to_vec();
+    r[0..4].copy_from_slice(&i.to_le_bytes());
+    r[39] = 1; // ICMP
+    r[40..82].fill(0); // src and dst: ANY
+    r[82..86].copy_from_slice(&[0, 0, 0xff, 0xff]);
+    r[86..90].copy_from_slice(&[0, 0, 0xff, 0xff]);
+    r[90..122].fill(0);
+    r[90] = first_byte;
+    r
+}
+
+#[test]
+fn the_icmp_type_limit_rejects_the_sync_rule_whose_record_passes_it() {
+    // §19 Validation: the header does not announce the ICMP type count, so the
+    // ruleset is rejected at the SYNC_RULE whose record passes the limit.
+    // Lists of 3, 2 and 2 types (0x0e, 0x03, 0x03) sum to 3, 5 and 7.
+    let rules = [icmp_rule(0, 0x0e), icmp_rule(1, 0x03), icmp_rule(2, 0x03)];
+    let mut hdr = min_hdr().to_vec();
+    hdr[42..46].copy_from_slice(&3u32.to_le_bytes());
+    let limits = |n| Limits {
+        max_sets: 8,
+        max_set_elements: 16,
+        max_rules: 8,
+        max_icmp_types: n,
+    };
+
+    // Limit 5: the third record is the first to pass it.
+    let mut cfg = config();
+    cfg.limits = limits(5);
+    let mut rig = Rig::idle_with(cfg);
+    assert!(rig.begin(&hdr).is_ok());
+    assert!(rig.op(OP_SYNC_SET, min_set()).is_ok());
+    assert!(rig.op(OP_SYNC_ELEMENT, min_elem()).is_ok());
+    assert!(rig.op(OP_SYNC_RULE, &rules[0]).is_ok());
+    assert!(rig.op(OP_SYNC_RULE, &rules[1]).is_ok(), "5 of 5 is allowed");
+    let r = rig.op(OP_SYNC_RULE, &rules[2]);
+    let id = rig.id;
+    r.expect_rejected(OP_SYNC_RULE, id, REJ_LIMIT_EXCEEDED);
+    assert!(r.heartbeat);
+    // The staged ruleset is discarded, as for any rejected record.
+    assert_eq!(rig.m.state(), State::Idle);
+    assert_eq!(rig.m.last_request_id(), id);
+    assert!(rig.b.commits.is_empty());
+    assert!(rig.m.committed().is_none());
+    // Nothing of it is left: a new SYNC_BEGIN is accepted.
+    assert!(rig.begin(&hdr).is_ok());
+    assert_eq!(rig.m.state(), State::Staging);
+
+    // Limit 7: the same records are all accepted.
+    let mut cfg = config();
+    cfg.limits = limits(7);
+    let mut rig = Rig::idle_with(cfg);
+    assert!(rig.begin(&hdr).is_ok());
+    assert!(rig.op(OP_SYNC_SET, min_set()).is_ok());
+    assert!(rig.op(OP_SYNC_ELEMENT, min_elem()).is_ok());
+    for (i, rule) in rules.iter().enumerate() {
+        let r = rig.op(OP_SYNC_RULE, rule);
+        assert!(r.is_ok(), "record {i}: {r:?}");
+    }
 }
 
 #[test]

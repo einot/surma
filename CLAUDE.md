@@ -23,7 +23,11 @@ version with committed checksums (`go.sum`, `Cargo.lock`,
 few well-audited dependencies as possible, especially in the privileged
 Firewall Helper. Never rely on "latest" or floating ranges. CI actions are
 pinned to full commit SHAs, workflows run with least privilege, and
-dependency updates are reviewed changes, never auto-merged.
+dependency updates are reviewed changes, never auto-merged. One recorded
+exception: the Tier 2 CI job installs `nft` as a test oracle from three
+Ubuntu packages at exact versions, verified by apt's archive signatures
+only, without committed checksums and with their dependencies from the
+archive (the user's decision, ADR 0002 D3).
 
 **Before adding any dependency or tool, state what it is, why it is needed
 and how it will be pinned, and let the user decide.** No agent adds,
@@ -209,7 +213,10 @@ and will report a red gate as green:
   `cargo clippy --locked --all-targets -- -D warnings`,
   `cargo test --locked`, and `cargo deny --locked check`
 
-CI (`.github/workflows/ci.yml`) runs the same set.
+CI (`.github/workflows/ci.yml`) runs the same set, plus the Tier 2
+tests against a real kernel, which need Linux. When a change touches
+`agent/`, run those too before merging (`docs/development.md`, Tier 2
+tests; on macOS in the `surma-test` virtual machine).
 
 ## Supervisor agent
 
