@@ -215,6 +215,8 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
 
   The kernel computes its default from the size of its own socket buffer
   structures, so a kernel built differently can start with another value.
+  GitHub's `ubuntu-24.04` runner starts with 1048576, for a reason not yet
+  known (ADR 0002, D4).
 
 ## Continuous integration
 
@@ -248,7 +250,9 @@ The Tier 2 job is the one the user approved in ADR 0002, D4; the session
 added it on 2026-12-15. Its first run on a GitHub runner, on 2026-12-16,
 stopped at the `net.core.rmem_default` check before any test ran, without
 showing the runner's value; since then the job prints the value and sets it
-(ADR 0002, T5).
+(ADR 0002, T5). Its first successful run, the same day, on Linux
+`7.0.0-1020-azure` (x86_64), found the runner's value at 1048576, met every
+other precondition, and passed all 56 tests (ADR 0002, D4).
 
 Supply-chain rules for the workflow:
 

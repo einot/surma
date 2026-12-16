@@ -31,7 +31,9 @@
   (V2 b). V1 (b), a minimum of memory for a host, is still open. Revised
   on 2026-12-16 after the first run on a GitHub runner, as the user
   approved that day: the Tier 2 job sets `net.core.rmem_default` instead
-  of only checking it (T5, with notes in D2 and D4).
+  of only checking it (T5, with notes in D2 and D4). The results of the
+  job's first successful run on a GitHub runner, the same day, are recorded
+  in D4, N1, T5, V1, Sources and Not verified.
 - Date: 2026-12-13
 - Scope: Milestone 1a, implementation step 3 of
   `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed
@@ -553,10 +555,42 @@ N1); and the documents were out of date, corrected on 2026-12-16.
 *First run on a GitHub runner, 2026-12-16:* the job stopped at the first
 line of its preconditions, the check that `net.core.rmem_default` is
 212992, before any test ran. The log showed only the exit status, so the
-runner's value is not known. The user approved the same day that the
+runner's value was not known then. The user approved the same day that the
 architect settle it and that the session edit the workflow: the job now
 prints the kernel version and the value, sets the value and checks it again
-(T5). Whether the runner meets the other preconditions is still to be seen.
+(T5).
+
+*First successful run on a GitHub runner, 2026-12-16* (commit cead589;
+Sources): every precondition of T5 held, and every Tier 2 test passed. The
+runner was image `ubuntu-24.04` version 20261129.29.1, Linux
+`7.0.0-1020-azure`, x86_64.
+- `net.core.rmem_default` was 1048576 before the job set it, which
+  confirms what T5 inferred from the first run: the runner's value differs
+  from 212992. After `sudo sysctl -w` it read back 212992.
+- `sudo modprobe` loaded `nf_tables` and `nf_log_syslog`, and a new network
+  namespace held only `lo`.
+- The command of "Run the tests" (`docs/development.md`) worked as it is:
+  `setpriv` is on the runner, and `cargo` found the pinned toolchain through
+  the `PATH` and `HOME` passed to it. The forced send buffer of N1 works
+  there too: the `limits` tests fail with `ENOBUFS` without it.
+- All 56 tests ran with `--include-ignored` and passed, none skipped,
+  among them the event overflow test of T5 and the three tests of `limits`,
+  which apply the largest ruleset on the largest host. The job took 58 s.
+- Of the oracle's packages (D3), apt upgraded `nftables` and
+  `libnftables1` from 1.0.9-1ubuntu0.1, which the image has preinstalled,
+  to the pinned 1.0.9-1ubuntu0.2, and found `libnftnl11` already at the
+  pinned 1.2.6-2build1. Nothing was downgraded, so the job's
+  `--allow-downgrades` had no effect on this image. Whether the job keeps
+  it is the user's decision, not made here.
+
+What the run does not settle. Linux 7.0 is newer than the baseline, not a
+baseline kernel. And the job measures nothing at the limits: it samples no
+memory, and `cargo test` shows the times that the `limits` tests print only
+with `--nocapture`, which the job does not pass. The passing `limits` tests show
+only that this kernel accepts the largest ruleset on x86_64. The release
+condition of V1 (a), the measurement on x86_64 and on a baseline kernel,
+therefore still stands. Why the runner's value is 1048576 is not known
+(Not verified).
 
 ## Revisions after review (2026-12-13)
 
@@ -735,7 +769,8 @@ decided here and open to review.
   namespace, and the tests run in it as an unprivileged user with exactly
   `CAP_NET_ADMIN` as an ambient capability (`setpriv --reuid ... --regid
   ... --clear-groups --inh-caps=+net_admin --ambient-caps=+net_admin`, from
-  util-linux; its presence on the runner is not verified). That is the
+  util-linux; its presence on the runner was not verified then, and the
+  runner's run of 2026-12-16 showed it, D4). That is the
   helper's real privilege state (§13: not root, only `CAP_NET_ADMIN`, in
   the initial user namespace), exercises the forced path, and needs
   neither the AppArmor sysctl nor any change to `wmem_max`; it is a change
@@ -1020,13 +1055,28 @@ user; the rest are decided here and open to review.
     has (Linux 6.8, arm64) and the one the test was written and passed
     under there. How far above it the 5,000 chains still overflow a socket
     was not measured.
-  - The runner's value differs from 212992. That is inferred from the
-    failure; the log does not show it. The kernel computes its default from
-    the size of its socket buffer structures (`include/net/sock.h`), so a
-    kernel built differently can start with another value; whether
-    Ubuntu's Azure kernel does is not known.
+  - The runner's value differs from 212992. That was inferred from the
+    failure; the log of the first run did not show it. The kernel computes
+    its default from the size of its socket buffer structures
+    (`include/net/sock.h`), so a kernel built differently can start with
+    another value; whether Ubuntu's Azure kernel does is not known.
+    *Confirmed on 2026-12-16* by the next run (D4): the runner's value was
+    1048576. Why it is 1048576, whether the Azure kernel computes that
+    default or something on the image sets it, is still not known.
   - Changing the value on a disposable runner affects only sockets created
     after it, and no other step of the job depends on it.
+
+  *Result, 2026-12-16* (D4, Sources). The first successful run on the
+  runner, Linux `7.0.0-1020-azure` on x86_64, printed 1048576, set 212992
+  and read it back. Every precondition of T5 held: the modules loaded, and
+  a new network namespace held only `lo`. The overflow test passed, so
+  5,000 chains overflow a receive buffer of 212992 bytes on that kernel as
+  well as on Linux 6.8 in the virtual machine. Moved from Not verified the
+  same day: the runner's value and kernel, that the runner meets these
+  preconditions and has `setpriv`, and the overflow on the runner's kernel.
+  Still not verified: why the runner's value is 1048576, and the overflow
+  on kernels that a later runner image may bring. A host where it does not
+  overflow fails the test's own precondition rather than passing it.
 - **T6. `cargo-deny` and the three lock-only crates.** Its `targets` are
   the two targets Surma ships, so it checks what is shipped and skips
   `errno`, `windows-sys` and `windows-link`. `errno` would be compiled only
@@ -1261,7 +1311,11 @@ list the choices. None needs a new dependency or dependency feature.
     §41 gives as an example for `HEARTBEAT_TIMEOUT`.
   - *What is still open.* x86_64; the baseline kernels (5.15, and RHEL 9's
     5.14); a host with little memory; more than one run; the helper in its
-    own unit, which is what `MemoryMax=` needs (spec §40).
+    own unit, which is what `MemoryMax=` needs (spec §40). *Note of
+    2026-12-16:* the worst-case tests passed on a GitHub runner, x86_64
+    with Linux 7.0, which is newer than the baseline (D4). That shows the
+    kernel accepted the largest ruleset there; it is not a measurement,
+    because the job records neither time nor memory. x86_64 stays open.
   - *Another listener.* The roughly 530 MiB are the kernel's, and Surma can
     neither prevent nor limit them beyond the limits of C (U5). They are
     needed for a moment at every batch of this size, re-applies included. On
@@ -2558,6 +2612,25 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   `fs.inotify.max_user_watches`, `fs.inotify.max_user_instances` and
   `vm.mmap_rnd_bits`, and nothing under `net.core`; I did not search the
   rest of the image's scripts.
+- The first successful run of the Tier 2 job on a GitHub runner (D4, N1,
+  T5): CI run 49877931120, job 153705422721, commit cead589, 2026-12-16.
+  These are the session's reading of the job log; the architect did not
+  see the log. Runner image `ubuntu-24.04`, image version 20261129.29.1,
+  region eastus2, runner version 2.338.2. `uname -r` printed
+  `7.0.0-1020-azure`; the machine is x86_64 (the toolchain installed was
+  `1.98.1-x86_64-unknown-linux-gnu`). `net.core.rmem_default` printed as
+  1048576 before the step set it, and read back 212992 after `sudo sysctl
+  -w`. `sudo modprobe -a nf_tables nf_log_syslog` succeeded. `sudo unshare
+  -n cat /proc/self/net/dev` listed only `lo`. apt upgraded `nftables` and
+  `libnftables1` from 1.0.9-1ubuntu0.1, preinstalled on the image, to
+  1.0.9-1ubuntu0.2, and reported `libnftnl11` "already the newest version
+  (1.2.6-2build1)". `rustup toolchain install` installed 1.98.1 and the
+  version check passed; `cargo` found it under `sudo unshare -n ...
+  setpriv ... env "PATH=$PATH" "HOME=$HOME"`. With `--include-ignored`, 56
+  tests ran: 56 passed, 0 failed, 0 ignored (`apply` 12, `failsafe` 8,
+  `limits` 3 in 12.70 s, `self_heal` 14, `sockets` 19); `self_heal`
+  includes `a_change_lost_in_an_event_overflow_is_found_by_a_full_read`.
+  The test build took 14.31 s, the whole job 58 s.
 - Ubuntu's restriction of unprivileged user namespaces, secondhand:
   https://github.com/actions/runner-images/issues/10443 and
   https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007
@@ -2576,13 +2649,15 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   unprivileged user namespace.
 - The nft datatype numbers for `icmp_type`/`icmpv6_type` set keys and the
   128-byte comment limit of `nft` (libnftnl `NFTNL_UDATA_COMMENT_MAXLEN`).
-- That GitHub's `ubuntu-24.04` runner meets the preconditions of T5 and
-  has `setpriv` (N1, option b; the Ubuntu 24.04 cloud image has it). Its
-  first run (D4) stopped at `net.core.rmem_default`; its value there, its
-  kernel version, and whether and why the value differs are not known yet
-  (T5).
+- Why GitHub's `ubuntu-24.04` runner has `net.core.rmem_default` at
+  1048576: whether its Azure kernel computes that default or something on
+  the image sets it (T5). Its value, its kernel and that it meets the
+  preconditions of T5 and has `setpriv` were moved to Sources on
+  2026-12-16.
 - That 5,000 chains overflow a receive buffer of 212992 bytes on every
-  kernel CI may use; it was seen only in the virtual machine (T5).
+  kernel CI may use. It was seen on Linux 6.8 in the virtual machine and,
+  on 2026-12-16, on the runner's `7.0.0-1020-azure` (T5); a later runner
+  image may bring another kernel.
 - The source of `nft` 1.0.9's listing of a `limit` (T1): neither
   netfilter.org nor the Debian source site served it. The evidence is the
   listing it printed.
@@ -2594,7 +2669,8 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   whether kernels after 6.8 behave differently.
 - The cost at the limits on x86_64, on Linux 5.14 and 5.15, and on a host
   with little memory. V1 measured it once, on arm64 with Linux 6.8 and 6
-  GiB.
+  GiB. On 2026-12-16 the worst-case tests passed on x86_64 with Linux 7.0
+  on a GitHub runner, but the job measures neither time nor memory (D4).
 - The scenario of V2 on a real kernel: how often another tool's commits make
   four reads in a row inconsistent was not measured.
 - That leaving the group takes effect before the batch is sent, on 5.15.
