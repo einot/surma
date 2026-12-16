@@ -73,7 +73,8 @@
                             capabilities) and Firewall Helper
                             (CAP_NET_ADMIN only).
     Agent service           Type=notify: ready only once the
-                            host is protected. Watchdog.
+                            host's starting state is settled
+                            (spec §4). Watchdog.
                             Never stops restarting.
     Connection model        Agents initiate the connection;
                             the controller streams updates
@@ -98,8 +99,13 @@
     New hosts               Start in audit mode: the default
                             deny logs instead of dropping for
                             a configurable period.
-    Helper netlink library  nftnl-rs (over libnftnl and
-                            libmnl) behind a typed interface.
+    Helper netlink access   The helper encodes nf_tables
+                            netlink messages itself, from
+                            typed data; never script text.
+                            Sockets opened with rustix
+                            =1.1.6 (ADR 0002, D1, decided
+                            by the user 2026-12-13; replaces
+                            the earlier nftnl-rs choice).
     Agent enrollment        Key pair generated on the host;
                             CSR sent to the controller.
                             Private keys never leave the host.
@@ -109,9 +115,10 @@
     Failure behaviour       Fail-static: keep enforcing the
                             last committed ruleset, including
                             across reboots. The helper also
-                            restores its table from memory if
-                            another tool deletes it. Failsafe
-                            timer off by default.
+                            restores its table from memory once
+                            it knows another tool deleted it
+                            (spec §42). Failsafe timer off by
+                            default.
     Helper/agent failure    Shared fate: if either process
                             dies or misses heartbeats, both
                             exit and systemd restarts the
@@ -193,11 +200,11 @@ spec overlap, the spec governs the agent implementation.
        exempt (Sections 4.2, 8.3).
     4. Audit mode for newly enrolled hosts (Section 4.4).
     5. The agent's systemd unit reports ready only once the
-       host is protected (Type=notify), has a watchdog, and
-       never stops restarting (spec §4).
-    6. The helper restores its table from memory when another
-       tool deletes or changes it, without the controller
-       (Sections 8.4, 13.4).
+       host's starting state is settled (Type=notify), has a
+       watchdog, and never stops restarting (spec §4).
+    6. The helper restores its table from memory once it knows
+       that another tool deleted or changed it, without the
+       controller (Sections 8.4, 13.4; spec §42).
     7. The table marker is a rule comment that includes a
        helper schema version, not a table comment
        (Section 13.1).
@@ -990,10 +997,11 @@ Landlock and systemd requirements.
       replaces table inet surma.
     - Build the fixed preamble, self-preservation rules and
       default deny (Sections 4.2, 8.3).
-    - Tell systemd the service is ready only once the host is
-      protected (spec §4).
+    - Tell systemd the service is ready only once the host's
+      starting state is settled (spec §4).
     - Watch nftables change events and restore its table from
-      memory if another tool deletes or changes it.
+      memory once it knows that another tool deleted or
+      changed it (spec §42).
 
 ### 8.3 Agent Self-Preservation
 
@@ -1018,6 +1026,9 @@ Platform layer:
         jump platform_in
         ...
     }
+
+The helper builds these as one rule per controller address and
+port, without sets (Section 13.1, spec §25).
 
 Properties:
 
@@ -1084,11 +1095,12 @@ Properties:
        leave the failsafe (spec §19, §42). If that ruleset is
        rejected, the table stays as it is.
        The helper tells systemd the service is ready only once
-       the host is protected: the table was already present,
-       the restore committed, or the agent reported that there
-       is nothing to restore. The unit is ordered before
-       network-pre.target, so network configuration waits for
-       this, for at most 30 seconds (spec §4).
+       the host's starting state is settled: the table was
+       already present, the restore committed, or the agent
+       reported that there is nothing to restore. The unit is
+       ordered before network-pre.target, so network
+       configuration waits for this, for at most 30 seconds
+       (spec §4).
 
     3. CONNECT
        Agent opens the mTLS gRPC stream (the agent is the TCP
@@ -1130,23 +1142,30 @@ Properties:
 
     6. DRIFT AND SELF-HEALING
        The helper subscribes to nftables change events and
-       receives one after every ruleset change on the host. If
+       receives one after every ruleset change in its network
+       namespace. It does not listen while it applies a batch
+       of its own; it reads the whole table right after each
+       one instead. When an event or a clear read shows that
        table inet surma has been deleted or changed, for
        example by a restart of the distribution's
        nftables.service (which flushes the whole ruleset), the
-       helper re-applies from memory, at once and without
-       waiting for the controller, the table its last batch
-       built: the committed ruleset, or the failsafe table
-       while the failsafe is active (spec §42). After a service
+       helper re-applies from memory, without waiting for the
+       controller, the table its last batch built: the
+       committed ruleset, or the failsafe table while the
+       failsafe is active. While other tools keep committing,
+       a read may not be clear; the helper then re-applies
+       nothing without evidence and reports the host as not
+       protected after a while (spec §42). After a service
        restart it re-applies nothing until the reload, a
        commit or a FAILSAFE_ENTER has given it that target;
        until then it only detects and reports the change.
        The agent polls the helper's status every 30 seconds
        and reports drift, restores and base chains of other
        tables on Surma's hooks to the controller.
-       Milestone 1a compares table presence, the marker and
-       object counts. Milestone 1b adds a rule-by-rule
-       comparison (spec §42).
+       Milestone 1a compares table presence and flags, the
+       marker, the base chains' hooks, priorities and
+       policies, and object counts. Milestone 1b adds a
+       rule-by-rule comparison (spec §42).
        Hashing the text of nft list ruleset is not used: its
        output varies between nft versions and includes
        counters, handles and dynamic set elements.
@@ -1333,7 +1352,7 @@ added later if measurements justify it.
     AgentStatus (agent → controller):
         active_generation   uint64
         table_state         PRESENT | ABSENT | SCHEMA_OUTDATED
-        protected           bool
+        host_protected      bool
         enforcement_mode    ENFORCE | AUDIT
         failsafe_active     bool
         restore_count       uint32
@@ -1741,25 +1760,40 @@ configuration directly via NETCONF or SSH.
 
 This section shows the ruleset the Firewall Helper builds in the
 kernel from a PolicySnapshot. The controller never sends this
-text: the helper creates the equivalent objects through netlink.
-It is written in nft syntax for readability.
+text, and the helper never produces it: the helper encodes the
+equivalent nf_tables objects as netlink messages itself (spec
+§25, ADR 0002). It is written in nft syntax for readability;
+the exact listing nft prints for it is pinned in
+testdata/nftables/ (ADR 0002 D3). Spec §25 is the normative
+translation.
 
 ### 13.1 Complete Per-Host Ruleset
 
-For host app-server-07 (tenant research-computing, team
-genomics-pipeline), generation 42, ENFORCE mode:
+The ruleset is the shared test vector "reference"
+(testdata/ruleset/vectors.txt), generation 42, ENFORCE mode,
+on a host whose agent configuration lists the controller
+addresses 10.46.10.5, 10.46.10.6 and 2001:db8:46:10::5, ports
+9443 and 9444, and whose firewall-agent user has UID 64999
+(a number chosen so that no account on a CI host has it, which
+would make nft print a name instead).
+nft prints a rule without the "meta nfproto" and "meta
+l4proto" matches the helper puts in front of address, port and
+ICMP matches when the rest of the rule implies them; they are
+in the kernel all the same.
 
     table inet surma {
 
         # ========================================================
-        # Marker (spec §42). Nothing jumps to this chain.
+        # Marker (spec §25, §42). Nothing jumps to this chain.
         # ========================================================
         chain surma_meta {
-            counter comment "gen=42 schema=1 mode=enforce failsafe=0 digest=3f9a41c07b2e5d18c4a96f0e2d7b8153a6c9e04f1b2d3e5a7c8f9061d2e4b3a5"
+            counter comment "surma1 g=42 s=1 m=e f=0 d=6a12cb3bd8343d9a759983969b3971a44ba03006fbcc0307600c82e47bca542f"
         }
 
         # ========================================================
-        # Layer 0: Platform policy (from the ruleset)
+        # Sets (from the ruleset). Objects owned by higher layers
+        # are copied into the ruleset as sets; lower layers can
+        # reference but not change them.
         # ========================================================
         set p_mgmt_hosts_v4 {
             type ipv4_addr; flags interval
@@ -1769,65 +1803,56 @@ genomics-pipeline), generation 42, ENFORCE mode:
             type ipv6_addr; flags interval
             elements = { 2001:db8:46:10::/64 }
         }
-        set p_ansible_runners_v4 {
-            type ipv4_addr; flags interval
-            elements = { 10.46.10.21, 10.46.10.22 }
-        }
         set p_zabbix_servers_v4 {
             type ipv4_addr; flags interval
-            elements = { 10.46.10.50, 10.46.10.51 }
+            elements = { 10.46.10.50-10.46.10.51 }
         }
-
-        chain platform_in {
-            tcp dport 22 ip saddr @p_mgmt_hosts_v4 counter accept comment "mgmt-ssh 6f1c2a9e0b7d4e11"
-            tcp dport 22 ip6 saddr @p_mgmt_hosts_v6 counter accept comment "mgmt-ssh 6f1c2a9e0b7d4e11"
-            tcp dport 22 ip saddr @p_ansible_runners_v4 counter accept comment "ansible-ssh 1a0e77c3d2f94b60"
-            tcp dport 10050 ip saddr @p_zabbix_servers_v4 counter accept comment "zabbix-agent 90b4e2d15c3a7f08"
-        }
-        chain platform_out {
-            tcp dport 10051 ip daddr @p_zabbix_servers_v4 counter accept comment "zabbix-active 4c8d0f1e2a6b9357"
-        }
-
-        # ========================================================
-        # Layer 1: Tenant policy (research-computing)
-        # ========================================================
         set t_rc_nfs_servers_v4 {
             type ipv4_addr; flags interval
-            elements = { 10.46.40.10, 10.46.40.11 }
+            elements = { 10.46.40.10-10.46.40.11 }
+        }
+        set m_load_balancers_v4 {
+            type ipv4_addr; flags interval
+            elements = { 10.46.20.10-10.46.20.11 }
         }
 
+        # ========================================================
+        # Layer 0: Platform policy
+        # ========================================================
+        chain platform_in {
+            ip saddr @p_mgmt_hosts_v4 tcp dport 22 counter accept comment "mgmt-ssh 6f1c2a9e0b7d4e11"
+            ip6 saddr @p_mgmt_hosts_v6 tcp dport 22 counter accept comment "mgmt-ssh 6f1c2a9e0b7d4e11"
+            ip saddr @p_zabbix_servers_v4 tcp dport 10050 counter accept comment "zabbix-agent 90b4e2d15c3a7f08"
+            ip saddr 192.0.2.66 counter drop comment "emergency-block e1d2c3b4a5968778"
+        }
+        chain platform_out {
+            ip daddr @p_zabbix_servers_v4 tcp dport 10051 counter accept comment "zabbix-active 4c8d0f1e2a6b9357"
+        }
+
+        # ========================================================
+        # Layer 1: Tenant policy
+        # ========================================================
         chain tenant_in {
-            meta l4proto { tcp, udp } th dport 2049 ip saddr @t_rc_nfs_servers_v4 counter accept comment "nfs b2e5a8c1f0d34967"
+            ip saddr @t_rc_nfs_servers_v4 tcp dport 2049 counter accept comment "nfs-tcp b2e5a8c1f0d34967"
+            ip saddr @t_rc_nfs_servers_v4 udp dport 2049 counter accept comment "nfs-udp b2e5a8c1f0d34968"
         }
         chain tenant_out {
         }
 
         # ========================================================
-        # Layer 2: Team policy (genomics-pipeline)
-        # Objects owned by higher layers are copied into the
-        # ruleset as sets; the team can reference but not
-        # change them.
+        # Layer 2: Team policy
+        # A LOG+DROP record is two rules: the first logs at the
+        # limited rate, the second drops every packet (spec §25).
         # ========================================================
-        set m_load_balancers_v4 {
-            type ipv4_addr; flags interval
-            elements = { 10.46.20.10, 10.46.20.11 }
-        }
-        set m_api_gateways_v4 {
-            type ipv4_addr; flags interval
-            elements = { 10.46.30.1, 10.46.30.2 }
-        }
-        set m_monitoring_v4 {
-            type ipv4_addr; flags interval
-            elements = { 10.46.10.50, 10.46.10.51, 10.46.10.55 }
-        }
-
         chain team_in {
-            tcp dport 8443 ip saddr @m_load_balancers_v4 counter accept comment "app-https-lb 0d9e3b7a61c24f85"
-            tcp dport 443 ip saddr @m_api_gateways_v4 counter accept comment "api-gw 7e21c4f9a0b3d6e8"
-            tcp dport 9090 ip saddr @m_monitoring_v4 counter accept comment "prometheus 3b6f8d2e1c0a9475"
-            tcp dport 5672 ip saddr 10.46.40.100 counter accept comment "rabbitmq c5a1e9d7b3f20864"
+            ip saddr @m_load_balancers_v4 tcp dport 8443 counter accept comment "app-https-lb 0d9e3b7a61c24f85"
+            udp dport 60000-61000 counter accept comment "mosh 5a4b3c2d1e0f9a8b"
+            ip6 saddr 2001:db8:46::/48 icmpv6 type echo-request counter accept comment "ping6 7e21c4f9a0b3d6e8"
+            tcp dport 23 limit rate 5/minute burst 5 packets log prefix "SURMA-TEAM-3b6f8d2e1c0a9475 " comment "telnet 3b6f8d2e1c0a9475"
+            tcp dport 23 counter drop comment "telnet 3b6f8d2e1c0a9475"
         }
         chain team_out {
+            ip daddr 198.51.100.0/24 sctp sport 1024-65535 sctp dport 25 counter reject with icmpx port-unreachable comment "sctp-reject c5a1e9d7b3f20864"
         }
 
         # ========================================================
@@ -1839,14 +1864,18 @@ genomics-pipeline), generation 42, ENFORCE mode:
 
             # Preamble, part 1
             ct state invalid drop
-            iif lo accept
-            ct state established ip saddr { 10.46.10.5, 10.46.10.6 } tcp sport { 9443, 9444 } accept
-            ct state established ip6 saddr { 2001:db8:46:10::5 } tcp sport { 9443, 9444 } accept
-            icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert,
-                          nd-router-solicit, nd-router-advert } ip6 hoplimit 255 accept
+            iif "lo" accept
+            ct state established ip saddr 10.46.10.5 tcp sport 9443 accept
+            ct state established ip saddr 10.46.10.5 tcp sport 9444 accept
+            ct state established ip saddr 10.46.10.6 tcp sport 9443 accept
+            ct state established ip saddr 10.46.10.6 tcp sport 9444 accept
+            ct state established ip6 saddr 2001:db8:46:10::5 tcp sport 9443 accept
+            ct state established ip6 saddr 2001:db8:46:10::5 tcp sport 9444 accept
+            icmpv6 type { nd-router-solicit, nd-router-advert,
+                          nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
             icmpv6 type { mld-listener-query, mld-listener-report,
                           mld-listener-done, mld2-listener-report } ip6 saddr fe80::/10 accept
-            udp sport 67 udp dport 68 accept                         # DHCPv4 client
+            meta nfproto ipv4 udp sport 67 udp dport 68 accept       # DHCPv4 client
             ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept   # DHCPv6 client
 
             # Layer 0, before established connections (Section 4.2)
@@ -1859,23 +1888,28 @@ genomics-pipeline), generation 42, ENFORCE mode:
             jump team_in
 
             # Layer 3: default deny
-            icmp type { echo-request, destination-unreachable,
+            icmp type { destination-unreachable, echo-request,
                         time-exceeded, parameter-problem } accept
-            icmpv6 type { echo-request, destination-unreachable,
-                          packet-too-big, time-exceeded,
-                          parameter-problem } accept
-            limit rate 5/minute log prefix "SURMA-DENIED " drop
+            icmpv6 type { destination-unreachable, packet-too-big,
+                          time-exceeded, parameter-problem,
+                          echo-request } accept
+            limit rate 5/minute burst 5 packets log prefix "SURMA-DENIED " drop
             # anything not logged is dropped by the chain policy
         }
 
         chain output {
             type filter hook output priority filter; policy accept;
 
-            oif lo accept
+            oif "lo" accept
 
-            # Self-preservation (Section 8.3)
-            meta skuid "firewall-agent" ip daddr { 10.46.10.5, 10.46.10.6 } tcp dport { 9443, 9444 } accept
-            meta skuid "firewall-agent" ip6 daddr { 2001:db8:46:10::5 } tcp dport { 9443, 9444 } accept
+            # Self-preservation (Section 8.3), one rule per
+            # controller address and port
+            meta skuid 64999 ip daddr 10.46.10.5 tcp dport 9443 accept
+            meta skuid 64999 ip daddr 10.46.10.5 tcp dport 9444 accept
+            meta skuid 64999 ip daddr 10.46.10.6 tcp dport 9443 accept
+            meta skuid 64999 ip daddr 10.46.10.6 tcp dport 9444 accept
+            meta skuid 64999 ip6 daddr 2001:db8:46:10::5 tcp dport 9443 accept
+            meta skuid 64999 ip6 daddr 2001:db8:46:10::5 tcp dport 9444 accept
 
             jump platform_out
             ct state established,related accept
@@ -1891,20 +1925,29 @@ genomics-pipeline), generation 42, ENFORCE mode:
 
 Notes:
 
-    - Set names come from the ruleset. Each rule's comment holds
-      its label and rule ID, and each rule has a counter, so
-      nft list table inet surma shows which rule matched what.
+    - Set names come from the ruleset. Each rule built from a
+      record carries a comment with its label and rule ID, and
+      a counter, so nft list table inet surma shows which rule
+      matched what. Adjacent prefixes in a set are stored as
+      one interval, which nft prints as a range.
     - A LOG+DROP rule logs with the prefix
-      "SURMA-<layer>-<rule id> ", so every log line identifies
+      "SURMA-<LAYER>-<rule id> ", so every log line identifies
       its rule.
     - In AUDIT mode (Section 4.4), the input chain's policy is
-      accept and its last rule logs "SURMA-WOULD-DROP " instead
-      of "SURMA-DENIED ".
+      accept and its last rule only logs "SURMA-WOULD-DROP ".
     - The marker is a rule comment rather than a table comment:
       rule comments work on every supported kernel, while
-      table comments need Linux 5.10 or later. The schema
-      field identifies the version of the fixed parts, so an
-      agent upgrade that changes them rebuilds the table.
+      table comments need Linux 5.10 or later. Its fields are
+      the generation (g), the helper schema (s), the mode (m),
+      the failsafe flag (f) and the full ruleset digest (d).
+      The schema identifies the version of the fixed parts, so
+      an agent upgrade that changes them rebuilds the table.
+    - The fixed parts use no named sets, so no set name chosen
+      by the controller can collide with them.
+    - A rule that matches several ICMP types looks them up in a
+      set that every rule with the same list shares. The helper
+      names these sets ICMP_1, ICMP_2 and so on; the names of a
+      ruleset's own sets have no upper-case letters.
 
 ### 13.2 Atomic Update
 
@@ -1913,12 +1956,14 @@ The helper applies each ruleset as a single netlink batch:
     add table inet surma          (does nothing if it exists)
     delete table inet surma
     add table inet surma
-    add sets and elements, layer chains and rules, marker
-    add base chains (preamble, jumps, default deny)
+    add the sets and their elements
+    add all chains
+    add the rules: marker, layer chains, base chains
 
 Deleting a table that does not exist fails the whole batch, so
 the batch always creates the table first; this is the same idiom
-nft -f uses. nftables commits a batch as one transaction: either
+nft -f uses. Spec §25 gives the exact order, and how the helper
+tells a refused batch from an applied one. nftables commits a batch as one transaction: either
 the complete new ruleset is in place or the old one is untouched.
 No packet sees a partial ruleset, and there is no moment without
 the table. Rule counters restart at each update.
@@ -1964,8 +2009,9 @@ or manage their own tables.
       so the flush at boot happens before Surma restores its
       table. Any later flush (systemctl restart nftables, a
       configuration-management run) deletes table inet surma;
-      the helper sees the change event and re-applies its
-      ruleset from memory (Section 8.4). Hosts should still move
+      the helper normally sees the change event and re-applies
+      its ruleset from memory (Section 8.4; spec §42 has the
+      limits). Hosts should still move
       their own rules out of /etc/nftables.conf and into Surma
       policy.
     - firewalld is not supported alongside Surma: running both
@@ -3387,7 +3433,8 @@ service separate from the controller (Open Question 14).
                                   network comes up.
 
     Another tool flushes the      Helper restores its table
-    host's ruleset                from memory.
+    host's ruleset                from memory once it knows
+                                  (spec §42).
 
     Bad ACL pushed to router      Commit confirmed with
                                   automatic rollback.
@@ -3446,11 +3493,12 @@ service separate from the controller (Open Question 14).
               Landlock enabled
             * Enrollment, stream, reconnection, renewal
             * Typed IPC, signature verification, atomic
-              netlink apply (nftnl-rs)
+              netlink apply (spec §25, ADR 0002)
             * Saved ruleset and restore at boot; Type=notify
               readiness and watchdog
             * Self-healing from nftables change events; drift
-              by presence, marker and counts
+              by presence, flags, marker, base chains and
+              counts
             * Self-preservation rules
         - surma-cli: tokens, hosts (pre-registered until
           Netbox sync exists), platform policy; uses the API

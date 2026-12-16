@@ -69,8 +69,12 @@ enum EnforcementMode {
 message AgentStatus {
   uint64 active_generation = 1;
   TableState table_state = 2;
-  // False after the agent reported that nothing could be restored at startup
-  // and no ruleset has been committed since.
+  // The helper's protected status (spec §19 Status). It describes the table
+  // now, not the process's history: true while the helper's current view
+  // (spec §42) shows table inet surma present, with the current schema and
+  // table flags 0; false while the table is absent, schema-outdated or
+  // dormant, and once reads of it have stayed inconclusive for 10 seconds
+  // (spec §42, Inconclusive reads).
   bool host_protected = 3;
   EnforcementMode enforcement_mode = 4;
   bool failsafe_active = 5;

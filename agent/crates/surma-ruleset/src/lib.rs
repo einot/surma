@@ -367,13 +367,18 @@ pub struct Limits {
     pub max_sets: u32,
     pub max_set_elements: u32,
     pub max_rules: u32,
+    /// The most ICMP types in lists: the sum, over all rule records with two
+    /// or more types, of the number of types set. A record counts in full
+    /// even if another record has the same list (spec §20; ADR 0002, U3).
+    pub max_icmp_types: u32,
 }
 
 /// The helper's compiled-in limits.
 pub const DEFAULT_LIMITS: Limits = Limits {
     max_sets: 1024,
-    max_set_elements: 65536,
+    max_set_elements: 16384,
     max_rules: 4096,
+    max_icmp_types: 4096,
 };
 
 /// Checks a ruleset one record at a time, in wire order, and hashes it.
@@ -386,6 +391,7 @@ pub struct Validator {
     sets: Vec<SetDecl>,
     elements_seen: u32,
     rules_seen: u32,
+    icmp_types_seen: u64,
     prev_element: Option<SetElement>,
     prev_layer: Option<Layer>,
     hasher: Sha256,
@@ -401,6 +407,7 @@ impl Validator {
             sets: Vec::with_capacity(usize::try_from(limits.max_sets).unwrap_or(0)),
             elements_seen: 0,
             rules_seen: 0,
+            icmp_types_seen: 0,
             prev_element: None,
             prev_layer: None,
             hasher,
@@ -609,6 +616,19 @@ impl Validator {
         if !protocol.is_icmp() && icmp_types != [0; 32] {
             return Err(err(Code::BadIcmpTypes, rec));
         }
+        // The last check of a record (spec §20, Limits): a list of two or
+        // more types counts in full, also when another record has the same.
+        // At most 256 per record, and u64 saturates, so it cannot wrap.
+        let n_types = icmp_types
+            .iter()
+            .fold(0u64, |n, c| n.saturating_add(u64::from(c.count_ones())));
+        let mut icmp_types_seen = self.icmp_types_seen;
+        if n_types >= 2 {
+            icmp_types_seen = icmp_types_seen.saturating_add(n_types);
+            if icmp_types_seen > u64::from(self.limits.max_icmp_types) {
+                return Err(err(Code::LimitExceeded, rec));
+            }
+        }
 
         let rule = Rule {
             index,
@@ -627,6 +647,7 @@ impl Validator {
         };
         self.hasher.update(b);
         self.prev_layer = Some(layer);
+        self.icmp_types_seen = icmp_types_seen;
         self.rules_seen = i.saturating_add(1);
         Ok(rule)
     }

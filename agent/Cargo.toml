@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/surma-ruleset", "crates/surma-ipc"]
+members = ["crates/surma-ruleset", "crates/surma-ipc", "crates/surma-nft", "crates/surma-nlsock"]
 
 [workspace.package]
 edition = "2024"
@@ -12,8 +12,9 @@ publish = false
 # features off. Cargo.lock records the checksum of each crate. Build with
 # --locked so that the lock file is never silently changed.
 [workspace.dependencies]
-sha2 = { version = "=0.11.0", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 ed25519-dalek = { version = "=3.0.0", default-features = false }
+rustix = { version = "=1.1.6", default-features = false, features = ["net"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,104 @@
+table inet surma {
+	set p_mgmt_hosts_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { 10.46.10.0/24 }
+	}
+
+	set p_mgmt_hosts_v6 {
+		type ipv6_addr
+		flags interval
+		elements = { 2001:db8:46:10::/64 }
+	}
+
+	set p_zabbix_servers_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { 10.46.10.50/31 }
+	}
+
+	set t_rc_nfs_servers_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { 10.46.40.10/31 }
+	}
+
+	set m_load_balancers_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { 10.46.20.10/31 }
+	}
+
+	chain surma_meta {
+		counter comment "surma1 g=42 s=1 m=e f=0 d=6a12cb3bd8343d9a759983969b3971a44ba03006fbcc0307600c82e47bca542f"
+	}
+
+	chain platform_in {
+		ip saddr @p_mgmt_hosts_v4 tcp dport 22 counter accept comment "mgmt-ssh 6f1c2a9e0b7d4e11"
+		ip6 saddr @p_mgmt_hosts_v6 tcp dport 22 counter accept comment "mgmt-ssh 6f1c2a9e0b7d4e11"
+		ip saddr @p_zabbix_servers_v4 tcp dport 10050 counter accept comment "zabbix-agent 90b4e2d15c3a7f08"
+		ip saddr 192.0.2.66 counter drop comment "emergency-block e1d2c3b4a5968778"
+	}
+
+	chain platform_out {
+		ip daddr @p_zabbix_servers_v4 tcp dport 10051 counter accept comment "zabbix-active 4c8d0f1e2a6b9357"
+	}
+
+	chain tenant_in {
+		ip saddr @t_rc_nfs_servers_v4 tcp dport 2049 counter accept comment "nfs-tcp b2e5a8c1f0d34967"
+		ip saddr @t_rc_nfs_servers_v4 udp dport 2049 counter accept comment "nfs-udp b2e5a8c1f0d34968"
+	}
+
+	chain tenant_out {
+	}
+
+	chain team_in {
+		ip saddr @m_load_balancers_v4 tcp dport 8443 counter accept comment "app-https-lb 0d9e3b7a61c24f85"
+		udp dport 60000-61000 counter accept comment "mosh 5a4b3c2d1e0f9a8b"
+		ip6 saddr 2001:db8:46::/48 icmpv6 type echo-request counter accept comment "ping6 7e21c4f9a0b3d6e8"
+		tcp dport 23 limit rate 5/minute burst 5 packets log prefix "SURMA-TEAM-3b6f8d2e1c0a9475 " comment "telnet 3b6f8d2e1c0a9475"
+		tcp dport 23 counter drop comment "telnet 3b6f8d2e1c0a9475"
+	}
+
+	chain team_out {
+		ip daddr 198.51.100.0/24 sctp sport 1024-65535 sctp dport 25 counter reject comment "sctp-reject c5a1e9d7b3f20864"
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state invalid drop
+		iif "lo" accept
+		ct state established ip saddr 10.46.10.5 tcp sport 9443 accept
+		ct state established ip saddr 10.46.10.5 tcp sport 9444 accept
+		ct state established ip saddr 10.46.10.6 tcp sport 9443 accept
+		ct state established ip saddr 10.46.10.6 tcp sport 9444 accept
+		ct state established ip6 saddr 2001:db8:46:10::5 tcp sport 9443 accept
+		ct state established ip6 saddr 2001:db8:46:10::5 tcp sport 9444 accept
+		icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+		icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } ip6 saddr fe80::/10 accept
+		meta nfproto ipv4 udp sport 67 udp dport 68 accept
+		ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
+		jump platform_in
+		ct state established,related accept
+		jump tenant_in
+		jump team_in
+		icmp type { destination-unreachable, echo-request, time-exceeded, parameter-problem } accept
+		icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request } accept
+		limit rate 5/minute burst 5 packets log prefix "SURMA-DENIED " drop
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oif "lo" accept
+		meta skuid 64999 ip daddr 10.46.10.5 tcp dport 9443 accept
+		meta skuid 64999 ip daddr 10.46.10.5 tcp dport 9444 accept
+		meta skuid 64999 ip daddr 10.46.10.6 tcp dport 9443 accept
+		meta skuid 64999 ip daddr 10.46.10.6 tcp dport 9444 accept
+		meta skuid 64999 ip6 daddr 2001:db8:46:10::5 tcp dport 9443 accept
+		meta skuid 64999 ip6 daddr 2001:db8:46:10::5 tcp dport 9444 accept
+		jump platform_out
+		ct state established,related accept
+		jump tenant_out
+		jump team_out
+	}
+}
