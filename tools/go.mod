@@ -1,6 +1,6 @@
 module github.com/einot/surma/tools
 
-go 1.27.1
+go 1.27.5
 
 tool (
 	github.com/bufbuild/buf/cmd/buf
