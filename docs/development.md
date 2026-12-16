@@ -205,7 +205,7 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull
-request, in two jobs:
+request, in three jobs:
 
 - **Go:** module checksums and tidiness (both modules), formatting, vet, tests
   with the race detector (including the ruleset test vectors), 60 seconds of
@@ -218,11 +218,18 @@ request, in two jobs:
   `windows-link`, which are only in `Cargo.lock` for other platforms. Before
   adding a build that compiles them (another target, Miri, or
   `--cfg=rustix_use_libc`), extend that check (spec §49).
+- **nftables (Tier 2):** on `ubuntu-24.04`, installs the pinned Rust
+  toolchain and the `nftables`, `libnftables1` and `libnftnl11` versions of
+  "The virtual machine" above, then checks the preconditions of "What the
+  tests need from the host": `net.core.rmem_default` is 212992, `nf_tables`
+  and `nf_log_syslog` are loaded (`sudo modprobe`), and the interfaces of a
+  new network namespace are printed (the tests themselves refuse to run if
+  there is more than `lo`). It builds the tests, then runs them with the
+  command of "Run the tests" (`sudo unshare -n` and `setpriv`,
+  `--include-ignored`, without `CARGO_TARGET_DIR`), so no test is skipped.
 
-The Tier 2 tests do not run in CI yet. The user has approved adding their job
-(ADR 0002, D4). It will use the command above, with the `nftables`,
-`libnftables1` and `libnftnl11` versions above installed from the Ubuntu
-archive.
+The Tier 2 job is the one the user approved in ADR 0002, D4; the session
+added it on 2026-12-15.
 
 Supply-chain rules for the workflow:
 
@@ -232,6 +239,15 @@ Supply-chain rules for the workflow:
   action.
 - `cargo-deny` is the released binary at a fixed version, checked against a
   SHA-256 recorded in the workflow.
+- The one exception to checksum pinning is the `nft` test oracle of the
+  Tier 2 job: three Ubuntu packages (`nftables`, `libnftables1`,
+  `libnftnl11`) at exact versions, verified only by apt's archive
+  signatures, with no committed checksum, and with their own dependencies
+  taken from the runner's archive (the user's decision, ADR 0002 D3).
+- The Tier 2 job uses `sudo`. Its network namespace and `CAP_NET_ADMIN`
+  give fidelity to how the Firewall Helper runs, not confinement: the
+  runner's user keeps passwordless sudo, so no job may be given a secret or
+  a write permission.
 - No caches, no secrets, no default permissions, and checkout does not keep
   credentials.
 

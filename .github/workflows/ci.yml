@@ -5,7 +5,10 @@
 # - Toolchains come from pinned versions verified by checksum: Go via
 #   GOTOOLCHAIN and the Go checksum database, Rust via rust-toolchain.toml.
 # - Tools are pinned in tools/go.mod, or downloaded at a fixed version and
-#   checked against a SHA-256 recorded here.
+#   checked against a SHA-256 recorded here. The one exception is the
+#   nftables (Tier 2) job's test oracle: three Ubuntu packages at exact
+#   versions, verified only by apt's archive signatures, with their own
+#   dependencies taken from the archive (decided by the user, ADR 0002 D3).
 # - No caches: a shared cache is a way to inject tampered build inputs.
 # - Least privilege: no permissions by default, read-only checkout, no
 #   persisted credentials, and no secrets.
@@ -124,3 +127,53 @@ jobs:
       # Advisories (RustSec), licenses, duplicate versions and sources.
       - name: Dependency policy
         run: '"$RUNNER_TEMP/cargo-deny" --locked check'
+
+  # Tier 2: surma-nlsock against the runner's kernel (ADR 0002 section 10,
+  # D2-D4; docs/development.md, Tier 2 tests). The tests run in a private
+  # network namespace as the runner's own user with CAP_NET_ADMIN, which is
+  # close to how the Firewall Helper runs. That is fidelity, not confinement:
+  # the runner's user keeps its passwordless sudo, so this job, like the
+  # others, must never be given a secret or a write permission.
+  nftables:
+    name: nftables (Tier 2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install
+          test "$(rustc --version | cut -d' ' -f2)" = "1.98.1"
+
+      # nft is the test oracle only (ADR 0002, D3). apt verifies the archive
+      # signatures; the versions are exact.
+      - name: Install nft
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends --allow-downgrades \
+            nftables=1.0.9-1ubuntu0.2 libnftables1=1.0.9-1ubuntu0.2 libnftnl11=1.2.6-2build1
+
+      - name: Preconditions
+        run: |
+          test "$(sysctl -n net.core.rmem_default)" = 212992
+          sudo modprobe -a nf_tables nf_log_syslog
+          sudo unshare -n cat /proc/self/net/dev
+
+      # The test namespace has no network, so build first.
+      - name: Build
+        run: cargo test --locked --no-run -p surma-nlsock
+
+      - name: Tier 2 tests
+        run: |
+          sudo unshare -n -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            --inh-caps=+net_admin --ambient-caps=+net_admin -- \
+            env "PATH=$PATH" "HOME=$HOME" \
+            cargo test --locked --offline -p surma-nlsock -- --include-ignored

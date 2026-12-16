@@ -365,8 +365,8 @@ socket) is classified as refused and leaves the table unchanged; the probe
 passes on the CI kernel; deletion or alteration by `nft` (including a
 dormant table and a changed policy) is detected and restored; the failsafe
 sequences of §44. A refused probe is a Tier 1 test with the fake kernel. These tests are `#[ignore]`d so that `cargo test`
-skips them, and a CI job (not written yet) and the developer's virtual
-machine run them with `--include-ignored` as N1 says
+skips them, and the CI job `nftables (Tier 2)` (D4) and the developer's
+virtual machine run them with `--include-ignored` as N1 says
 (`docs/development.md`, Tier 2 tests).
 
 Added to Tier 2 on 2026-12-13 (revision N6), from the security audits:
@@ -528,6 +528,13 @@ it.
 the session may edit `.github/workflows/ci.yml` once, to add the Tier 2
 job, after the new limits (T3) are implemented. `senior-security-auditor`
 audits the change before it merges. The permission covers nothing else.
+*Done on 2026-12-15:* the session added the job, and
+`senior-security-auditor` audited it with four low findings: the first run
+on a GitHub runner is still to be checked; the oracle is pinned by version
+only (D3), now stated as an exception in the workflow, `CLAUDE.md` and
+`docs/development.md`; `sudo` stays available to the tests, which is
+fidelity, not confinement (the user kept the command of D2 as changed by
+N1); and the documents were out of date, corrected on 2026-12-16.
 
 ## Revisions after review (2026-12-13)
 
