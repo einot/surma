@@ -28,7 +28,10 @@
   and on a baseline kernel (V1 a); `protected` becomes 0 after 10 s
   of inconclusive reads (V2 a); and a helper with a target re-applies
   only on evidence of a difference, never after inconclusive reads alone
-  (V2 b). V1 (b), a minimum of memory for a host, is still open.
+  (V2 b). V1 (b), a minimum of memory for a host, is still open. Revised
+  on 2026-12-16 after the first run on a GitHub runner, as the user
+  approved that day: the Tier 2 job sets `net.core.rmem_default` instead
+  of only checking it (T5, with notes in D2 and D4).
 - Date: 2026-12-13
 - Scope: Milestone 1a, implementation step 3 of
   `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed
@@ -510,6 +513,18 @@ namespace with `sudo unshare -n` and runs the tests as a non-root user with
 only an ambient `CAP_NET_ADMIN`, instead of `unshare -Urn`. The AppArmor
 sysctl is therefore no longer needed.
 
+*Added on 2026-12-16, under the user's approval of that day to settle the
+first runner run (D4):* the job also runs `sudo sysctl -w
+net.core.rmem_default=212992` before the tests (T5). Like `sudo modprobe`,
+it puts the runner's host into the state the tests need, and it is fidelity,
+not confinement: production hosts keep whatever value they have, because the
+helper's event socket takes the host's default, and the job's user keeps its
+passwordless `sudo` whether or not the job uses it. The value is one for the
+whole host, so it cannot be set inside the test namespace instead (T5). The
+job's uses of `sudo` are now: the package of D3, this sysctl, the modules,
+and `unshare -n` (twice: once to print the interfaces of a new namespace,
+once for the tests).
+
 **D3. `nft` in CI as a test oracle.** *Accepted by the user on
 2026-12-13:* CI may install the Ubuntu `nftables` package at an exact
 version, for tests only, on the condition that the user is told the
@@ -535,6 +550,13 @@ only (D3), now stated as an exception in the workflow, `CLAUDE.md` and
 `docs/development.md`; `sudo` stays available to the tests, which is
 fidelity, not confinement (the user kept the command of D2 as changed by
 N1); and the documents were out of date, corrected on 2026-12-16.
+*First run on a GitHub runner, 2026-12-16:* the job stopped at the first
+line of its preconditions, the check that `net.core.rmem_default` is
+212992, before any test ran. The log showed only the exit status, so the
+runner's value is not known. The user approved the same day that the
+architect settle it and that the session edit the workflow: the job now
+prints the kernel version and the value, sets the value and checks it again
+(T5). Whether the runner meets the other preconditions is still to be seen.
 
 ## Revisions after review (2026-12-13)
 
@@ -944,6 +966,67 @@ user; the rest are decided here and open to review.
   `net.core.rmem_default` for the overflow test. In the virtual machine no
   module had to be loaded by hand. Each missing precondition makes tests
   fail, never pass.
+
+  *Revised on 2026-12-16, after the first run on a GitHub runner (D4).*
+  The overflow test needs `net.core.rmem_default` at 212992, the value of
+  the virtual machine, because neither the helper's event socket
+  (`NetlinkSocket::events`) nor the test's second event socket sets
+  `SO_RCVBUF`: both get the default. The kernel sources (Sources, revision
+  T5) settle where that value lives:
+  - It is one global variable, `sysctl_rmem_default` in
+    `net/core/sock.c`, which `sock_init_data_uid()` copies into every new
+    socket's `sk_rcvbuf`; netlink sockets are made with `sock_init_data()`
+    and overflow against `sk_rcvbuf`. It has no copy per network namespace
+    in v6.8, v6.11 or the current mainline.
+  - In v6.8 and v6.10 the sysctl is registered for the initial namespace
+    only (`net_core_table`), so it does not exist under `/proc/sys` inside
+    a new namespace. From v6.11 (commit 19249c0724f2, "net: make
+    net.core.{r,w}mem_{default,max} namespaced") it is listed in every
+    namespace, but still points at the same global, and outside the initial
+    namespace it is read-only.
+  - So a namespace made by `unshare -n` gets neither the compiled-in
+    default nor a copy: its sockets read the one host value, whatever it is
+    when they are created.
+
+  Decision: the CI job prints the kernel version and the host's value, sets
+  the value with `sudo sysctl -w net.core.rmem_default=212992` in the
+  initial namespace, and reads it back with `test`, failing if it is not
+  212992. That is the documents' rule, "fix the host", done by the job
+  itself; a host whose value cannot be set, or does not stay set, still
+  fails the step. The overflow test's own precondition, an `ENOBUFS` on the
+  second socket, still guards against a buffer that does not overflow for
+  any other reason, so the test fails rather than passes without proving
+  anything. The value is printed before it is changed, so that the runner's
+  own default is in every log.
+
+  Rejected:
+  - *Check only, as before.* It fails on every runner whose value differs
+    and says nothing about why.
+  - *Check or set inside the test namespace* (`sudo unshare -n sysctl ...`).
+    It reads the same global as the initial namespace, so it adds nothing;
+    on Linux 6.8 and 6.10 the file does not exist there, so it would fail in
+    the virtual machine; and from 6.11 a write there is refused.
+  - *Set `SO_RCVBUF` on the sockets* (in the helper or in the test). In the
+    helper it changes production behaviour to suit a test; in the test only
+    the second socket could be sized, and the backend's socket, whose
+    overflow is what the test is about, would still take the host's value.
+  - *Size the load from the buffer the kernel gave* (read `SO_RCVBUF` and
+    load as many chains as it takes). It would make the test independent of
+    the host, but it is a test change, larger than this fix, and it is still
+    open as a later improvement.
+
+  Assumptions (not fixed by the spec, the user or an earlier decision):
+  - 212992 is the value to set because it is the one the virtual machine
+    has (Linux 6.8, arm64) and the one the test was written and passed
+    under there. How far above it the 5,000 chains still overflow a socket
+    was not measured.
+  - The runner's value differs from 212992. That is inferred from the
+    failure; the log does not show it. The kernel computes its default from
+    the size of its socket buffer structures (`include/net/sock.h`), so a
+    kernel built differently can start with another value; whether
+    Ubuntu's Azure kernel does is not known.
+  - Changing the value on a disposable runner affects only sockets created
+    after it, and no other step of the job depends on it.
 - **T6. `cargo-deny` and the three lock-only crates.** Its `targets` are
   the two targets Surma ships, so it checks what is shipped and skips
   `errno`, `windows-sys` and `windows-link`. `errno` would be compiled only
@@ -2432,6 +2515,49 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   passes validation, without looking at the table. For v5.15 also:
   `nf_tables_fill_gen_info` reports it as `NFTA_GEN_ID`, and
   `nf_tables_abort` does not change it.
+- Revision T5 of 2026-12-16 (read that day, through summarizing fetches
+  that quoted short excerpts, not the full text). Linux v6.8
+  `net/core/sysctl_net_core.c`
+  (https://raw.githubusercontent.com/torvalds/linux/v6.8/net/core/sysctl_net_core.c):
+  `rmem_default` is in `net_core_table` with `.data =
+  &sysctl_rmem_default`; `sysctl_core_init` registers that table with
+  `register_net_sysctl(&init_net, "net/core", net_core_table)` only;
+  `netns_core_table`, registered for every namespace by
+  `sysctl_core_net_init`, holds `rps_default_mask`, `somaxconn`,
+  `optmem_max` and `txrehash`. Linux v6.10, the same file
+  (https://raw.githubusercontent.com/torvalds/linux/v6.10/net/core/sysctl_net_core.c):
+  the same placement. Linux v6.11, the same file
+  (https://raw.githubusercontent.com/torvalds/linux/v6.11/net/core/sysctl_net_core.c):
+  `rmem_default` is in `netns_core_table`, still with `.data =
+  &sysctl_rmem_default`, under the comment "sysctl_core_net_init() will set
+  the values after this to readonly in network namespaces"; for a namespace
+  other than `init_net` the loop that moves `.data` to the namespace stops
+  at `&sysctl_wmem_max`, and the entries from there on get `mode &=
+  ~0222`. The current mainline file
+  (https://raw.githubusercontent.com/torvalds/linux/master/net/core/sysctl_net_core.c):
+  the same, with `.data = &sysctl_rmem_default`. The commit:
+  https://github.com/torvalds/linux/commit/19249c0724f2 ("The following
+  sysctl are global and can't be read from a netns ... Make the following
+  sysctl parameters available readonly from within a network namespace").
+  Linux v6.8 `net/core/sock.c`
+  (https://raw.githubusercontent.com/torvalds/linux/v6.8/net/core/sock.c):
+  `__u32 sysctl_rmem_default __read_mostly = SK_RMEM_MAX;` and, in
+  `sock_init_data_uid`, `sk->sk_rcvbuf = READ_ONCE(sysctl_rmem_default);`;
+  the current mainline `net/core/sock.c` the same line, with the
+  initializer `SK_RMEM_DEFAULT`, which the mainline `include/net/sock.h`
+  (https://raw.githubusercontent.com/torvalds/linux/master/include/net/sock.h)
+  defines as `_SK_MEM_OVERHEAD * _SK_MEM_PACKETS`, under a comment that the
+  `struct sk_buff` overhead "is non-constant across platforms". Linux v6.8
+  `net/netlink/af_netlink.c` (URL above, at v6.8): `__netlink_create`
+  calls `sock_init_data(sock, sk)`; `netlink_broadcast_deliver` delivers
+  only while `atomic_read(&sk->sk_rmem_alloc) <= sk->sk_rcvbuf`;
+  `netlink_overrun` sets `sk_err` to `ENOBUFS` unless the socket asked for
+  `NETLINK_NO_ENOBUFS`. The runner image's own settings,
+  https://raw.githubusercontent.com/actions/runner-images/main/images/ubuntu/scripts/build/configure-environment.sh:
+  its sysctl file sets `vm.max_map_count` (Ubuntu 22 only),
+  `fs.inotify.max_user_watches`, `fs.inotify.max_user_instances` and
+  `vm.mmap_rnd_bits`, and nothing under `net.core`; I did not search the
+  rest of the image's scripts.
 - Ubuntu's restriction of unprivileged user namespaces, secondhand:
   https://github.com/actions/runner-images/issues/10443 and
   https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007
@@ -2451,7 +2577,12 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
 - The nft datatype numbers for `icmp_type`/`icmpv6_type` set keys and the
   128-byte comment limit of `nft` (libnftnl `NFTNL_UDATA_COMMENT_MAXLEN`).
 - That GitHub's `ubuntu-24.04` runner meets the preconditions of T5 and
-  has `setpriv` (N1, option b; the Ubuntu 24.04 cloud image has it).
+  has `setpriv` (N1, option b; the Ubuntu 24.04 cloud image has it). Its
+  first run (D4) stopped at `net.core.rmem_default`; its value there, its
+  kernel version, and whether and why the value differs are not known yet
+  (T5).
+- That 5,000 chains overflow a receive buffer of 212992 bytes on every
+  kernel CI may use; it was seen only in the virtual machine (T5).
 - The source of `nft` 1.0.9's listing of a `limit` (T1): neither
   netfilter.org nor the Debian source site served it. The evidence is the
   listing it printed.

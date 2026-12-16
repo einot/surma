@@ -198,9 +198,23 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
   uses `log`, which needs a log backend. In the virtual machine the kernel
   loaded all of them itself. If one is missing, the probe is refused and most
   tests fail.
-- **The default `net.core.rmem_default`** (212992). The event overflow test
-  has to fill a socket's receive buffer. With a much larger default it fails
-  at its own precondition, "the event socket overflowed".
+- **`net.core.rmem_default` at 212992**, the kernel's default in the
+  virtual machine. The event overflow test has to fill a socket's receive
+  buffer, and neither the helper nor the tests set one, so every socket gets
+  this value. With a much larger value the test fails at its own
+  precondition, "the event socket overflowed". The value is one for the
+  whole host: a new network namespace has no copy of its own, so `sysctl`
+  inside the test namespace cannot change it (from Linux 6.11 it can read
+  it there; on 6.8 it cannot even do that). Check it, and set it on the
+  host if it differs:
+
+  ```bash
+  sysctl net.core.rmem_default
+  sudo sysctl -w net.core.rmem_default=212992
+  ```
+
+  The kernel computes its default from the size of its own socket buffer
+  structures, so a kernel built differently can start with another value.
 
 ## Continuous integration
 
@@ -221,15 +235,20 @@ request, in three jobs:
 - **nftables (Tier 2):** on `ubuntu-24.04`, installs the pinned Rust
   toolchain and the `nftables`, `libnftables1` and `libnftnl11` versions of
   "The virtual machine" above, then checks the preconditions of "What the
-  tests need from the host": `net.core.rmem_default` is 212992, `nf_tables`
-  and `nf_log_syslog` are loaded (`sudo modprobe`), and the interfaces of a
-  new network namespace are printed (the tests themselves refuse to run if
-  there is more than `lo`). It builds the tests, then runs them with the
+  tests need from the host": it prints the kernel version and the runner's
+  `net.core.rmem_default`, sets that to 212992 (`sudo sysctl -w`) and reads
+  it back, failing if it is not 212992; it loads `nf_tables` and
+  `nf_log_syslog` (`sudo modprobe`); and it prints the interfaces of a new
+  network namespace (the tests themselves refuse to run if there is more
+  than `lo`). It builds the tests, then runs them with the
   command of "Run the tests" (`sudo unshare -n` and `setpriv`,
   `--include-ignored`, without `CARGO_TARGET_DIR`), so no test is skipped.
 
 The Tier 2 job is the one the user approved in ADR 0002, D4; the session
-added it on 2026-12-15.
+added it on 2026-12-15. Its first run on a GitHub runner, on 2026-12-16,
+stopped at the `net.core.rmem_default` check before any test ran, without
+showing the runner's value; since then the job prints the value and sets it
+(ADR 0002, T5).
 
 Supply-chain rules for the workflow:
 
@@ -244,7 +263,9 @@ Supply-chain rules for the workflow:
   `libnftnl11`) at exact versions, verified only by apt's archive
   signatures, with no committed checksum, and with their own dependencies
   taken from the runner's archive (the user's decision, ADR 0002 D3).
-- The Tier 2 job uses `sudo`. Its network namespace and `CAP_NET_ADMIN`
+- The Tier 2 job uses `sudo` to install the oracle, to set
+  `net.core.rmem_default`, to load the modules and to create the test
+  namespace (ADR 0002, D2). Its network namespace and `CAP_NET_ADMIN`
   give fidelity to how the Firewall Helper runs, not confinement: the
   runner's user keeps passwordless sudo, so no job may be given a secret or
   a write permission.
