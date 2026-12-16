@@ -425,8 +425,12 @@ type AgentStatus struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	ActiveGeneration uint64                 `protobuf:"varint,1,opt,name=active_generation,json=activeGeneration,proto3" json:"active_generation,omitempty"`
 	TableState       TableState             `protobuf:"varint,2,opt,name=table_state,json=tableState,proto3,enum=surma.agent.v1.TableState" json:"table_state,omitempty"`
-	// False after the agent reported that nothing could be restored at startup
-	// and no ruleset has been committed since.
+	// The helper's protected status (spec §19 Status). It describes the table
+	// now, not the process's history: true while the helper's current view
+	// (spec §42) shows table inet surma present, with the current schema and
+	// table flags 0; false while the table is absent, schema-outdated or
+	// dormant, and once reads of it have stayed inconclusive for 10 seconds
+	// (spec §42, Inconclusive reads).
 	HostProtected   bool            `protobuf:"varint,3,opt,name=host_protected,json=hostProtected,proto3" json:"host_protected,omitempty"`
 	EnforcementMode EnforcementMode `protobuf:"varint,4,opt,name=enforcement_mode,json=enforcementMode,proto3,enum=surma.agent.v1.EnforcementMode" json:"enforcement_mode,omitempty"`
 	FailsafeActive  bool            `protobuf:"varint,5,opt,name=failsafe_active,json=failsafeActive,proto3" json:"failsafe_active,omitempty"`
