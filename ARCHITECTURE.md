@@ -559,8 +559,17 @@ hosts that are still in audit mode.
 
 The mode is part of the signed ruleset header (Section 9.3), so
 the agent cannot change it. A host in AUDIT is effectively
-accept-all with logging; a compromised controller could achieve
-the same with an accept-all rule, so the mode adds no capability.
+accept-all with logging, except in the failsafe; a compromised
+controller could achieve the same with an accept-all rule, so the
+mode adds no capability.
+
+The failsafe (Section 8.5) overrides AUDIT: its default deny is
+always built as in ENFORCE and drops. AUDIT therefore does not
+protect against a lock-out while the failsafe is active. On a
+host in AUDIT, the failsafe policy (allow_ssh_from, Section 25.3)
+must cover the real management path, and the trade of
+availability for containment described in Section 8.5 applies to
+AUDIT hosts too.
 
 ## 5. Object Model
 
@@ -1062,11 +1071,18 @@ Properties:
 
     2. STARTUP (every start)
        Before connecting, the agent asks the helper for its
-       status. If table inet surma is missing (the host
-       rebooted) or was built by an older helper version, the
-       agent sends the saved ruleset from
-       /var/lib/surma/ruleset.bin, and the helper verifies and
-       applies it.
+       status and then sends the saved ruleset from
+       /var/lib/surma/ruleset.bin, if there is one; the helper
+       verifies it as it would any ruleset. If table inet surma
+       is missing (the host rebooted) or was built by an older
+       helper version, this restores it. If the table survived
+       a service restart, the helper accepts only the ruleset
+       its marker records, with the same generation and
+       digest, and replaces the table with it unchanged; from
+       then on it holds the ruleset in memory again, so it can
+       restore the table after another tool deletes it and
+       leave the failsafe (spec §19, §42). If that ruleset is
+       rejected, the table stays as it is.
        The helper tells systemd the service is ready only once
        the host is protected: the table was already present,
        the restore committed, or the agent reported that there
@@ -1081,7 +1097,14 @@ Properties:
        Agent sends AgentStatus with the active generation, the
        record format version and the supported feature bits.
        If the controller's desired generation is higher, it
-       streams a ruleset.
+       streams a ruleset. The active generation is 0 while the
+       helper holds no committed ruleset, for example after a
+       service restart whose reload was refused, so the
+       controller then streams its ruleset too; committing it
+       also ends a failsafe that survived the restart. What
+       the controller does with the outcome (attribution,
+       resend limits, recompile, alert, recovery) is specified
+       in docs/controller-recovery-design.md.
 
     4. APPLY
        Agent receives a PolicySnapshot: the canonical ruleset
@@ -1111,8 +1134,13 @@ Properties:
        table inet surma has been deleted or changed, for
        example by a restart of the distribution's
        nftables.service (which flushes the whole ruleset), the
-       helper re-applies its committed ruleset from memory at
-       once, without waiting for the controller.
+       helper re-applies from memory, at once and without
+       waiting for the controller, the table its last batch
+       built: the committed ruleset, or the failsafe table
+       while the failsafe is active (spec §42). After a service
+       restart it re-applies nothing until the reload, a
+       commit or a FAILSAFE_ENTER has given it that target;
+       until then it only detects and reports the change.
        The agent polls the helper's status every 30 seconds
        and reports drift, restores and base chains of other
        tables on Surma's hooks to the controller.
@@ -1154,11 +1182,15 @@ Properties:
     - Optional: after failsafe_timeout without controller
       contact (default 0 = disabled), the agent asks the
       helper to enter the failsafe (FAILSAFE_ENTER, spec §19).
-      The helper replaces the layer chains in table inet surma
-      with a minimal policy:
-        * preamble and self-preservation (unchanged)
+      The helper rebuilds table inet surma in one atomic
+      batch (spec §42), with the layer chains replaced by a
+      minimal policy:
+        * preamble and self-preservation, rebuilt identically
+          (as the current helper version's if an older one
+          built the table)
         * allow SSH from the management network
-        * default deny (unchanged)
+        * default deny, always built as in ENFORCE: in AUDIT
+          mode too, it drops instead of logging and accepting
       When the controller is reachable again, the helper
       re-applies the committed ruleset (FAILSAFE_LEAVE).
 
@@ -1723,7 +1755,7 @@ genomics-pipeline), generation 42, ENFORCE mode:
         # Marker (spec §42). Nothing jumps to this chain.
         # ========================================================
         chain surma_meta {
-            counter comment "gen=42 schema=1 mode=enforce failsafe=0 digest=3f9a41c0"
+            counter comment "gen=42 schema=1 mode=enforce failsafe=0 digest=3f9a41c07b2e5d18c4a96f0e2d7b8153a6c9e04f1b2d3e5a7c8f9061d2e4b3a5"
         }
 
         # ========================================================
@@ -3659,8 +3691,9 @@ without the per-host default deny (Section 15.2).
     [failsafe]
     allow_ssh_from = 10.46.10.0/24, 2001:db8:46:10::/64
 
-When triggered, the helper replaces the layer chains in table
-inet surma with:
+When triggered, the helper rebuilds table inet surma in one
+atomic batch (spec §42, Failsafe batch), with these layer
+chains:
 
     chain platform_in {
         tcp dport 22 ip saddr 10.46.10.0/24 accept
@@ -3669,8 +3702,10 @@ inet surma with:
     chain tenant_in { }
     chain team_in { }
 
-The preamble, self-preservation rule and default deny stay as they
-are. No other table is touched.
+The preamble and self-preservation rule are rebuilt identically,
+or as the current helper version's if an older one built the
+table. The default deny is always built as in ENFORCE, also on a
+host in AUDIT mode. No other table is touched.
 
 
 ## 26. Future / Optional Features
