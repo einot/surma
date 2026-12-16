@@ -73,7 +73,8 @@
                             capabilities) and Firewall Helper
                             (CAP_NET_ADMIN only).
     Agent service           Type=notify: ready only once the
-                            host is protected. Watchdog.
+                            host's starting state is settled
+                            (spec §4). Watchdog.
                             Never stops restarting.
     Connection model        Agents initiate the connection;
                             the controller streams updates
@@ -199,8 +200,8 @@ spec overlap, the spec governs the agent implementation.
        exempt (Sections 4.2, 8.3).
     4. Audit mode for newly enrolled hosts (Section 4.4).
     5. The agent's systemd unit reports ready only once the
-       host is protected (Type=notify), has a watchdog, and
-       never stops restarting (spec §4).
+       host's starting state is settled (Type=notify), has a
+       watchdog, and never stops restarting (spec §4).
     6. The helper restores its table from memory once it knows
        that another tool deleted or changed it, without the
        controller (Sections 8.4, 13.4; spec §42).
@@ -996,8 +997,8 @@ Landlock and systemd requirements.
       replaces table inet surma.
     - Build the fixed preamble, self-preservation rules and
       default deny (Sections 4.2, 8.3).
-    - Tell systemd the service is ready only once the host is
-      protected (spec §4).
+    - Tell systemd the service is ready only once the host's
+      starting state is settled (spec §4).
     - Watch nftables change events and restore its table from
       memory once it knows that another tool deleted or
       changed it (spec §42).
@@ -1094,11 +1095,12 @@ Properties:
        leave the failsafe (spec §19, §42). If that ruleset is
        rejected, the table stays as it is.
        The helper tells systemd the service is ready only once
-       the host is protected: the table was already present,
-       the restore committed, or the agent reported that there
-       is nothing to restore. The unit is ordered before
-       network-pre.target, so network configuration waits for
-       this, for at most 30 seconds (spec §4).
+       the host's starting state is settled: the table was
+       already present, the restore committed, or the agent
+       reported that there is nothing to restore. The unit is
+       ordered before network-pre.target, so network
+       configuration waits for this, for at most 30 seconds
+       (spec §4).
 
     3. CONNECT
        Agent opens the mTLS gRPC stream (the agent is the TCP
@@ -1350,7 +1352,7 @@ added later if measurements justify it.
     AgentStatus (agent → controller):
         active_generation   uint64
         table_state         PRESENT | ABSENT | SCHEMA_OUTDATED
-        protected           bool
+        host_protected      bool
         enforcement_mode    ENFORCE | AUDIT
         failsafe_active     bool
         restore_count       uint32

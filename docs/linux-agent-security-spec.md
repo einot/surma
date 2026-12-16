@@ -194,11 +194,11 @@ WantedBy=sysinit.target
 
 `Type=notify` makes systemd wait for an explicit readiness message instead of treating the service as started as soon as the process exists. With `Type=simple`, `Before=network-pre.target` would only guarantee that the process had been started before networking, not that any rule was in place.
 
-The Firewall Helper is the service's main process: the bootstrap process continues as the helper after `fork()` (§51). It SHALL send `READY=1` only when the host is protected, that is, when one of these is true:
+The Firewall Helper is the service's main process: the bootstrap process continues as the helper after `fork()` (§51). It SHALL send `READY=1` only when the host's starting state is settled, that is, when one of these is true:
 
 1. At startup, `table inet surma` already exists, its marker matches this helper's schema version (§42), and its table flags are 0 (a dormant table enforces nothing). This is the normal case after a service restart: the rules survived in the kernel.
 2. The first `SYNC_COMMIT` succeeded. At boot, this is the restore of the saved ruleset (§42).
-3. The Network Agent sent `STARTUP_COMPLETE` because nothing can be restored: the host has not enrolled yet, or the saved ruleset is missing or failed validation. The helper then reports the host as unprotected in `GET_STATUS`, and the agent reports it to the controller.
+3. The Network Agent sent `STARTUP_COMPLETE` because nothing can be restored: the host has not enrolled yet, or the saved ruleset is missing or failed validation. `protected` is then 0 in `GET_STATUS`, because the table is absent or its schema is outdated (§19 Status), and the agent reports this to the controller.
 
 The helper reports readiness, not the Network Agent, because the helper is the process that commits and observes the kernel ruleset. `NotifyAccess=main` means the Network Agent cannot send systemd any notification at all (`READY=1`, `WATCHDOG=1`, `MAINPID=`). The bootstrap also removes `NOTIFY_SOCKET` and `WATCHDOG_USEC` from the Network Agent's environment (§9).
 
@@ -993,7 +993,7 @@ The failsafe table is the exception: its default deny is always built as in ENFO
 
 ### Startup and failsafe
 
-`STARTUP_COMPLETE` (reason `NO_RULESET` or `RULESET_INVALID`) is accepted once, before the first commit, and only while the table is absent or its schema is outdated. The helper then reports readiness (§4) and marks the host unprotected in `GET_STATUS`.
+`STARTUP_COMPLETE` (reason `NO_RULESET` or `RULESET_INVALID`) is accepted once, before the first commit, and only while the table is absent or its schema is outdated. The helper then reports readiness (§4); `protected` is 0 in `GET_STATUS`, because the table is absent or its schema is outdated (Status, below).
 
 Exactly: in IDLE (§23), `STARTUP_COMPLETE` is allowed only if no `STARTUP_COMPLETE` has been accepted yet, this helper process has committed no ruleset, and the helper's current view of the table (§42) is absent or schema-outdated; otherwise it is rejected with `BAD_STATE`. A `STARTUP_COMPLETE` rejected for any reason does not count as the one accepted.
 
@@ -3193,7 +3193,7 @@ The implementation is considered security-architecture compliant only if all of 
 
 [ ] After a reboot, the saved ruleset is applied before the network comes up.
 
-[ ] The unit reports ready only after the host is protected, or after the agent reported that nothing can be restored.
+[ ] The unit reports ready only once the host's starting state is settled (§4): the table was present at startup with the current schema and table flags 0, the first `SYNC_COMMIT` succeeded, or the agent reported that nothing can be restored.
 
 [ ] The helper rejects rulesets with an invalid signature, another host's ID, an older generation, or unknown required features. The one accepted exception for an older generation is the window of §56: nothing committed yet by this helper process, and the table absent or its marker at generation 0.
 
