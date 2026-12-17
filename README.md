@@ -123,6 +123,16 @@ cargo test --locked
 cargo deny --locked check
 ```
 
+The Firewall Helper's parsers are also fuzzed with libFuzzer, from a
+separate workspace with its own pinned nightly toolchain, `agent/fuzz/`; see
+`docs/development.md`, "Fuzzing the Rust agent". In `agent/fuzz/`:
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo deny --locked check
+```
+
 After changing the ruleset format, regenerate the shared vectors (both
 implementations must then pass them), and fuzz the Go decoder:
 
@@ -138,10 +148,11 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every push to
 
 Every dependency, tool, code generator and toolchain is pinned to an exact
 version with committed checksums (`go.sum`, `tools/go.sum`,
-`agent/Cargo.lock`, `rust-toolchain.toml`). The standard library is
-preferred, and nothing is added or upgraded without an explicit decision by
-the project owner. CI actions are pinned to full commit SHAs, and
-dependency updates are reviewed, never merged automatically.
+`agent/Cargo.lock`, `rust-toolchain.toml`, and for the fuzz targets only,
+`agent/fuzz/Cargo.lock` and `agent/fuzz/rust-toolchain.toml`). The standard
+library is preferred, and nothing is added or upgraded without an explicit
+decision by the project owner. CI actions are pinned to full commit SHAs,
+and dependency updates are reviewed, never merged automatically.
 
 ## Development process
 

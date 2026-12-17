@@ -14,9 +14,15 @@ managers themselves.
 | buf, protoc-gen-go, protoc-gen-go-grpc | `tools/go.mod`, `tools/go.sum` | Go checksum database |
 | Rust toolchain | `rust-toolchain.toml` (`1.98.1`) | rustup, SHA-256 against the release manifest |
 | Rust dependencies | `agent/Cargo.toml` (`=x.y.z`), `agent/Cargo.lock` | Cargo, SHA-256 per crate |
+| Rust nightly, for fuzzing only | `agent/fuzz/rust-toolchain.toml` (`nightly-2026-12-01`) | rustup, SHA-256 against the release manifest |
+| Fuzzing dependencies | `agent/fuzz/Cargo.toml` (`=x.y.z`), `agent/fuzz/Cargo.lock` | Cargo, SHA-256 per crate; CI checks that every entry shared with `agent/Cargo.lock` is identical |
 
 The build tools live in a separate module (`tools/`), so that their
-dependencies never enter Surma's own binaries.
+dependencies never enter Surma's own binaries. For the same reason the fuzz
+targets live in a separate workspace (`agent/fuzz/`, ADR 0003): neither the
+nightly toolchain nor libFuzzer reaches the shipped agent. libFuzzer's C++
+sources are compiled by the system's C++ compiler, which is not pinned, like
+the linker that every Rust build already uses.
 
 Before adding or upgrading a dependency:
 
@@ -63,6 +69,156 @@ Fuzz the Go ruleset decoder:
 ```bash
 go test ./internal/ruleset -run '^$' -fuzz FuzzDecode -fuzztime 5m
 ```
+
+## Fuzzing the Rust agent
+
+The Firewall Helper's input parsers are fuzzed with libFuzzer (ADR 0003).
+The targets live in their own workspace, `agent/fuzz/`, with a pinned
+nightly toolchain (`agent/fuzz/rust-toolchain.toml`), lock file and
+cargo-deny policy (`agent/fuzz/deny.toml`); nothing in it is part of the
+shipped agent. There is no cargo-fuzz: the targets are built with plain
+`cargo`.
+
+| Target | Drives | `-max_len` |
+|---|---|---|
+| `ruleset_decode` | `surma_ruleset::decode` | 4096 |
+| `ruleset_verify` | `surma_ruleset::verify` and `verify_digest` | 4161 |
+| `ruleset_validator` | `surma_ruleset::Validator`, records in any order | 4096 |
+| `ipc_frame` | `surma_ipc::Machine::handle`, one message in a prepared state | 300 |
+| `ipc_session` | `surma_ipc::Machine::handle`, a sequence of messages | 8192 |
+
+Each target checks more than "does not crash". ADR 0003 lists the checks,
+which come from the spec; the input layouts are documented in
+`agent/fuzz/harness/src/`.
+
+Building libFuzzer needs a C++17 compiler: `g++` on Linux (Ubuntu package
+`g++`), the Xcode Command Line Tools on macOS (`xcode-select --install`).
+
+Run everything below in `agent/fuzz/`. `rustup toolchain install` installs
+the pinned nightly the first time. Set your machine's target triple:
+
+```bash
+export FUZZ_TRIPLE=aarch64-apple-darwin   # x86_64-unknown-linux-gnu on Linux
+```
+
+Build the targets, instrumented for libFuzzer and AddressSanitizer. The
+explicit `--target` keeps these flags off build scripts and proc macros. On
+Linux, add `-Cllvm-args=-sanitizer-coverage-stack-depth`, as CI does:
+
+```bash
+RUSTFLAGS='-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares -Cllvm-args=-simplifycfg-branch-fold-threshold=0 -Zsanitizer=address --cfg fuzzing -Cdebug-assertions=on -Coverflow-checks=on -Ccodegen-units=1' \
+  cargo build --locked --release --target "$FUZZ_TRIPLE" -p surma-fuzz --bins
+```
+
+Write the seed corpora and the committed regression inputs into a working
+directory. The seeds are generated from `testdata/ruleset/vectors.txt` and
+the worked examples of spec §24, so they never drift from them; the tool
+also checks that the session seeds produce the responses the spec gives.
+It refuses to overwrite `seeds/` or `regressions/`:
+
+```bash
+w="$PWD/target/fuzz-work"
+rm -rf "$w/seeds" "$w/regressions"
+cargo run --locked --release -p surma-fuzz-harness --bin surma-fuzz-corpus -- "$w"
+```
+
+Fuzz one target, here `ipc_session` for ten minutes, with its `-max_len`
+from the table. New inputs go to the first directory, `corpus/`, which you
+may keep between runs; crashes go to `artifacts/`:
+
+```bash
+t=ipc_session
+mkdir -p "$w/corpus/$t" "$w/artifacts/$t"
+"target/$FUZZ_TRIPLE/release/$t" -max_total_time=600 -max_len=8192 \
+  -timeout=10 -rss_limit_mb=2048 -artifact_prefix="$w/artifacts/$t/" \
+  "$w/corpus/$t" "$w/seeds/$t" "$w/regressions/$t"
+```
+
+Replay a single input, for example a crash, by passing the file instead of
+directories:
+
+```bash
+"target/$FUZZ_TRIPLE/release/$t" "$w/artifacts/$t/crash-<sha1>"
+```
+
+LeakSanitizer is not available on macOS, so leaks are detected only on
+Linux, which includes CI.
+
+### Regression inputs
+
+Every crashing input is kept as a regression input, committed with its fix,
+and replayed on every CI run. Regression inputs live in
+`agent/fuzz/regressions/<target>/<name>.hex`, where `<name>` is
+`[a-z0-9_-]+` (libFuzzer's `crash-<sha1>` fits). The file is hex text:
+whitespace is ignored, and a line whose first non-blank character is `#` is
+a comment, so a reviewer can read what the input is and why it is there.
+For a crash in CI, the job's last step prints the command that writes the
+file. For a local crash:
+
+```bash
+f="$w/artifacts/$t/crash-<sha1>"
+mkdir -p "regressions/$t"
+printf '%s\n' "$(od -An -v -tx1 "$f" | tr -d ' \n')" > "regressions/$t/<name>.hex"
+```
+
+Name it after what the input does. Check that the replay fails before the
+fix and passes after it:
+
+```bash
+rm -rf "$w/seeds" "$w/regressions"
+cargo run --locked --release -p surma-fuzz-harness --bin surma-fuzz-corpus -- "$w"
+"target/$FUZZ_TRIPLE/release/$t" -runs=0 "$w/regressions/$t"
+```
+
+The tool rejects a directory under `regressions/` that is not a target name
+and a file that is not a valid `<name>.hex`, so an input cannot silently
+stop being replayed.
+
+### Checks
+
+CI also runs, in `agent/fuzz/`:
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo deny --locked check
+```
+
+### The lock file
+
+`agent/fuzz/Cargo.lock` holds libFuzzer's dependencies and those of the
+shipped crates the targets use. The fuzzing job's lock check (the step
+"Lock file agrees with the agent's" in `.github/workflows/ci.yml`)
+enforces that:
+
+- an entry for a crate that `agent/Cargo.lock` also has is identical to that
+  file's entry: same version, source, checksum and dependencies;
+- every other entry is `surma-fuzz` or `surma-fuzz-harness`, or one of the
+  crates approved for fuzzing, from crates.io: `libfuzzer-sys` 0.4.13,
+  `arbitrary` 1.5.0, `cc` 1.12.0, `find-msvc-tools` 0.1.16, `shlex` 2.0.1,
+  `jobserver` 0.1.32 and `libc` 0.2.189 (normally also in
+  `agent/Cargo.lock`, so the first rule applies to it);
+- no crate appears twice, and the file holds nothing but Cargo's header and
+  `[[package]]` entries.
+
+Crates in `agent/Cargo.lock` that the targets do not use, such as the
+nftables backend's, do not appear.
+
+The file is written only by Cargo, in `agent/fuzz/`:
+
+1. To create it: `cp ../Cargo.lock Cargo.lock`, then
+   `cargo update --workspace`. Cargo drops every entry the fuzz workspace
+   does not use. Then, for each approved crate that Cargo resolved to
+   another version, run `cargo update -p <crate> --precise <approved version>`.
+2. When `agent/Cargo.lock` changes a crate that also appears here, make the
+   same change:
+   `cargo update -p <crate>@<old version> --precise <version in agent/Cargo.lock>`.
+3. Then run the lock check: copy the `awk` program and its two file
+   arguments from that step and run it here.
+
+Changing a fuzzing dependency or the nightly is a dependency change like
+any other: it needs the user's approval and a senior security audit before
+it merges.
 
 ## Tier 2 tests (real kernel)
 
@@ -221,7 +377,7 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull
-request, in three jobs:
+request, in four jobs:
 
 - **Go:** module checksums and tidiness (both modules), formatting, vet, tests
   with the race detector (including the ruleset test vectors), 60 seconds of
@@ -245,6 +401,14 @@ request, in three jobs:
   than `lo`). It builds the tests, then runs them with the
   command of "Run the tests" (`sudo unshare -n` and `setpriv`,
   `--include-ignored`, without `CARGO_TARGET_DIR`), so no test is skipped.
+- **Rust fuzzing:** in `agent/fuzz/`, a check that every lock-file entry
+  shared with `agent/Cargo.lock` is identical to it and every other entry is
+  approved for fuzzing, formatting, clippy with warnings as errors,
+  `cargo-deny` (policy in `agent/fuzz/deny.toml`), the instrumented build, a
+  replay of every seed and committed regression input, and 30 seconds of
+  fuzzing per target (ADR 0003). A crash fails the job; its last step prints
+  each crashing input as hex, with the command that saves it as a regression
+  input.
 
 The Tier 2 job is the one the user approved in ADR 0002, D4; the session
 added it on 2026-12-15. Its first run on a GitHub runner, on 2026-12-16,
@@ -273,12 +437,18 @@ Supply-chain rules for the workflow:
   give fidelity to how the Firewall Helper runs, not confinement: the
   runner's user keeps passwordless sudo, so no job may be given a secret or
   a write permission.
+- Crashing inputs reach developers through the fuzzing job's log, not as
+  an uploaded artifact, so the workflow needs no other action.
 - No caches, no secrets, no default permissions, and checkout does not keep
   credentials.
 
 `.github/dependabot.yml` proposes weekly updates for actions, Go modules and
 crates, skipping releases younger than seven days. Its pull requests are
-reviewed like any other change and never merged automatically.
+reviewed like any other change and never merged automatically. It does not
+watch `agent/fuzz/`. A Dependabot update in `agent/Cargo.lock` of a crate
+the fuzz targets also use fails the fuzzing job until
+`agent/fuzz/Cargo.lock` gets the same change (Fuzzing the Rust agent, The
+lock file).
 
 ## Agents and guard hooks
 
