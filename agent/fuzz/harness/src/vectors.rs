@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use surma_ruleset::{Code, Limits, PublicKey};
 
 use crate::hex::from_hex;
-use crate::spec::ALL_CODES;
+use crate::spec::{ALL_CODES, CODE_NAMES};
 
 /// What a vector expects of `decode` or `verify`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +38,12 @@ impl Vectors {
         }
     }
 
-    /// The vector with `verify ok` whose ruleset is exactly `bytes`.
+    /// The vector that is signed and decodable, that is with `verify ok` and
+    /// `decode ok`, whose ruleset is exactly `bytes`.
     pub fn signed_ruleset(&self, bytes: &[u8]) -> Option<&Vector> {
         self.vectors
             .iter()
-            .find(|v| v.verify == Expect::Ok && v.ruleset == bytes)
+            .find(|v| v.verify == Expect::Ok && v.decode == Expect::Ok && v.ruleset == bytes)
     }
 }
 
@@ -56,7 +57,11 @@ fn expect(word: &str) -> Expect {
     if word == "ok" {
         return Expect::Ok;
     }
-    match ALL_CODES.iter().find(|c| c.as_str() == word) {
+    match CODE_NAMES
+        .iter()
+        .position(|n| *n == word)
+        .and_then(|i| ALL_CODES.get(i))
+    {
         Some(c) => Expect::Code(*c),
         None => panic!("harness: vectors.txt: unknown rejection code {word:?}"),
     }

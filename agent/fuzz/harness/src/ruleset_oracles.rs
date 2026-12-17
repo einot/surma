@@ -9,6 +9,7 @@ use surma_ruleset::{
 
 use crate::encode::encode;
 use crate::hex::to_hex;
+use crate::order::{Counts, Kind, announced, complete, header_rejection, unexpected};
 use crate::spec::{SPEC_LIMITS, SZ_ELEMENT, SZ_RULE, SZ_RULESET_HEADER, SZ_SET, check_tables};
 use crate::vectors::{Expect, vectors};
 
@@ -269,17 +270,32 @@ pub fn ruleset_decode(data: &[u8]) {
     let ns = le16(data, 36);
     let ne = le32(data, 38);
     let nr = le32(data, 42);
-    let pre = matches!(
-        r,
-        Err(Error {
-            record: Record::Header,
-            code: Code::UnsupportedFormat
-                | Code::UnknownFeature
-                | Code::BadHostId
-                | Code::BadGeneration
-                | Code::BadMode,
-        })
-    );
+    let pre_code = header_rejection(data);
+    if let Some(c) = pre_code {
+        oracle!(
+            r == err_unit(c, Record::Header),
+            "header check {c:?} predicted from the bytes, but decode gave {r:?}: {}",
+            hex()
+        );
+    } else {
+        let header_error = matches!(
+            r,
+            Err(Error {
+                record: Record::Header,
+                code: Code::UnsupportedFormat
+                    | Code::UnknownFeature
+                    | Code::BadHostId
+                    | Code::BadGeneration
+                    | Code::BadMode,
+            })
+        );
+        oracle!(
+            !header_error,
+            "decode rejected the header, but no header check fails: {r:?}: {}",
+            hex()
+        );
+    }
+    let pre = pre_code.is_some();
     let over = u32::from(ns) > SPEC_LIMITS.max_sets
         || ne > SPEC_LIMITS.max_set_elements
         || nr > SPEC_LIMITS.max_rules;
@@ -333,40 +349,72 @@ pub fn ruleset_decode(data: &[u8]) {
         check_accepted(data, rs);
     }
     if !pre && !over {
-        check_icmp_types(data, &r, ns, ne, nr);
+        check_icmp_types(data, &r);
     }
 }
 
-/// The ICMP-types limit of §20, Limits, checked on the raw bytes of an input
-/// whose length is exactly that of its header's counts.
-fn check_icmp_types(data: &[u8], r: &Result<Ruleset, Error>, ns: u16, ne: u32, nr: u32) {
-    let hex = || to_hex(data);
-    let expected = SZ_RULESET_HEADER as u64
-        + SZ_SET as u64 * u64::from(ns)
-        + SZ_ELEMENT as u64 * u64::from(ne)
-        + SZ_RULE as u64 * u64::from(nr);
-    if data.len() as u64 != expected {
-        return;
+/// The result of scanning the raw rule records of a ruleset for the ICMP
+/// types sum (§20, Limits).
+pub(crate) struct IcmpScan {
+    /// The sum over all rules.
+    pub sum: u64,
+    /// The first rule at which the running sum exceeds the limit.
+    pub first_over: Option<u32>,
+    /// The last rule that counted.
+    pub last_counted: Option<u32>,
+}
+
+/// Counts the set bits of every rule's bitmap (bytes 90-121 of the 122-byte
+/// record), a rule counting only if it has two or more. `None` unless the
+/// length of `data` is exactly 46 + 35*n_sets + 20*n_elements + 122*n_rules,
+/// the counts being those of the header bytes.
+pub(crate) fn icmp_scan(data: &[u8], limit: u32) -> Option<IcmpScan> {
+    if data.len() < SZ_RULESET_HEADER {
+        return None;
     }
-    let first_rule = SZ_RULESET_HEADER + SZ_SET * usize::from(ns) + SZ_ELEMENT * ne as usize;
-    let limit = u64::from(SPEC_LIMITS.max_icmp_types);
-    let mut sum = 0u64;
-    let mut kstar: Option<u32> = None;
-    let mut last_counted: Option<u32> = None;
-    for i in 0..nr {
-        let at = first_rule + SZ_RULE * i as usize;
+    let c = announced(data);
+    let expected = SZ_RULESET_HEADER as u64
+        + SZ_SET as u64 * u64::from(c.sets)
+        + SZ_ELEMENT as u64 * u64::from(c.elements)
+        + SZ_RULE as u64 * u64::from(c.rules);
+    if data.len() as u64 != expected {
+        return None;
+    }
+    let first_rule = SZ_RULESET_HEADER
+        + SZ_SET * usize::try_from(c.sets).ok()?
+        + SZ_ELEMENT * usize::try_from(c.elements).ok()?;
+    let mut scan = IcmpScan {
+        sum: 0,
+        first_over: None,
+        last_counted: None,
+    };
+    for i in 0..c.rules {
+        let at = first_rule + SZ_RULE * usize::try_from(i).ok()?;
         let Some(bitmap) = data.get(at + 90..at + 122) else {
-            panic!("harness: rule {i} outside the input: {}", hex());
+            panic!("harness: rule {i} outside the input: {}", to_hex(data));
         };
         let n: u32 = bitmap.iter().map(|b| b.count_ones()).sum();
         if n >= 2 {
-            sum += u64::from(n);
-            last_counted = Some(i);
-            if sum > limit && kstar.is_none() {
-                kstar = Some(i);
+            scan.sum += u64::from(n);
+            scan.last_counted = Some(i);
+            if scan.sum > u64::from(limit) && scan.first_over.is_none() {
+                scan.first_over = Some(i);
             }
         }
     }
+    Some(scan)
+}
+
+/// The ICMP-types limit of §20, Limits, checked on the raw bytes of an input
+/// whose length is exactly that of its header's counts. The sum is the last
+/// check of each record, so up to and including the rule at which it first
+/// exceeds the limit every other check decides first.
+fn check_icmp_types(data: &[u8], r: &Result<Ruleset, Error>) {
+    let hex = || to_hex(data);
+    let Some(scan) = icmp_scan(data, SPEC_LIMITS.max_icmp_types) else {
+        return;
+    };
+    let (sum, kstar, last_counted) = (scan.sum, scan.first_over, scan.last_counted);
     if let Some(k) = kstar {
         let ok = matches!(
             r,
@@ -391,6 +439,54 @@ fn check_icmp_types(data: &[u8], r: &Result<Ruleset, Error>, ns: u16, ne: u32, n
             "limit_exceeded at rule {j} but the ICMP types first exceed the limit at {kstar:?}: {}",
             hex()
         );
+    }
+    let lifted = decode(
+        data,
+        Limits {
+            max_icmp_types: u32::MAX,
+            ..SPEC_LIMITS
+        },
+    );
+    oracle!(
+        !matches!(
+            lifted,
+            Err(Error {
+                code: Code::LimitExceeded,
+                record: Record::Rule(_),
+            })
+        ),
+        "limit_exceeded at a rule with the ICMP types limit lifted: {lifted:?}: {}",
+        hex()
+    );
+    match kstar {
+        None => oracle!(
+            *r == lifted,
+            "the ICMP types sum {sum} is within the limit, but decode gave {r:?} and with the limit lifted {lifted:?}: {}",
+            hex()
+        ),
+        Some(k) => {
+            let decided_before = matches!(
+                lifted,
+                Err(Error {
+                    record: Record::Header | Record::Set(_) | Record::Element(_),
+                    ..
+                })
+            ) || matches!(lifted, Err(Error { record: Record::Rule(j), .. }) if j <= k);
+            if decided_before {
+                oracle!(
+                    *r == lifted,
+                    "a check before the ICMP types sum of rule {k} fails with the limit lifted ({lifted:?}), but decode gave {r:?}: {}",
+                    hex()
+                );
+            } else {
+                let want = err_unit(Code::LimitExceeded, Record::Rule(k));
+                oracle!(
+                    *r == want,
+                    "the ICMP types first exceed the limit at rule {k}; decode gave {r:?}, wanted {want:?}: {}",
+                    hex()
+                );
+            }
+        }
     }
     if r.is_ok() {
         let with_sum = Limits {
@@ -510,7 +606,8 @@ pub fn ruleset_validator(data: &[u8]) {
     check_tables();
     let hex = || to_hex(data);
     let mut v = Validator::new(SPEC_LIMITS);
-    let mut header_done = false;
+    let mut announced_counts: Option<Counts> = None;
+    let mut staged = Counts::default();
     let mut bytes: Vec<u8> = Vec::new();
     let mut header: Option<Header> = None;
     let mut sets = Vec::new();
@@ -519,12 +616,12 @@ pub fn ruleset_validator(data: &[u8]) {
     let mut pos = 0usize;
     while let Some(&tag) = data.get(pos) {
         pos += 1;
-        let kind = tag % 5;
-        let size = match kind {
-            0 => SZ_RULESET_HEADER,
-            1 => SZ_SET,
-            2 => SZ_ELEMENT,
-            3 => SZ_RULE,
+        let tag_kind = tag % 5;
+        let (size, kind) = match tag_kind {
+            0 => (SZ_RULESET_HEADER, Kind::Header),
+            1 => (SZ_SET, Kind::Set),
+            2 => (SZ_ELEMENT, Kind::Element),
+            3 => (SZ_RULE, Kind::Rule),
             _ => break,
         };
         let Some(rec) = data.get(pos..pos + size) else {
@@ -532,37 +629,98 @@ pub fn ruleset_validator(data: &[u8]) {
         };
         pos += size;
         let result: Result<(), Error> = match kind {
-            0 => v.header(record(rec)).map(|h| header = Some(h)),
-            1 => v.set_decl(record(rec)).map(|s| sets.push(s)),
-            2 => v.element(record(rec)).map(|e| elements.push(e)),
-            _ => v.rule(record(rec)).map(|r| rules.push(r)),
+            Kind::Header => v.header(record(rec)).map(|h| header = Some(h)),
+            Kind::Set => v.set_decl(record(rec)).map(|s| sets.push(s)),
+            Kind::Element => v.element(record(rec)).map(|e| elements.push(e)),
+            Kind::Rule => v.rule(record(rec)).map(|r| rules.push(r)),
         };
-        let out_of_order = (kind == 0 && header_done) || (kind != 0 && !header_done);
+        let out_of_order = unexpected(announced_counts, staged, kind);
+        if out_of_order {
+            oracle!(
+                matches!(
+                    &result,
+                    Err(Error {
+                        code: Code::UnexpectedRecord,
+                        ..
+                    })
+                ),
+                "a record of kind {kind:?} out of order gave {result:?}: {}",
+                hex()
+            );
+        } else {
+            oracle!(
+                !matches!(
+                    &result,
+                    Err(Error {
+                        code: Code::UnexpectedRecord,
+                        ..
+                    })
+                ),
+                "a record of kind {kind:?} in order gave {result:?}: {}",
+                hex()
+            );
+        }
+        if kind == Kind::Header && !out_of_order {
+            let c = announced(rec);
+            let want = if let Some(code) = header_rejection(rec) {
+                Err(Error {
+                    code,
+                    record: Record::Header,
+                })
+            } else if c.sets > SPEC_LIMITS.max_sets
+                || c.elements > SPEC_LIMITS.max_set_elements
+                || c.rules > SPEC_LIMITS.max_rules
+            {
+                Err(Error {
+                    code: Code::LimitExceeded,
+                    record: Record::Header,
+                })
+            } else {
+                Ok(())
+            };
+            oracle!(
+                result == want,
+                "the first header gave {result:?}, wanted {want:?}: {}",
+                hex()
+            );
+        }
         match result {
             Ok(()) => {
-                oracle!(
-                    !out_of_order,
-                    "a record of kind {kind} was accepted out of order: {}",
-                    hex()
-                );
-                if kind == 0 {
-                    header_done = true;
+                match kind {
+                    Kind::Header => announced_counts = Some(announced(rec)),
+                    Kind::Set => staged.sets += 1,
+                    Kind::Element => staged.elements += 1,
+                    Kind::Rule => staged.rules += 1,
                 }
                 bytes.extend_from_slice(rec);
             }
-            Err(e) => {
-                if out_of_order {
-                    oracle!(
-                        e.code == Code::UnexpectedRecord,
-                        "an out of order record of kind {kind} gave {e:?}: {}",
-                        hex()
-                    );
-                }
-                return;
-            }
+            Err(_) => return,
         }
     }
     let finished = v.finish();
+    if let Some(a) = announced_counts {
+        if complete(a, staged) {
+            oracle!(
+                finished.is_ok(),
+                "all {a:?} records were accepted, but finish gave {:?}: {}",
+                finished.as_ref().map(|_| ()),
+                hex()
+            );
+        } else {
+            oracle!(
+                matches!(
+                    &finished,
+                    Err(Error {
+                        code: Code::BadLength,
+                        ..
+                    })
+                ),
+                "{staged:?} of {a:?} records were accepted, but finish gave {:?}: {}",
+                finished.as_ref().map(|_| ()),
+                hex()
+            );
+        }
+    }
     let decoded = decode(&bytes, SPEC_LIMITS);
     oracle!(
         finished.is_ok() == decoded.is_ok(),

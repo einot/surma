@@ -47,6 +47,41 @@ pub const ALL_CODES: [Code; 30] = [
     Code::UnexpectedRecord,
 ];
 
+/// The names of the REJECTED reasons (§17), in the order of their numbers:
+/// `CODE_NAMES[n - 1]` is the name of reason `n`.
+pub const CODE_NAMES: [&str; 30] = [
+    "truncated",
+    "unsupported_format",
+    "unknown_feature",
+    "bad_host_id",
+    "bad_generation",
+    "bad_mode",
+    "limit_exceeded",
+    "bad_length",
+    "bad_set_id",
+    "bad_family",
+    "bad_name",
+    "duplicate_name",
+    "undeclared_set",
+    "element_order",
+    "bad_prefix",
+    "family_mismatch",
+    "element_overlap",
+    "bad_rule_index",
+    "bad_layer",
+    "layer_order",
+    "bad_direction",
+    "bad_action",
+    "bad_protocol",
+    "bad_label",
+    "bad_match",
+    "bad_ports",
+    "bad_icmp_types",
+    "unknown_key",
+    "bad_signature",
+    "unexpected_record",
+];
+
 /// The REJECTED reason of a ruleset code (§17). Exhaustive, so that a new
 /// variant fails to compile.
 pub const fn reject_number(c: Code) -> u8 {
@@ -93,6 +128,12 @@ pub fn check_tables() {
                 usize::from(reject_number(*c)) == i + 1,
                 "rejection number of {c:?} is not {}",
                 i + 1
+            );
+            oracle!(
+                CODE_NAMES.get(usize::from(reject_number(*c)) - 1) == Some(&c.as_str()),
+                "name of {c:?} is {:?}, not the spec's name of reason {}",
+                c.as_str(),
+                reject_number(*c)
             );
             oracle!(
                 surma_ipc::rejection_number(*c) == reject_number(*c),

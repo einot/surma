@@ -23,11 +23,13 @@ version with committed checksums (`go.sum`, `Cargo.lock`,
 few well-audited dependencies as possible, especially in the privileged
 Firewall Helper. Never rely on "latest" or floating ranges. CI actions are
 pinned to full commit SHAs, workflows run with least privilege, and
-dependency updates are reviewed changes, never auto-merged. One recorded
-exception: the Tier 2 CI job installs `nft` as a test oracle from three
+dependency updates are reviewed changes, never auto-merged. Two recorded
+exceptions: the Tier 2 CI job installs `nft` as a test oracle from three
 Ubuntu packages at exact versions, verified by apt's archive signatures
 only, without committed checksums and with their dependencies from the
-archive (the user's decision, ADR 0002 D3).
+archive (the user's decision, ADR 0002 D3); and `gpg`, used only by a
+developer to check a new nightly's manifest signature, is not pinned and
+CI does not use it (the user's decision, ADR 0003 assumption 38).
 
 **Before adding any dependency or tool, state what it is, why it is needed
 and how it will be pinned, and let the user decide.** No agent adds,
@@ -164,9 +166,6 @@ entry is deleted until the thing is genuinely running again. Prefer a
 tripwire that fails the build when the condition is met over a note that
 relies on someone remembering.
 
-- **Rust fuzzing** is not running (only the Go decoder is fuzzed in CI). It
-  needs a nightly Rust toolchain and `cargo-fuzz`, each of which must be
-  pinned and approved first. Switch it on when the IPC parser exists.
 - **Agent hook behaviour tests** (`tests/hooks/` in agent-kit-skills,
   needs pytest) are not run against this repository. Switch on if a
   pinned pytest is approved.
