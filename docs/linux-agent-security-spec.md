@@ -952,9 +952,10 @@ SYNC_BEGIN     the §20 header checks, in their shared order: format version,
                enforcement mode, limits
                host_id equal to the host ID read at bootstrap    bad_host_id
                the generation rule (below)                       bad_generation
-SYNC_SET       the §20 checks on the record, in their shared order; a record
-SYNC_ELEMENT   before the records it must follow, or beyond the announced
-SYNC_RULE      count, is unexpected_record (§23)
+SYNC_SET       first the staging order (§23): a record before the records it
+SYNC_ELEMENT   must follow, or beyond the announced count, is
+SYNC_RULE      unexpected_record; then the §20 checks on the record, in their
+               shared order
 SYNC_COMMIT    every announced record staged                     bad_length
                the generation rule again, against the table
                as it is at this moment, now with the digest      bad_generation
@@ -1352,12 +1353,12 @@ The conditions in the STAGING column of the first table ("while staging sets", "
 SYNC_SET       after n_sets sets, or after any element or rule    unexpected_record
 SYNC_ELEMENT   before n_sets sets, after n_elements elements,
                or after any rule                                  unexpected_record
-SYNC_RULE      before n_sets sets and n_elements elements,
+SYNC_RULE      before n_sets sets, before n_elements elements,
                or after n_rules rules                             unexpected_record
 SYNC_COMMIT    before every announced record was staged           bad_length
 ```
 
-Like every rejection in STAGING, it discards the staged ruleset.
+The staging order is checked before the §20 checks on the record (§19, Order of checks), so a record out of order is `unexpected_record` whatever its contents. Like every rejection in STAGING, it discards the staged ruleset.
 
 ---
 

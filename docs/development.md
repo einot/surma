@@ -3,7 +3,8 @@
 Surma is security-critical, so every toolchain, dependency and code
 generator is pinned to an exact version with checksums committed to the
 repository. Nothing is installed globally except the Go and Rust toolchain
-managers themselves.
+managers themselves, and GnuPG for the one check that proposing a new
+nightly needs (Fuzzing the Rust agent, The nightly toolchain).
 
 ## Pinned toolchains and dependencies
 
@@ -14,7 +15,7 @@ managers themselves.
 | buf, protoc-gen-go, protoc-gen-go-grpc | `tools/go.mod`, `tools/go.sum` | Go checksum database |
 | Rust toolchain | `rust-toolchain.toml` (`1.98.1`) | rustup, SHA-256 against the release manifest |
 | Rust dependencies | `agent/Cargo.toml` (`=x.y.z`), `agent/Cargo.lock` | Cargo, SHA-256 per crate |
-| Rust nightly, for fuzzing only | `agent/fuzz/rust-toolchain.toml` (`nightly-2026-12-01`) | rustup, SHA-256 against the release manifest |
+| Rust nightly, for fuzzing only | `agent/fuzz/rust-toolchain.toml` (`nightly-2026-12-01`) | rustup, SHA-256 against the release manifest; the manifest's SHA-256 and signing key are recorded (Fuzzing the Rust agent, The nightly toolchain); CI checks the manifest's SHA-256 |
 | Fuzzing dependencies | `agent/fuzz/Cargo.toml` (`=x.y.z`), `agent/fuzz/Cargo.lock` | Cargo, SHA-256 per crate; CI checks that every entry shared with `agent/Cargo.lock` is identical |
 
 The build tools live in a separate module (`tools/`), so that their
@@ -138,7 +139,7 @@ Replay a single input, for example a crash, by passing the file instead of
 directories:
 
 ```bash
-"target/$FUZZ_TRIPLE/release/$t" "$w/artifacts/$t/crash-<sha1>"
+"target/$FUZZ_TRIPLE/release/$t" -artifact_prefix="$w/artifacts/$t/" "$w/artifacts/$t/crash-<sha1>"
 ```
 
 LeakSanitizer is not available on macOS, so leaks are detected only on
@@ -167,8 +168,15 @@ fix and passes after it:
 ```bash
 rm -rf "$w/seeds" "$w/regressions"
 cargo run --locked --release -p surma-fuzz-harness --bin surma-fuzz-corpus -- "$w"
-"target/$FUZZ_TRIPLE/release/$t" -runs=0 "$w/regressions/$t"
+mkdir -p "$w/artifacts/$t"
+"target/$FUZZ_TRIPLE/release/$t" -runs=0 -artifact_prefix="$w/artifacts/$t/" "$w/regressions/$t"
 ```
+
+Pass `-artifact_prefix` to every run, as above. Without it, libFuzzer
+writes `crash-`, `leak-`, `timeout-`, `oom-`, `slow-unit-` and
+`minimized-from-` files into the current directory. `agent/fuzz/.gitignore`
+ignores such files only at the top of `agent/fuzz/`, so that a regression
+input named `crash-<sha1>.hex` under `regressions/` is never ignored.
 
 The tool rejects a directory under `regressions/` that is not a target name
 and a file that is not a valid `<name>.hex`, so an input cannot silently
@@ -179,17 +187,163 @@ stop being replayed.
 CI also runs, in `agent/fuzz/`:
 
 ```bash
+awk -f lock-check.awk ../Cargo.lock Cargo.lock
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo deny --locked check
 ```
 
+### Coverage floors
+
+The fuzzing job fails unless each target, in its 30 seconds:
+
+- ran at least 1,000 inputs;
+- never printed libFuzzer's warning `no interesting inputs were found`;
+- reached at least its coverage floor.
+
+The coverage is the `cov:` figure of the target's `INITED` line: the number
+of code locations the seeds and regression inputs reach before any
+mutation. The seeds are generated, not sampled, so on one machine the
+figure changes only when the code does. Between runners it can vary a
+little, because `sha2` and `curve25519-dalek` choose code by CPU feature.
+Uninstrumented code, or a target that skips its body, shows a figure near
+zero.
+
+The floors are in the `Fuzz` step of `.github/workflows/ci.yml`, next to
+each target's `-max_len`. Each is 80% of the target's `INITED` figure on
+the runner, rounded down to a multiple of ten. The step prints both numbers
+for every target.
+
+When a change takes a target below its floor, find out why first. A lost
+compiler flag, or a harness that stopped reaching code, is a bug. If the
+loss is intended (code was removed), set that floor to 80% of the new
+figure in the same pull request and say why in its description. A floor
+may be raised the same way after coverage grows, also with the reason in
+the description. A pull request that moves to a new nightly may lower a
+floor to 80% of the new figure, with the reason in its description
+(The nightly toolchain). Take the figure from the CI job's output, not
+from a local run: the floor is compared with what CI measures.
+
+Some variables can make a run pass without fuzzing what was meant, so the
+job refuses them:
+
+- it refuses to build if `CARGO_ENCODED_RUSTFLAGS`, `RUSTC`,
+  `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, their `CARGO_BUILD_` forms,
+  `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX` is set;
+- it refuses to run the targets if `RUST_LIBFUZZER_DEBUG_PATH`,
+  `ASAN_OPTIONS` or `LSAN_OPTIONS` is set.
+
+ADR 0003, D7 and assumption 20, gives the reasons.
+
+### The nightly toolchain
+
+rustup installs `nightly-2026-12-01` from the dated release manifest
+`https://static.rust-lang.org/dist/2026-12-01/channel-rust-nightly.toml`,
+whose SHA-256 is:
+
+```text
+83821119ab300f6967bb73ce7ea98795598403dfdee4ac132af71f5898b86f7d
+```
+
+This equals the published `channel-rust-nightly.toml.sha256`. On 2026-12-16
+the session also checked the manifest's signature, with a throwaway keyring
+holding only the Rust release signing key, fingerprint
+`108F 6620 5EAE B0AA A8DD 5E1C 85AB 96E6 FA1B E5FE`, and it was good.
+
+rustup verifies each component against the SHA-256 in the manifest, but it
+does not verify the manifest's signature. The manifest is therefore trusted
+because TLS reaches `static.rust-lang.org`. To check it yourself:
+
+```bash
+curl -fsSL --proto '=https' --tlsv1.2 -o channel-rust-nightly.toml https://static.rust-lang.org/dist/2026-12-01/channel-rust-nightly.toml
+echo "83821119ab300f6967bb73ce7ea98795598403dfdee4ac132af71f5898b86f7d  channel-rust-nightly.toml" | sha256sum --check --strict
+```
+
+On macOS, use `shasum -a 256 --check` instead of `sha256sum --check
+--strict`.
+
+CI downloads the same manifest before installing the toolchain
+and fails if its SHA-256 differs (step "Nightly release manifest"). That
+detects a manifest replaced on the server. It does not make rustup use the
+bytes checked, because rustup fetches the manifest again itself.
+
+A new nightly is a dependency change, and Dependabot does not watch
+`agent/fuzz/`, so it is proposed by hand:
+
+1. Choose a nightly that has been public for at least a week, and get the
+   user's approval for it.
+2. Check the new manifest's signature and hash it with the script below.
+3. In one pull request, change:
+   - `agent/fuzz/rust-toolchain.toml`;
+   - the URL and SHA256 of the CI step "Nightly release manifest";
+   - the rustc version string that the fuzzing job's "Toolchain" step
+     expects;
+   - the URL, hash and date in this subsection, and the nightly's row in
+     the table under Pinned toolchains and dependencies;
+   - ADR 0003, D1 and Context, recording the user's approval.
+4. If the new nightly changes a target's `INITED` figure, the same pull
+   request may lower that floor to 80% of the new figure, with the reason
+   in its description (Coverage floors).
+5. `senior-security-auditor` audits the pull request before it merges.
+
+The check needs GnuPG 2 (`gpg`), which macOS does not ship. gpg is a
+developer tool, used only for this check: CI does not use it, and nothing
+is built with it.
+It is not pinned (ADR 0003, assumption 38); the trust
+anchor is the key fingerprint below, which the script checks.
+
+The Rust release signing key is published at
+`https://static.rust-lang.org/rust-key.gpg.ascii` (Rust Forge, Other
+installation methods). The script trusts a signature only if the primary
+fingerprint of the key that made it is
+`108F 6620 5EAE B0AA A8DD 5E1C 85AB 96E6 FA1B E5FE`, the one recorded
+above.
+
+The script runs in a subshell with `set -eu`. It works in a new temporary
+directory with a throwaway keyring, so it changes neither your own
+keyring nor the current directory, and it stops at the first command that
+fails. It deletes the directory when it exits. Run it from any directory:
+
+```bash
+d=YYYY-MM-DD   # the new nightly's date
+(
+  set -eu
+  k="$(mktemp -d)"
+  export GNUPGHOME="$k/gnupg"
+  trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$k"' EXIT
+  cd "$k"
+  mkdir -m 700 "$GNUPGHOME"
+  curl -fsSL --proto '=https' --tlsv1.2 -o rust-key.gpg.ascii https://static.rust-lang.org/rust-key.gpg.ascii
+  curl -fsSL --proto '=https' --tlsv1.2 -o channel-rust-nightly.toml "https://static.rust-lang.org/dist/$d/channel-rust-nightly.toml"
+  curl -fsSL --proto '=https' --tlsv1.2 -o channel-rust-nightly.toml.asc "https://static.rust-lang.org/dist/$d/channel-rust-nightly.toml.asc"
+  gpg --batch --quiet --import rust-key.gpg.ascii
+  gpg --batch --status-fd 1 --verify channel-rust-nightly.toml.asc channel-rust-nightly.toml >status
+  awk -v fpr=108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE '
+    $1 != "[GNUPG:]" { next }
+    $2 == "GOODSIG" { good++ }
+    $2 == "VALIDSIG" { valid++; if ($NF == fpr) ok++ }
+    $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { bad++ }
+    END { if (good == 1 && valid == 1 && ok == 1 && !bad) print "signature: ok"
+          else { print "signature: NOT OK"; exit 1 } }' status
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum channel-rust-nightly.toml
+  else
+    shasum -a 256 channel-rust-nightly.toml
+  fi
+)
+```
+
+The check passes only if the subshell exits with status 0 and prints
+`signature: ok` followed by the manifest's hash; record that hash in
+step 3. Anything else stops the update. If the Rust key has expired, been
+revoked or been replaced, do not trust another key: the user decides.
+
 ### The lock file
 
 `agent/fuzz/Cargo.lock` holds libFuzzer's dependencies and those of the
-shipped crates the targets use. The fuzzing job's lock check (the step
-"Lock file agrees with the agent's" in `.github/workflows/ci.yml`)
-enforces that:
+shipped crates the targets use. The lock check, `agent/fuzz/lock-check.awk`,
+which the fuzzing job runs in the step "Lock file agrees with the agent's"
+of `.github/workflows/ci.yml`, enforces that:
 
 - an entry for a crate that `agent/Cargo.lock` also has is identical to that
   file's entry: same version, source, checksum and dependencies;
@@ -204,6 +358,19 @@ enforces that:
 Crates in `agent/Cargo.lock` that the targets do not use, such as the
 nftables backend's, do not appear.
 
+The next step of the job runs the same program against six altered copies
+of the file:
+
+- a changed checksum;
+- a second `libc` entry;
+- a `[metadata]` section;
+- a CRLF line ending;
+- an unapproved crate;
+- a changed dependency list.
+
+The step fails unless the program refuses each copy with exit status 1, so
+it is tested on every run with the runner's own `awk`.
+
 The file is written only by Cargo, in `agent/fuzz/`:
 
 1. To create it: `cp ../Cargo.lock Cargo.lock`, then
@@ -213,8 +380,10 @@ The file is written only by Cargo, in `agent/fuzz/`:
 2. When `agent/Cargo.lock` changes a crate that also appears here, make the
    same change:
    `cargo update -p <crate>@<old version> --precise <version in agent/Cargo.lock>`.
-3. Then run the lock check: copy the `awk` program and its two file
-   arguments from that step and run it here.
+3. Then run the lock check here:
+   `awk -f lock-check.awk ../Cargo.lock Cargo.lock`. It prints
+   `lock check: pass, …` and exits 0, or prints one `lock check:` line per
+   problem and exits 1.
 
 Changing a fuzzing dependency or the nightly is a dependency change like
 any other: it needs the user's approval and a senior security audit before
@@ -401,13 +570,25 @@ request, in four jobs:
   than `lo`). It builds the tests, then runs them with the
   command of "Run the tests" (`sudo unshare -n` and `setpriv`,
   `--include-ignored`, without `CARGO_TARGET_DIR`), so no test is skipped.
-- **Rust fuzzing:** in `agent/fuzz/`, a check that every lock-file entry
-  shared with `agent/Cargo.lock` is identical to it and every other entry is
-  approved for fuzzing, formatting, clippy with warnings as errors,
-  `cargo-deny` (policy in `agent/fuzz/deny.toml`), the instrumented build, a
-  replay of every seed and committed regression input, and 30 seconds of
-  fuzzing per target (ADR 0003). A crash fails the job; its last step prints
-  each crashing input as hex, with the command that saves it as a regression
+- **Rust fuzzing:** in `agent/fuzz/`:
+  - a check of the nightly's release manifest against its
+    recorded SHA-256;
+  - the lock check (`lock-check.awk`: every lock-file entry shared with
+    `agent/Cargo.lock` is identical to it, and every other entry is
+    approved for fuzzing), and a run of it against six altered lock files,
+    each of which it must refuse;
+  - formatting, clippy with warnings as errors, and `cargo-deny` (policy in
+    `agent/fuzz/deny.toml`);
+  - the instrumented build;
+  - a check that the job, the corpus tool and the build agree on the list
+    of targets;
+  - a replay of every seed and committed regression input;
+  - 30 seconds of fuzzing per target (ADR 0003).
+
+  The job fails on a crash, and also on a target that ran fewer than 1,000
+  inputs, found no interesting input, or stayed below its coverage floor
+  (Fuzzing the Rust agent, Coverage floors). Its last step prints each
+  crashing input as hex, with the command that saves it as a regression
   input.
 
 The Tier 2 job is the one the user approved in ADR 0002, D4; the session
@@ -439,6 +620,16 @@ Supply-chain rules for the workflow:
   a write permission.
 - Crashing inputs reach developers through the fuzzing job's log, not as
   an uploaded artifact, so the workflow needs no other action.
+- Every step of the fuzzing job that prints fuzz target output first stops
+  the runner from processing workflow commands, with `::stop-commands::`
+  and a random token (GitHub's documented mechanism). libFuzzer prints
+  input bytes as text, and without this the runner would act on a command
+  such an input contains.
+- The fuzzing job downloads the nightly's dated release
+  manifest with `curl` and checks it against the SHA-256 recorded in the
+  workflow and in Fuzzing the Rust agent, The nightly toolchain, before
+  rustup installs the toolchain. This detects a replaced manifest; it does
+  not make rustup use the bytes checked.
 - No caches, no secrets, no default permissions, and checkout does not keep
   credentials.
 

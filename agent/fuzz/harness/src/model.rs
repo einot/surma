@@ -5,6 +5,8 @@ use surma_ipc::{State, TableState, TableView, Transport};
 use surma_ruleset::{Code, Limits, PublicKey, Validator, verify_digest};
 
 use crate::examples::HOST;
+use crate::hex::to_hex;
+use crate::order::{Counts, Kind, announced, complete, header_rejection, unexpected};
 use crate::spec::*;
 
 /// The backend calls one message must cause.
@@ -89,6 +91,8 @@ pub struct Model {
     startup_accepted: bool,
     pub committed: Option<Committed>,
     staged: Vec<u8>,
+    /// The records accepted since the header (§23).
+    counts: Counts,
     shadow: Option<Validator>,
 }
 
@@ -158,6 +162,7 @@ impl Model {
             startup_accepted: false,
             committed: None,
             staged: Vec::new(),
+            counts: Counts::default(),
             shadow: None,
         }
     }
@@ -193,6 +198,7 @@ impl Model {
             self.state = State::Idle;
             self.shadow = None;
             self.staged.clear();
+            self.counts = Counts::default();
         }
         p.heartbeat = p.consumed && self.state != State::NoSession;
         p
@@ -326,6 +332,7 @@ impl Model {
                 self.state = State::Idle;
                 self.shadow = None;
                 self.staged.clear();
+                self.counts = Counts::default();
                 Verdict::status(ST_OK)
             }
             OP_GET_STATUS => {
@@ -359,20 +366,43 @@ impl Model {
     }
 
     fn begin(&mut self, payload: &[u8], view: &TableView) -> Verdict {
+        if let Some(c) = header_rejection(payload) {
+            return Verdict::rejected(c);
+        }
+        let a = announced(payload);
+        if a.sets > self.limits.max_sets
+            || a.elements > self.limits.max_set_elements
+            || a.rules > self.limits.max_rules
+        {
+            return Verdict::rejected(Code::LimitExceeded);
+        }
         let mut v = Validator::new(self.limits);
-        let h = match v.header(arr(payload)) {
-            Ok(h) => h,
-            Err(e) => return Verdict::rejected(e.code),
-        };
-        if h.host_id != HOST {
+        if let Err(e) = v.header(arr(payload)) {
+            panic!(
+                "oracle: the validator rejected a header that passes the §19 checks and the limits with {e:?}: {}",
+                to_hex(payload)
+            );
+        }
+        if payload[10..26] != HOST {
             return Verdict::rejected(Code::BadHostId);
         }
+        let generation = u64::from_le_bytes([
+            payload[26],
+            payload[27],
+            payload[28],
+            payload[29],
+            payload[30],
+            payload[31],
+            payload[32],
+            payload[33],
+        ]);
         let c = self.committed.as_ref().map(|c| c.generation);
-        if !generation_rule(h.generation, None, c, view) {
+        if !generation_rule(generation, None, c, view) {
             return Verdict::rejected(Code::BadGeneration);
         }
         self.shadow = Some(v);
         self.staged = payload.to_vec();
+        self.counts = Counts::default();
         self.state = State::Staging;
         Verdict::status(ST_OK)
     }
@@ -381,16 +411,38 @@ impl Model {
         let Some(v) = self.shadow.as_mut() else {
             panic!("harness: model is staging without a validator");
         };
-        let r = match opcode {
-            OP_SYNC_SET => v.set_decl(arr(payload)).map(|_| ()),
-            OP_SYNC_ELEMENT => v.element(arr(payload)).map(|_| ()),
+        let kind = match opcode {
+            OP_SYNC_SET => Kind::Set,
+            OP_SYNC_ELEMENT => Kind::Element,
+            _ => Kind::Rule,
+        };
+        let Some(header) = self.staged.get(..SZ_RULESET_HEADER) else {
+            panic!("harness: model is staging without a header");
+        };
+        let a = announced(header);
+        if unexpected(Some(a), self.counts, kind) {
+            return Verdict::rejected(Code::UnexpectedRecord);
+        }
+        let r = match kind {
+            Kind::Set => v.set_decl(arr(payload)).map(|_| ()),
+            Kind::Element => v.element(arr(payload)).map(|_| ()),
             _ => v.rule(arr(payload)).map(|_| ()),
         };
         match r {
             Ok(()) => {
+                match kind {
+                    Kind::Set => self.counts.sets += 1,
+                    Kind::Element => self.counts.elements += 1,
+                    _ => self.counts.rules += 1,
+                }
                 self.staged.extend_from_slice(payload);
                 Verdict::status(ST_OK)
             }
+            Err(e) if e.code == Code::UnexpectedRecord => panic!(
+                "oracle: the validator gave unexpected_record for a record in order ({kind:?}, {:?} of {a:?}): {}",
+                self.counts,
+                to_hex(payload)
+            ),
             Err(e) => Verdict::rejected(e.code),
         }
     }
@@ -399,29 +451,44 @@ impl Model {
         let Some(v) = self.shadow.take() else {
             panic!("harness: model is staging without a validator");
         };
-        let (h, d) = match v.finish() {
-            Ok(x) => x,
-            Err(e) => return Verdict::rejected(e.code),
+        let Some(header) = self.staged.get(..SZ_RULESET_HEADER) else {
+            panic!("harness: model is staging without a header");
         };
+        if !complete(announced(header), self.counts) {
+            return Verdict::rejected(Code::BadLength);
+        }
+        let d = match v.finish() {
+            Ok((_, d)) => d,
+            Err(e) => panic!(
+                "oracle: finish gave {e:?} for all the announced records: {}",
+                to_hex(&self.staged)
+            ),
+        };
+        let generation = u64::from_le_bytes([
+            header[26], header[27], header[28], header[29], header[30], header[31], header[32],
+            header[33],
+        ]);
+        let signing_key_id = header[35];
         let c = self.committed.as_ref().map(|c| c.generation);
-        if !generation_rule(h.generation, Some(&d), c, view) {
+        if !generation_rule(generation, Some(&d), c, view) {
             return Verdict::rejected(Code::BadGeneration);
         }
-        if let Err(e) = verify_digest(&d, h.signing_key_id, sig, &self.keys) {
+        if let Err(e) = verify_digest(&d, signing_key_id, sig, &self.keys) {
             return Verdict::rejected(e.code);
         }
         p.calls.commit = 1;
-        p.commit_view = Some((self.staged.clone(), h.generation, d));
+        p.commit_view = Some((self.staged.clone(), generation, d));
         if refuse {
             return Verdict::refused();
         }
         self.committed = Some(Committed {
             bytes: std::mem::take(&mut self.staged),
-            generation: h.generation,
+            generation,
             digest: d,
         });
+        self.counts = Counts::default();
         self.state = State::Idle;
-        let mut body = h.generation.to_le_bytes().to_vec();
+        let mut body = generation.to_le_bytes().to_vec();
         body.extend_from_slice(&d);
         Verdict {
             body,

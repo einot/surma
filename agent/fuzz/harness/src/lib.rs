@@ -18,6 +18,7 @@ mod encode;
 mod examples;
 mod hex;
 mod model;
+mod order;
 mod ruleset_oracles;
 mod session;
 mod spec;
@@ -57,6 +58,7 @@ pub fn run_target(name: &str, data: &[u8]) -> bool {
 /// vector file's limits and keys. A disagreement is an error, not a panic:
 /// it means the file or the crate is wrong, whatever the fuzz targets say.
 pub fn check_vectors() -> Result<(), String> {
+    spec::check_tables();
     let v = vectors::vectors();
     if v.limits != spec::SPEC_LIMITS {
         return Err("vectors.txt: the limits line differs from spec §20".to_string());

@@ -109,6 +109,41 @@ fn ruleset_validator() -> Vec<Seed> {
         b.push(4);
         out.push(seed(format!("vector-{}", v.name), b));
     }
+    // Record sequences from `minimal`: H header, S set, E element, R rule.
+    let first_of = |kind: u8| match records(minimal()) {
+        Some(recs) => match recs.into_iter().find(|(k, _)| *k == kind) {
+            Some((_, rec)) => rec.to_vec(),
+            None => panic!("harness: minimal has no record of kind {kind}"),
+        },
+        None => panic!("harness: minimal is not as long as its header says"),
+    };
+    let orders = [
+        ("order-before-header", "S"),
+        ("order-second-header", "HH"),
+        ("order-element-before-set", "HE"),
+        ("order-rule-before-element", "HSR"),
+        ("order-set-after-element", "HSES"),
+        ("order-set-beyond-count", "HSS"),
+        ("order-element-beyond-count", "HSEE"),
+        ("order-rule-beyond-count", "HSERR"),
+        ("order-incomplete", "HSE"),
+    ];
+    for (name, letters) in orders {
+        let mut b = Vec::new();
+        for l in letters.chars() {
+            let kind = match l {
+                'H' => 0,
+                'S' => 1,
+                'E' => 2,
+                'R' => 3,
+                _ => panic!("harness: bad record letter {l}"),
+            };
+            b.push(kind);
+            b.extend_from_slice(&first_of(kind));
+        }
+        b.push(4);
+        out.push(seed(name, b));
+    }
     out
 }
 
@@ -357,13 +392,22 @@ fn ipc_session() -> Vec<Seed> {
 
     // S9: the ICMP types limit, reached at rule k of `too_many_icmp_types`.
     let icmp = v.by_name("too_many_icmp_types");
-    let k = match surma_ruleset::decode(&icmp.ruleset, LIMITS) {
-        Err(surma_ruleset::Error {
-            code: surma_ruleset::Code::LimitExceeded,
-            record: surma_ruleset::Record::Rule(k),
-        }) => k as usize,
-        other => panic!("harness: too_many_icmp_types gave {other:?} under the session limits"),
+    let Some(k) = crate::ruleset_oracles::icmp_scan(&icmp.ruleset, LIMITS.max_icmp_types)
+        .and_then(|scan| scan.first_over)
+    else {
+        panic!("harness: too_many_icmp_types does not exceed the session's ICMP types limit");
     };
+    let got = surma_ruleset::decode(&icmp.ruleset, LIMITS);
+    let want = Err(surma_ruleset::Error {
+        code: surma_ruleset::Code::LimitExceeded,
+        record: surma_ruleset::Record::Rule(k),
+    });
+    if got != want {
+        panic!(
+            "harness: too_many_icmp_types gave {got:?} under the session limits, wanted {want:?}"
+        );
+    }
+    let k = k as usize;
     let h = &icmp.ruleset;
     let ns = usize::from(u16::from_le_bytes([h[36], h[37]]));
     let ne = u32::from_le_bytes([h[38], h[39], h[40], h[41]]) as usize;
@@ -386,6 +430,34 @@ fn ipc_session() -> Vec<Seed> {
     s.msg(&failsafe(OP_FAILSAFE_ENTER, 4));
     s.msgs(&staging(minimal(), 5).unwrap_or_default());
     out.push(seed_session("failsafe-target", s, ok(9), [1, 1, 2, 0, 0]));
+
+    // X16: a rule before the set and the element, then a set after the
+    // rejection.
+    let m = minimal();
+    let slice = |a: usize, b: usize| match m.ruleset.get(a..b) {
+        Some(x) => x.to_vec(),
+        None => panic!("harness: minimal has no bytes {a}..{b}"),
+    };
+    let mut s = Session::new(0);
+    s.msgs(&[e(1), e(2), e(3)])
+        .msg(&message(OP_SYNC_RULE, &SESSION, 4, &slice(101, 223)))
+        .msg(&message(OP_SYNC_SET, &SESSION, 5, &slice(46, 81)));
+    let mut r = ok(3);
+    r.push((ST_REJECTED, 30, 0));
+    r.push((ST_BAD_STATE, 0, 0));
+    out.push(seed_session("spec-x16", s, r, [0, 0, 0, 0, 0]));
+
+    // X17: a commit with the element and the rule missing.
+    let mut s = Session::new(0);
+    s.msgs(&(1..=5).map(e).collect::<Vec<_>>()).msg(&message(
+        OP_SYNC_COMMIT,
+        &SESSION,
+        6,
+        &m.signature,
+    ));
+    let mut r = ok(5);
+    r.push((ST_REJECTED, 8, 0));
+    out.push(seed_session("spec-x17", s, r, [0, 0, 0, 0, 0]));
 
     out
 }

@@ -3,7 +3,7 @@
 # Supply-chain rules for this file (docs/development.md):
 # - Actions are pinned to full commit SHAs. The only action is actions/checkout.
 # - Toolchains come from pinned versions verified by checksum: Go via
-#   GOTOOLCHAIN and the Go checksum database, Rust via rust-toolchain.toml (the fuzz job: agent/fuzz/rust-toolchain.toml).
+#   GOTOOLCHAIN and the Go checksum database, Rust via rust-toolchain.toml (the fuzz job: agent/fuzz/rust-toolchain.toml, and it checks the nightly's release manifest against a SHA-256 recorded here).
 # - Tools are pinned in tools/go.mod, or downloaded at a fixed version and
 #   checked against a SHA-256 recorded here. The one exception is the
 #   nftables (Tier 2) job's test oracle: three Ubuntu packages at exact
@@ -209,6 +209,18 @@ jobs:
         with:
           persist-credentials: false
 
+      # ADR 0003, D1. The nightly's dated release manifest is
+      # the one whose SHA-256 docs/development.md records. This detects a
+      # manifest replaced on the server. It does not bind rustup, which
+      # fetches the manifest again itself in the next step.
+      - name: Nightly release manifest
+        env:
+          URL: https://static.rust-lang.org/dist/2026-12-01/channel-rust-nightly.toml
+          SHA256: 83821119ab300f6967bb73ce7ea98795598403dfdee4ac132af71f5898b86f7d
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/channel-rust-nightly.toml" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/channel-rust-nightly.toml" | sha256sum --check --strict
+
       # Installs the nightly and the components pinned in
       # agent/fuzz/rust-toolchain.toml. rustup verifies each component's
       # SHA-256 against the release manifest. The system C++ compiler builds
@@ -224,90 +236,65 @@ jobs:
           esac
           c++ --version
 
-      # ADR 0003, D8. Every entry of agent/fuzz/Cargo.lock for a crate that
-      # agent/Cargo.lock also has is byte-identical to that file's entry.
-      # Every other entry is a Surma fuzz package or a crate approved for
-      # fuzzing. No name appears twice, and the file holds only Cargo's
+      # ADR 0003, D8. The program is agent/fuzz/lock-check.awk, which
+      # developers run too. Every entry of agent/fuzz/Cargo.lock for a crate
+      # that agent/Cargo.lock also has is byte-identical to that file's
+      # entry. Every other entry is a Surma fuzz package or a crate approved
+      # for fuzzing. No name appears twice, and the file holds only Cargo's
       # header and [[package]] entries. Entries of agent/Cargo.lock that the
-      # fuzz workspace does not use do not appear.
+      # fuzz workspace does not use do not appear. The awk in use is printed
+      # first.
       - name: Lock file agrees with the agent's
         run: |
-          awk '
-            function fail(msg) { print "lock check: " msg; bad = 1 }
-            function flush() {
-              if (blk != "") {
-                if (which == "agent") { agent[blk] = 1; agentname[nm] = 1 }
-                else { nb++; fb[nb] = blk; pname[nb] = nm; pver[nb] = vr }
-              }
-              blk = ""; nm = ""; vr = ""
-            }
-            # An entry that is not in agent/Cargo.lock may hold only the lines
-            # Cargo writes, each key once. A path package (path = 1) has no
-            # source or checksum and exactly the dependencies in deps. A
-            # registry package comes from crates.io, has a checksum and
-            # depends only on approved crates.
-            function entry(i, path, deps,    L, k, j, s, d, c, got, D, nd) {
-              k = split(fb[i], L, "[|]")
-              got = ""
-              for (j = 2; j <= k; j++) {
-                s = L[j]
-                if (s ~ /^name = "[a-z0-9_-]+"$/) c["name"]++
-                else if (s ~ /^version = "[0-9A-Za-z.+-]+"$/) c["version"]++
-                else if (s == "source = \"registry+https://github.com/rust-lang/crates.io-index\"") c["source"]++
-                else if (s ~ /^checksum = "[0-9a-f]+"$/ && length(s) == 77) c["checksum"]++
-                else if (s == "dependencies = [") c["open"]++
-                else if (s == "]") c["close"]++
-                else if (s ~ /^ "[a-z0-9_-]+( [0-9][0-9A-Za-z.+-]*)?",$/) {
-                  d = s; sub(/^ "/, "", d); sub(/[ "].*$/, "", d)
-                  got = got (got == "" ? "" : " ") d
-                }
-                else fail(pname[i] " " pver[i] ": unexpected line: " s)
-              }
-              if (c["name"] != 1 || c["version"] != 1) fail(pname[i] " " pver[i] ": needs exactly one name and one version")
-              if (c["open"] > 1 || c["open"] != c["close"]) fail(pname[i] " " pver[i] ": malformed dependencies")
-              if (path) {
-                if (c["source"] > 0 || c["checksum"] > 0) fail(pname[i] ": must be a path package, without source or checksum")
-                if (got != deps) fail(pname[i] ": dependencies are [" got "], expected [" deps "]")
-              } else {
-                if (c["source"] != 1 || c["checksum"] != 1) fail(pname[i] " " pver[i] ": needs one crates.io source and one checksum")
-                nd = split(got, D, " ")
-                for (j = 1; j <= nd; j++) if (!(D[j] in approvedname)) fail(pname[i] " " pver[i] ": depends on " D[j] ", which is not approved for fuzzing")
-              }
-            }
-            FNR == 1 { flush(); which = (FILENAME == ARGV[1]) ? "agent" : "fuzz"; inpre = 1 }
-            /[|]/ { fail(FILENAME ":" FNR ": contains |"); next }
-            /^\[/ && $0 != "[[package]]" { fail(FILENAME ":" FNR ": unexpected section " $0); next }
-            $0 == "[[package]]" { flush(); inpre = 0; blk = $0; next }
-            inpre { pre[which] = pre[which] $0 "\n"; next }
-            $0 == "" { flush(); next }
-            blk == "" { fail(FILENAME ":" FNR ": not inside a [[package]] entry: " $0); next }
-            {
-              blk = blk "|" $0
-              if ($0 ~ /^name = "/) { nm = $0; sub(/^name = "/, "", nm); sub(/"$/, "", nm) }
-              if ($0 ~ /^version = "/) { vr = $0; sub(/^version = "/, "", vr); sub(/"$/, "", vr) }
-            }
-            END {
-              flush()
-              split("arbitrary 1.5.0,cc 1.12.0,find-msvc-tools 0.1.16,jobserver 0.1.32,libc 0.2.189,libfuzzer-sys 0.4.13,shlex 2.0.1", A, ",")
-              for (j in A) { approved[A[j]] = 1; split(A[j], P, " "); approvedname[P[1]] = 1 }
-              if (pre["agent"] != pre["fuzz"]) fail("the header before the first [[package]] differs from agent/Cargo.lock")
-              for (i = 1; i <= nb; i++) {
-                id = pname[i] " " pver[i]
-                if (seen[pname[i]]++) fail("more than one entry named " pname[i])
-                if (pname[i] in agentname) {
-                  if (fb[i] in agent) shared++
-                  else fail(id ": differs from every entry of agent/Cargo.lock, which also has " pname[i])
-                }
-                else if (id == "surma-fuzz 0.1.0") { own++; entry(i, 1, "libfuzzer-sys surma-fuzz-harness") }
-                else if (id == "surma-fuzz-harness 0.1.0") { own++; entry(i, 1, "surma-ipc surma-ruleset") }
-                else if (id in approved) { print "approved for fuzzing: " id; entry(i, 0, "") }
-                else fail(id ": not in agent/Cargo.lock and not approved for fuzzing")
-              }
-              if (own != 2) fail("needs exactly one surma-fuzz 0.1.0 and one surma-fuzz-harness 0.1.0")
-              if (!bad) print "lock check: pass, " shared " entries identical to agent/Cargo.lock"
-              exit bad
-            }
-          ' ../Cargo.lock Cargo.lock
+          readlink -f "$(command -v awk)"
+          awk -f lock-check.awk ../Cargo.lock Cargo.lock
+
+      # ADR 0003, D7 step 2. The same program, with this runner's awk, must
+      # refuse each altered copy of Cargo.lock with exit status 1. awk exits
+      # 2 on its own errors, so only 1 counts.
+      - name: Lock check refuses altered lock files
+        run: |
+          set -u
+          d="$RUNNER_TEMP/lock-red"
+          rm -rf "$d"
+          mkdir -p "$d"
+          # One digit of the shared sha2 entry's checksum changed.
+          awk '$0 == "" { p = 0 } $0 == "name = \"sha2\"" { p = 1 }
+            p && /^checksum = "/ { c = substr($0, 13, 1); $0 = substr($0, 1, 12) (c == "0" ? "1" : "0") substr($0, 14); p = 0 }
+            { print }' Cargo.lock >"$d/sha2-checksum.lock"
+          # A second, identical libc entry.
+          { cat Cargo.lock; awk -v RS= 'index($0, "[[package]]\nname = \"libc\"\n") == 1 { print ""; print }' Cargo.lock; } >"$d/libc-twice.lock"
+          # A section other than [[package]].
+          { cat Cargo.lock; printf '\n[metadata]\n'; } >"$d/metadata.lock"
+          # A CRLF line ending, on the name line of the shared sha2 entry.
+          awk '{ if ($0 == "name = \"sha2\"") printf "%s\r\n", $0; else print }' Cargo.lock >"$d/crlf.lock"
+          # A crate that is neither in agent/Cargo.lock nor approved for fuzzing.
+          { cat Cargo.lock; printf '\n[[package]]\nname = "unapproved-crate"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "%064d"\n' 0; } >"$d/unapproved.lock"
+          # A dependency added to the shared sha2 entry.
+          awk '{ print } $0 == "" { p = 0 } $0 == "name = \"sha2\"" { p = 1 }
+            p && $0 == "dependencies = [" { print " \"libc\","; p = 0 }' Cargo.lock >"$d/sha2-deps.lock"
+          n=0
+          for f in "$d"/*.lock; do
+            n=$((n + 1))
+            m="$(basename "$f" .lock)"
+            if cmp -s Cargo.lock "$f"; then
+              echo "red check $m: the copy is identical to Cargo.lock"
+              exit 1
+            fi
+            status=0
+            awk -f lock-check.awk ../Cargo.lock "$f" >"$d/$m.out" 2>&1 || status=$?
+            sed 's/^/  /' "$d/$m.out"
+            if [ "$status" -eq 1 ]; then
+              echo "red check $m: refused (exit status 1)"
+            else
+              echo "red check $m: exit status $status, expected 1"
+              exit 1
+            fi
+          done
+          if [ "$n" -ne 6 ]; then
+            echo "red check: $n altered copies, expected 6"
+            exit 1
+          fi
 
       - name: Formatting
         run: cargo fmt --check
@@ -332,7 +319,9 @@ jobs:
 
       # Instrumented for libFuzzer and AddressSanitizer, with debug
       # assertions and overflow checks. The explicit --target keeps RUSTFLAGS
-      # off build scripts and proc macros.
+      # off build scripts and proc macros. Refuses to build if a variable is
+      # set that would replace these flags, the compiler or the bundled
+      # libFuzzer (ADR 0003, D7).
       - name: Build the fuzz targets
         env:
           RUSTFLAGS: >-
@@ -348,22 +337,50 @@ jobs:
             -Cdebug-assertions=on
             -Coverflow-checks=on
             -Ccodegen-units=1
-        run: cargo build --locked --release --target "$FUZZ_TRIPLE" -p surma-fuzz --bins
+        run: |
+          for v in CARGO_ENCODED_RUSTFLAGS RUSTC CARGO_BUILD_RUSTC RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER \
+            RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CUSTOM_LIBFUZZER_PATH CUSTOM_LIBFUZZER_STD_CXX; do
+            if [ -n "${!v+set}" ]; then
+              echo "$v is set; refusing to build the fuzz targets."
+              exit 1
+            fi
+          done
+          cargo build --locked --release --target "$FUZZ_TRIPLE" -p surma-fuzz --bins
 
       # Seeds generated from testdata/ruleset/vectors.txt and the worked
       # examples of spec §24, and the regression inputs committed under
-      # agent/fuzz/regressions/, written out as files. The tool's list of
-      # targets must be the list this job fuzzes.
+      # agent/fuzz/regressions/, written out as files. The corpus tool's
+      # targets, the binaries the build produced and this job's list must be
+      # the same.
       - name: Seed corpora and regression inputs
         run: |
           set -u
           cargo run --locked --release -p surma-fuzz-harness --bin surma-fuzz-corpus -- "$RUNNER_TEMP/fuzz"
           diff <(printf '%s\n' $FUZZ_TARGETS | LC_ALL=C sort) <(ls "$RUNNER_TEMP/fuzz/seeds" | LC_ALL=C sort)
+          diff <(printf '%s\n' $FUZZ_TARGETS | LC_ALL=C sort) \
+            <(find "target/$FUZZ_TRIPLE/release" -maxdepth 1 -type f -perm -u+x -printf '%f\n' | LC_ALL=C sort)
 
-      # Runs every regression input and every seed.
+      # Runs every regression input and every seed. Refuses to run if a
+      # variable is set that skips the targets' bodies or changes the
+      # sanitizer's behaviour. libFuzzer prints input bytes as text, so the
+      # runner's workflow commands are stopped before any target output
+      # (ADR 0003, D7).
       - name: Replay regression inputs and seeds
         run: |
           set -u
+          for v in RUST_LIBFUZZER_DEBUG_PATH ASAN_OPTIONS LSAN_OPTIONS; do
+            if [ -n "${!v+set}" ]; then
+              echo "$v is set; refusing to run the fuzz targets."
+              exit 1
+            fi
+          done
+          token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          if [ "${#token}" -ne 32 ]; then
+            echo "No token for stop-commands."
+            exit 1
+          fi
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
           w="$RUNNER_TEMP/fuzz"
           for t in $FUZZ_TARGETS; do
             mkdir -p "$w/artifacts/$t"
@@ -371,42 +388,98 @@ jobs:
               -artifact_prefix="$w/artifacts/$t/" "$w/regressions/$t" "$w/seeds/$t"
           done
 
+      # Each target for FUZZ_SECONDS, with the same refusals and the same
+      # stop on workflow commands as the replay. The step fails on a crash;
+      # on fewer than 1,000 executed inputs; on libFuzzer's warning that no
+      # input was interesting, which it prints, and then carries on, when it
+      # sees no coverage; and on a target whose INITED coverage (the cov:
+      # figure once the seeds and regression inputs have run) is below its
+      # floor. A floor is 80% of the target's INITED coverage on this runner,
+      # rounded down to a multiple of ten (ADR 0003, D7; docs/development.md,
+      # Coverage floors). Counts must be plain decimal integers, or the step
+      # fails.
       - name: Fuzz
         run: |
           set -u
+          for v in RUST_LIBFUZZER_DEBUG_PATH ASAN_OPTIONS LSAN_OPTIONS; do
+            if [ -n "${!v+set}" ]; then
+              echo "$v is set; refusing to run the fuzz targets."
+              exit 1
+            fi
+          done
+          token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          if [ "${#token}" -ne 32 ]; then
+            echo "No token for stop-commands."
+            exit 1
+          fi
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
           w="$RUNNER_TEMP/fuzz"
           mkdir -p "$w/logs"
           for t in $FUZZ_TARGETS; do
             case "$t" in
-              ruleset_decode | ruleset_validator) max_len=4096 ;;
-              ruleset_verify) max_len=4161 ;;
-              ipc_frame) max_len=300 ;;
-              ipc_session) max_len=8192 ;;
-              *) echo "No -max_len for $t"; exit 1 ;;
+              ruleset_decode) max_len=4096; cov_floor=880 ;;
+              ruleset_verify) max_len=4161; cov_floor=500 ;;
+              ruleset_validator) max_len=4096; cov_floor=660 ;;
+              ipc_frame) max_len=300; cov_floor=1370 ;;
+              ipc_session) max_len=8192; cov_floor=1550 ;;
+              *) echo "No -max_len or coverage floor for $t"; exit 1 ;;
             esac
+            log="$w/logs/$t.log"
             mkdir -p "$w/corpus/$t" "$w/artifacts/$t"
             status=0
             "target/$FUZZ_TRIPLE/release/$t" -max_total_time="$FUZZ_SECONDS" -max_len="$max_len" \
               -timeout=10 -rss_limit_mb=2048 -print_final_stats=1 \
               -artifact_prefix="$w/artifacts/$t/" \
-              "$w/corpus/$t" "$w/seeds/$t" "$w/regressions/$t" >"$w/logs/$t.log" 2>&1 || status=$?
-            cat "$w/logs/$t.log"
+              "$w/corpus/$t" "$w/seeds/$t" "$w/regressions/$t" >"$log" 2>&1 || status=$?
+            cat "$log"
             if [ "$status" -ne 0 ]; then
               echo "Fuzz target $t failed with exit status $status."
               exit 1
             fi
-            runs="$(sed -n 's/^stat::number_of_executed_units: *//p' "$w/logs/$t.log")"
-            if [ -z "$runs" ] || [ "$runs" -lt 1000 ]; then
-              echo "Fuzz target $t executed only ${runs:-0} inputs."
+            found=0
+            grep -qF 'no interesting inputs were found' "$log" || found=$?
+            if [ "$found" -ne 1 ]; then
+              echo "Fuzz target $t: libFuzzer found no interesting input, or its log could not be read (grep exit status $found)."
+              exit 1
+            fi
+            cov="$(sed -n 's/^#[0-9][0-9]*[[:space:]]INITED cov: \([0-9][0-9]*\) .*$/\1/p' "$log")"
+            runs="$(sed -n 's/^stat::number_of_executed_units: *//p' "$log")"
+            for n in "$cov" "$runs"; do
+              case "$n" in
+                '' | *[!0-9]* | 0*)
+                  echo "Fuzz target $t: its log lacks a single INITED coverage figure or a single executed-inputs count."
+                  exit 1
+                  ;;
+              esac
+            done
+            if [ "${#cov}" -le 9 ] && [ "$cov" -ge "$cov_floor" ]; then
+              echo "Fuzz target $t: INITED coverage $cov, floor $cov_floor."
+            else
+              echo "Fuzz target $t: INITED coverage $cov is below its floor $cov_floor."
+              exit 1
+            fi
+            if [ "${#runs}" -le 18 ] && [ "$runs" -ge 1000 ]; then
+              echo "Fuzz target $t executed $runs inputs."
+            else
+              echo "Fuzz target $t executed only $runs inputs, fewer than 1,000."
               exit 1
             fi
           done
 
       # After a failure, prints each crashing input as hex with the command
-      # that saves it as a regression input (docs/development.md).
+      # that saves it as a regression input (docs/development.md). Workflow
+      # commands are stopped first, as in the steps above.
       - name: Crashing inputs
         if: failure()
         run: |
+          token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          if [ "${#token}" -ne 32 ]; then
+            echo "No token for stop-commands."
+            exit 1
+          fi
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
           shopt -s nullglob
           for f in "$RUNNER_TEMP"/fuzz/artifacts/*/*; do
             t="$(basename "$(dirname "$f")")"
@@ -414,4 +487,5 @@ jobs:
             hex="$(od -An -v -tx1 "$f" | tr -d ' \n')"
             echo "Fuzz target $t, $name, $(wc -c <"$f") bytes. To keep it as a regression input, run from the repository root:"
             echo "mkdir -p agent/fuzz/regressions/$t && printf '%s\n' $hex > agent/fuzz/regressions/$t/$name.hex"
+            echo "Then replay it as in docs/development.md, Fuzzing the Rust agent, Regression inputs."
           done
