@@ -1827,8 +1827,9 @@ Not designed here; recorded so that they are not lost.
    procedure (`docs/controller-recovery-design.md`) should recognise it is
    for that document.
 7. Packet-path tests and boot tests on the baseline kernels (Tier 3).
-8. Rust fuzzing remains off (`CLAUDE.md`); the codec's decoders of kernel
-   replies are candidates once it is on.
+8. Rust fuzzing is on for the IPC parser and the ruleset format (ADR
+   0003); the codec's decoders of kernel replies are candidates for further
+   targets (ADR 0003, Consequences).
 
 ## Netlink encoding
 
