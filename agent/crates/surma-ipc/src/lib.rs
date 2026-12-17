@@ -34,7 +34,7 @@ pub const MAX_IPC_MESSAGE: usize = 256;
 /// Size of the `ResponseStatus` that starts every response payload (§17).
 pub const RESPONSE_STATUS_SIZE: usize = 4;
 /// Size of the `Status` body of a `GET_STATUS` response (§19).
-pub const STATUS_SIZE: usize = 77;
+pub const STATUS_SIZE: usize = 81;
 /// Size of the `CommitResult` body of a `SYNC_COMMIT` response (§19).
 pub const COMMIT_RESULT_SIZE: usize = 40;
 /// Set in the operation byte of a response (§17 Operation codes).
@@ -256,6 +256,7 @@ pub struct Status {
     pub max_sets: u16,
     pub max_set_elements: u32,
     pub max_rules: u32,
+    pub max_icmp_types: u32,
 }
 
 /// The kernel refused a netlink batch (§17 `APPLY_FAILED`).

@@ -753,6 +753,7 @@ impl<K: Kernel> Backend for NftBackend<K> {
             max_sets: u16::try_from(self.limits.max_sets).unwrap_or(u16::MAX),
             max_set_elements: self.limits.max_set_elements,
             max_rules: self.limits.max_rules,
+            max_icmp_types: self.limits.max_icmp_types,
         }
     }
 }

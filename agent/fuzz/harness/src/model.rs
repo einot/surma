@@ -114,9 +114,9 @@ fn generation_rule(g: u64, d: Option<&[u8; 32]>, committed: Option<u64>, v: &Tab
     }
 }
 
-/// The 77-byte Status of E8, at the offsets of §19.
+/// The 81-byte Status of E8, at the offsets of §19.
 pub fn e8_status_bytes() -> Vec<u8> {
-    let mut b = vec![0u8; 77];
+    let mut b = vec![0u8; 81];
     b[0..8].copy_from_slice(&42u64.to_le_bytes());
     b[8] = 1;
     b[9] = 1;
@@ -133,6 +133,7 @@ pub fn e8_status_bytes() -> Vec<u8> {
     b[67..69].copy_from_slice(&1024u16.to_le_bytes());
     b[69..73].copy_from_slice(&16384u32.to_le_bytes());
     b[73..77].copy_from_slice(&4096u32.to_le_bytes());
+    b[77..81].copy_from_slice(&4096u32.to_le_bytes());
     b
 }
 

@@ -554,16 +554,16 @@ fn status_response(st: Status) -> Reply {
     r
 }
 
-/// Checks every field at its §19 offset in the 77-byte body.
+/// Checks every field at its §19 offset in the 81-byte body.
 fn check_status(r: &Reply, s: &Status) {
     assert_eq!(r.status, StatusCode::Ok);
-    assert_eq!(r.raw.len(), 111, "length 111");
-    assert_eq!(r.payload_len(), 81, "payload_len 81");
+    assert_eq!(r.raw.len(), 115, "length 115");
+    assert_eq!(r.payload_len(), 85, "payload_len 85");
     assert_eq!(r.op(), 0x83);
     assert_eq!(r.session(), SESSION);
     assert_eq!(&r.raw[30..34], &[0, 0, 0, 0]);
     let b = r.body();
-    assert_eq!(b.len(), 77, "Status is 77 bytes");
+    assert_eq!(b.len(), 81, "Status is 81 bytes");
     assert_eq!(&b[0..8], &s.active_generation.to_le_bytes(), "offset 0");
     assert_eq!(b[8], s.enforcement_mode, "offset 8");
     assert_eq!(b[9], s.table_state, "offset 9");
@@ -584,6 +584,7 @@ fn check_status(r: &Reply, s: &Status) {
     assert_eq!(&b[67..69], &s.max_sets.to_le_bytes(), "offset 67");
     assert_eq!(&b[69..73], &s.max_set_elements.to_le_bytes(), "offset 69");
     assert_eq!(&b[73..77], &s.max_rules.to_le_bytes(), "offset 73");
+    assert_eq!(&b[77..81], &s.max_icmp_types.to_le_bytes(), "offset 77");
 }
 
 #[test]
@@ -616,6 +617,7 @@ fn get_status_encodes_extreme_values() {
         max_sets: u16::MAX,
         max_set_elements: u32::MAX,
         max_rules: u32::MAX,
+        max_icmp_types: u32::MAX,
     };
     let r = status_response(clone_status(&s));
     check_status(&r, &s);
@@ -644,6 +646,7 @@ fn get_status_encodes_all_zero_values() {
         max_sets: 0,
         max_set_elements: 0,
         max_rules: 0,
+        max_icmp_types: 0,
     };
     let r = status_response(clone_status(&s));
     check_status(&r, &s);
@@ -673,6 +676,7 @@ fn get_status_encodes_distinct_values_so_that_no_two_fields_can_be_swapped() {
         max_sets: 0x6162,
         max_set_elements: 0x7172_7374,
         max_rules: 0x8182_8384,
+        max_icmp_types: 0xb1b2_b3b4,
     };
     let r = status_response(clone_status(&s));
     check_status(&r, &s);
@@ -680,6 +684,26 @@ fn get_status_encodes_distinct_values_so_that_no_two_fields_can_be_swapped() {
     assert_eq!(hx(&r.body()[0..8]), "0807060504030201");
     assert_eq!(hx(&r.body()[12..16]), "0d0c0b0a");
     assert_eq!(hx(&r.body()[73..77]), "84838281");
+    assert_eq!(hx(&r.body()[77..81]), "b4b3b2b1");
+}
+
+/// Spec §19 and §24 E8: `max_icmp_types` is appended after the E8 fields, at
+/// offset 77, and every earlier offset is unchanged.
+#[test]
+fn get_status_appends_max_icmp_types_after_the_e8_fields() {
+    let s = Status {
+        max_icmp_types: 0x0102_0304,
+        ..e8_status()
+    };
+    let r = status_response(clone_status(&s));
+    check_status(&r, &s);
+    let body = r.body();
+    assert_eq!(
+        hx(&body[0..77]),
+        hx(&e_response(8)[34..111]),
+        "offsets 0..77 are those of E8"
+    );
+    assert_eq!(hx(&body[77..81]), "04030201");
 }
 
 #[test]

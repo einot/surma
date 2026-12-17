@@ -564,10 +564,10 @@ fn every_response_has_version_1_flags_0_and_a_consistent_length() {
         assert_eq!(usize::from(r.payload_len()), r.raw.len() - 30);
         assert_eq!(r.raw[30], r.status.code());
     }
-    // The bodies of OK responses: GET_STATUS 77 bytes, payload_len 81.
+    // The bodies of OK responses: GET_STATUS 81 bytes, payload_len 85.
     let r = rig.send(&rq(OP_GET_STATUS, 10, &[]));
-    assert_eq!(r.raw.len(), 111);
-    assert_eq!(r.payload_len(), 81);
+    assert_eq!(r.raw.len(), 115);
+    assert_eq!(r.payload_len(), 85);
     assert_eq!(r.op(), 0x83);
 }
 
