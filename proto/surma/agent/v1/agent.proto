@@ -103,10 +103,14 @@ message Drift {
   string summary = 2;
 }
 
+// The Firewall Helper's limits for one ruleset, as it reports them in its
+// Status (spec §19 Status, §20 Limits).
 message Limits {
   uint32 max_sets = 1;
   uint32 max_set_elements = 2;
   uint32 max_rules = 3;
+  // ICMP types in lists, counted as in spec §20 Limits (MAX_ICMP_TYPES).
+  uint32 max_icmp_types = 4;
 }
 
 message AgentError {

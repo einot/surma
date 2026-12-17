@@ -19,7 +19,8 @@
   2026-10-05, moving the controller's recovery procedure to
   `docs/controller-recovery-design.md` (Amendment of 2026-10-05, third
   round, below); the design is closed for this pull request (Open items
-  for Milestone 1b, below)
+  for Milestone 1b, below); 2026-12-17, adding `max_icmp_types` to
+  `Status` for issue einot/surma#106 (Amendment of 2026-12-17, below)
 - Scope: Milestone 1a, implementation step 2 of
   `docs/linux-agent-security-spec.md` §57 ("IPC parser and state machine,
   with fuzz targets")
@@ -34,7 +35,9 @@
   §44, §56 and §58 and ARCHITECTURE.md §8.4 step 3, its second round
   changes §42, §44 and §56 and ARCHITECTURE.md §8.4 step 3, and its third
   round moves the controller's procedure out of §42, §44, §56 and
-  ARCHITECTURE.md §8.4 step 3 into `docs/controller-recovery-design.md`
+  ARCHITECTURE.md §8.4 step 3 into `docs/controller-recovery-design.md`;
+  the amendment of 2026-12-17 changes §17, §19 and §24, ARCHITECTURE.md
+  §9.3 and `proto/surma/agent/v1/agent.proto`
 - Implemented by: `agent/crates/surma-ipc` (new)
 
 ## Context
@@ -76,8 +79,9 @@ The spec sections above now define the wire format completely. In summary:
    carries the ruleset rejection code as a number.
 4. **Payloads (§19).** `Hello` (18 bytes), `StartupComplete` (1 byte),
    `Signature` (64 bytes), `CommitResult` (40 bytes), `Status` (77 bytes,
-   field order unchanged); PING, GET_STATUS, SYNC_ABORT and FAILSAFE_* have
-   empty payloads.
+   field order unchanged; 81 bytes since the amendment of 2026-12-17,
+   which appends `max_icmp_types`); PING, GET_STATUS, SYNC_ABORT and
+   FAILSAFE_* have empty payloads.
 5. **Sessions and request IDs (§21, §22).** Expected session ID is zero
    before HELLO and the stored one after; constant-time comparison;
    HELLO once per process. Request IDs strictly increase, with gaps
@@ -127,7 +131,7 @@ pub const PROTOCOL_VERSION: u8 = 1;
 pub const HEADER_SIZE: usize = 30;
 pub const MAX_IPC_MESSAGE: usize = 256;
 pub const RESPONSE_STATUS_SIZE: usize = 4;
-pub const STATUS_SIZE: usize = 77;
+pub const STATUS_SIZE: usize = 81;
 pub const COMMIT_RESULT_SIZE: usize = 40;
 pub const RESPONSE_BIT: u8 = 0x80;
 pub const ERROR_OPERATION: u8 = 0xFF;
@@ -223,6 +227,7 @@ pub struct Status {
     pub max_sets: u16,
     pub max_set_elements: u32,
     pub max_rules: u32,
+    pub max_icmp_types: u32,
 }
 
 /// The kernel refused a batch; errno as in §17 (0 if none or > u16::MAX).
@@ -950,6 +955,49 @@ here so that the numbering has no gaps.
 66. Moved to docs/controller-recovery-design.md on 2026-10-05.
 67. Moved to docs/controller-recovery-design.md on 2026-10-05.
 
+Assumptions 68-72 were added by the amendment of 2026-12-17 (the ICMP
+type limit in `Status`).
+
+68. **`max_icmp_types` is appended to `Status`, at offset 77.** Issue
+    einot/surma#106 and ADR 0002 U4 asked for four more bytes, not for
+    their place. Appending keeps every earlier offset, so the first 77
+    bytes of E8 and the tests that pin them stay as they were, and the
+    four limits stay together in the order of §20. *Architect's choice.*
+69. **`max_icmp_types` is a `u32`**, like `max_set_elements`, `max_rules`,
+    `Limits::max_icmp_types` in `surma-ruleset` and the `uint32` of
+    `agent.proto`. The backend can therefore report every value it can be
+    configured with, without the clamp that `max_sets`, a `u16`, needs.
+    *Architect's choice.*
+70. **Every value of the four limits is in range** for the response checks
+    of §17. §19 never said what "in range" means for the three earlier
+    limits; this reads it as the whole range of each field's type, and §19
+    now says so for all four. The alternative, that the Network Agent
+    require the limits it was built with, was not taken: the helper's
+    limits come from `Config` (Public API above), the Network Agent
+    forwards them rather than judges them, and the helper checks every
+    limit itself whatever it reports (§20). *Architect's judgement call;
+    it adds no check and removes none.*
+71. **No version constant changes.**
+    - `PROTOCOL_VERSION` stays 1. The Network Agent and the Firewall
+      Helper are one executable, forked from one process, so they cannot
+      disagree about this protocol (§17 Version; §8, §51). Nothing has
+      been released, so no peer uses the 77-byte layout (ADR 0002, U4:
+      "before the first release"). A disagreement, however it arose,
+      still fails closed: the Network Agent accepts an `OK` body only of
+      exactly the §19 size (§17 Response checks).
+    - The helper schema (`HELPER_SCHEMA` in `surma-nft`) identifies the
+      fixed parts of the kernel table (§42 Table marker), none of which
+      change.
+    - The ruleset format version and feature bits stay, because the limits
+      are not part of the encoding (§20; ADR 0002, U3, "No new format
+      version"). `testdata/ruleset/vectors.txt` does not change.
+72. **`Limits.max_icmp_types` in `agent.proto` carries the IPC field
+    unchanged, and its absence is given no meaning.** In proto3 a
+    `uint32` that was not sent reads as 0, which is also a valid limit.
+    No agent without the field exists, because nothing has been released.
+    What the controller does with the field is outside this change, as
+    scoped for issue einot/surma#106.
+
 ## Amendment of 2026-09-30: reload at equal generation
 
 ### Problem
@@ -1468,6 +1516,64 @@ note.
   controller code.
 - **Public API change:** none, and the `lib.rs` doc-comment text is
   unchanged.
+
+## Amendment of 2026-12-17: the ICMP type limit in `Status`
+
+The user decided on 2026-12-14 that the agent reports its limit on ICMP
+types in lists, `MAX_ICMP_TYPES` (spec §20), to the controller, as a
+separate small change before the first release (ADR 0002, U3 and U4).
+The owner approved issue einot/surma#106 the same day. Its text: "Add the
+limit to the helper's IPC Status message (four bytes) and one field to the
+limits message in `agent.proto`." ADR 0002 U4 proposed four more bytes in
+`Status` (77 to 81) and a field 4 in `Limits`, and left the details to
+this change.
+
+### Decision
+
+- `Status` (§19) gains `max_icmp_types: u32` as its last field, at offset
+  77, little-endian like every other field. It is the `max_icmp_types` of
+  the limits the helper was started with, as `max_sets`,
+  `max_set_elements` and `max_rules` are theirs (assumptions 68, 69).
+- `Status` is 81 bytes (`STATUS_SIZE`). A `GET_STATUS` response has
+  `payload_len` 85 and is 115 bytes, still the largest response (§17) and
+  within `MAX_IPC_MESSAGE` (256), which does not change. No buffer of §18
+  changes.
+- Any value of a limit's type is in range for the Network Agent's response
+  checks (§17); §19 now says so for all four limits (assumption 70).
+- E8 (§24) shows the field, `00100000` (4096), with the new lengths.
+- `Limits` in `proto/surma/agent/v1/agent.proto` gains
+  `uint32 max_icmp_types = 4`, which the Network Agent fills from the
+  field unchanged; ARCHITECTURE.md §9.3 lists it (assumption 72).
+- No version constant changes (assumption 71).
+
+### Why it stays fail-closed
+
+- The Network Agent accepts an `OK` `GET_STATUS` response only if its
+  body has exactly the §19 size (§17 Response checks). A helper and an
+  agent that disagreed about the layout would fail that check, and the
+  agent would treat the channel as failed (§43) instead of reading a field
+  at the wrong offset. Within one build they cannot disagree, because both
+  processes are one executable (§17 Version).
+- The field only informs the controller. A wrong value cannot widen what
+  the helper accepts: the helper checks every limit itself, whatever it
+  reports (§20), and a ruleset over its limit is still refused whole with
+  `limit_exceeded`.
+- The field adds four bytes to a fixed-size body. No length on the wire
+  sizes an allocation or a copy (§18).
+
+### Public API change
+
+- `STATUS_SIZE` is 81.
+- `Status` gains `pub max_icmp_types: u32` as its last field, after
+  `max_rules`. Every place that builds a `Status` must set it: the
+  nftables backend reports its configured `limits.max_icmp_types`; test
+  fixtures and the fuzzing harness's fake backend and model set it as E8
+  does (4096).
+- Nothing else in the public API changes: no other type, constant,
+  function, trait method, status code, rejection code or machine
+  behaviour. The `Backend::status` doc comment is unchanged.
+  `Machine::record_capacity` and its rule are unchanged, because
+  `MAX_ICMP_TYPES` sizes no record buffer (§18).
 
 ## Open items for Milestone 1b
 

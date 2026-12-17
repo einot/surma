@@ -651,7 +651,7 @@ A maximum message size SHALL be defined at compile time:
 const MAX_IPC_MESSAGE: usize = 256;
 ```
 
-The largest request is `SYNC_RULE` (152 bytes) and the largest response is the answer to `GET_STATUS` (111 bytes).
+The largest request is `SYNC_RULE` (152 bytes) and the largest response is the answer to `GET_STATUS` (115 bytes).
 
 Every response fits in one message and carries the `request_id` of the request it answers. The only exception is the answer to a message too short to contain a `request_id` (Responses, below).
 
@@ -856,7 +856,7 @@ Policy is always sent as a complete **ruleset**, never as individual changes. Th
 Operation         Code  Request payload   Size   Response body (OK)   Size
 HELLO             0x01  Hello               18   none                    0
 PING              0x02  none                 0   none                    0
-GET_STATUS        0x03  none                 0   Status                 77
+GET_STATUS        0x03  none                 0   Status                 81
 SYNC_BEGIN        0x10  RulesetHeader       46   none                    0
 SYNC_SET          0x11  SetDecl             35   none                    0
 SYNC_ELEMENT      0x12  SetElement          20   none                    0
@@ -1015,7 +1015,7 @@ Exactly:
 ### Status
 
 ```
-struct Status {                                // 77 bytes; offset in bytes
+struct Status {                                // 81 bytes; offset in bytes
     active_generation:     u64,        //  0   0 if no ruleset is active
     enforcement_mode:      u8,         //  8   0 = none, ENFORCE = 1, AUDIT = 2
     table_state:           u8,         //  9   PRESENT = 1 | ABSENT = 2 | SCHEMA_OUTDATED = 3
@@ -1032,10 +1032,11 @@ struct Status {                                // 77 bytes; offset in bytes
     max_sets:              u16,        // 67
     max_set_elements:      u32,        // 69
     max_rules:             u32,        // 73
+    max_icmp_types:        u32,        // 77
 }
 ```
 
-The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. `protected` describes the table now, not the history of the process: it is 1 exactly while the helper's current view of the table (§42) shows it present with the current schema and the observation that set the view, an accepted batch or a consistent read (§25 Reading the table), found its table flags 0. It is therefore 0 while the table is absent, schema-outdated (including after `STARTUP_COMPLETE`, which is accepted only then) or dormant, and it becomes 1 again as soon as a batch succeeds or a read finds the table in place; a re-apply that the kernel keeps refusing leaves it 0. A read that stays inconsistent leaves it as it was, but once reads have stayed inconsistent for 10 seconds it becomes 0 until the next accepted batch or consistent read (§42, Inconclusive reads), because the helper then no longer knows that the table is in place. `protected` 0 beside `table_state` PRESENT therefore means a dormant table or one that could not be read. `protected` does not include `drift_detected`, which reports separately whether the helper has evidence that the table differs from the target (§42). `max_sets`, `max_set_elements` and `max_rules` are the helper's limits (§20). `MAX_ICMP_TYPES` has no field yet: the user decided on 2026-12-14 that the agent reports it to the controller, as a separate change before the first release (ADR 0002, U4; issue einot/surma#106). That change has not been made. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
+The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. `protected` describes the table now, not the history of the process: it is 1 exactly while the helper's current view of the table (§42) shows it present with the current schema and the observation that set the view, an accepted batch or a consistent read (§25 Reading the table), found its table flags 0. It is therefore 0 while the table is absent, schema-outdated (including after `STARTUP_COMPLETE`, which is accepted only then) or dormant, and it becomes 1 again as soon as a batch succeeds or a read finds the table in place; a re-apply that the kernel keeps refusing leaves it 0. A read that stays inconsistent leaves it as it was, but once reads have stayed inconsistent for 10 seconds it becomes 0 until the next accepted batch or consistent read (§42, Inconclusive reads), because the helper then no longer knows that the table is in place. `protected` 0 beside `table_state` PRESENT therefore means a dormant table or one that could not be read. `protected` does not include `drift_detected`, which reports separately whether the helper has evidence that the table differs from the target (§42). `max_sets`, `max_set_elements`, `max_rules` and `max_icmp_types` are the helper's limits (§20); the Network Agent reports all four to the controller (`Limits` in `proto/surma/agent/v1/agent.proto`; for `max_icmp_types`, the user's decision of 2026-12-14, ADR 0002, U4). Any value of their types is in range. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
 
 The Network Agent polls `GET_STATUS` (every 30 seconds by default) and reports changes to the controller. The helper never sends unsolicited messages.
 
@@ -1534,14 +1535,14 @@ Response
 f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050   digest
 ```
 
-**E8. GET_STATUS**, request_id 8 (30 bytes, response 111 bytes). IDLE → IDLE. The helper supplies: generation 42, ENFORCE, table present, protected, failsafe inactive, 3 restores, drift detected, 2 foreign base chains, kernel generation 0x1234, the digest from E7, helper schema 1, format version 1, no features, the limits above.
+**E8. GET_STATUS**, request_id 8 (30 bytes, response 115 bytes). IDLE → IDLE. The helper supplies: generation 42, ENFORCE, table present, protected, failsafe inactive, 3 restores, drift detected, 2 foreign base chains, kernel generation 0x1234, the digest from E7, helper schema 1, format version 1, no features, the limits above.
 
 ```
 Request
 01 03 0000 S 0800000000000000 0000
 
 Response
-01 83 0000 S 0800000000000000 5100
+01 83 0000 S 0800000000000000 5500
 00 00 0000                         OK
 2a00000000000000                   active_generation 42
 01                                 enforcement_mode ENFORCE
@@ -1559,6 +1560,7 @@ f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050   ruleset_diges
 0004                               max_sets 1024
 00400000                           max_set_elements 16384
 00100000                           max_rules 4096
+00100000                           max_icmp_types 4096
 ```
 
 **E9. Reload after a service restart** (§19 generation rule, case d; §42). The common setup, except that the helper's view of the table is present with the current schema, marker generation 42 and marker digest `f213bfa74b808a28be96fefc87dd51ace2dbb05a39226ce74e79f9faa482a050` (the digest from E7), failsafe inactive. This is a fresh process, so nothing is committed. E1-E7 are sent unchanged, and every response is byte for byte the one shown for E1-E7. E3 is accepted at `SYNC_BEGIN` because its generation equals the marker's and nothing is committed; E7 is accepted because the digest of the staged records equals the marker's and the signature verifies. The commit is carried out: the backend applies the ruleset (the table is replaced by the identical ruleset), and afterwards the helper holds generation 42 with that digest. E3's request sent again with request_id 8 is then rejected, as in X15:

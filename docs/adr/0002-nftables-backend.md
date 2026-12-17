@@ -19,8 +19,8 @@
   decided T3 on 2026-12-13: options A, B and C together. The design that
   follows is in "Revisions for the T3 decision" (U1-U5); where it differs
   from the text before it, it wins. The user decided U4 on 2026-12-14: the
-  agent will report the new limit, in a separate change that has not been
-  made yet. Options A, B and C are implemented. Revised on
+  agent reports the new limit, in a separate change, made on 2026-12-17
+  (U4). Options A, B and C are implemented. Revised on
   2026-12-14: "Revisions after the measurement at the limits" (V1, the
   measurement; V2, reads that stay inconsistent), which wins over the text
   before it. The user decided on 2026-12-15, as the architect recommended:
@@ -1264,13 +1264,16 @@ list the choices. None needs a new dependency or dependency feature.
     machine.
 - **U4. Reporting the new limit.** **Decided by the user on 2026-12-14: the
   agent reports the ICMP limit to the controller, as a separate small change
-  before the first release (issue einot/surma#106).** The change has not
-  been made: the helper's `Status` and the agent's `Limits` message in
-  `proto/` still carry the three old limits only. As proposed, the new one
-  is four more bytes in `Status` (77 to 81) and a field 4 in `Limits`; that
-  change settles the details. Until then, a controller with a larger limit
-  than the helper's learns of it from a rejected ruleset
-  (`limit_exceeded`): closed, but late.
+  before the first release (issue einot/surma#106).** Made on 2026-12-17,
+  in the change for that issue: the helper's `Status` gains
+  `max_icmp_types: u32` as its last field, at offset 77, so it grows from
+  77 to 81 bytes and the `GET_STATUS` response from 111 to 115 (spec §17,
+  §19, §24 E8); the agent's `Limits` message in `proto/` gains
+  `uint32 max_icmp_types = 4`. No version changes: not the IPC protocol
+  version, the helper schema or the format version. The details and their
+  reasons are in ADR 0001, Amendment of 2026-12-17. Before the change, a
+  controller with a larger limit than the helper's learned of it only from
+  a rejected ruleset (`limit_exceeded`): closed, but late.
 - **U5. Who counts as a listener.** T2 said "in the network namespace".
   That is wrong: the kernel keeps one listener mask per netlink protocol
   for the whole host, so a listener in any network namespace makes every
