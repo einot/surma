@@ -286,7 +286,11 @@ environment. Without it, all of these act before a step's first line,
 where no refusal can see them: an exported function named like a command
 the checks use, such as `exit`, or named `command`, or `SHELLOPTS=noexec`,
 which makes bash read the step without running it and pass, would defeat
-the checks.
+the checks. The session's runs of these steps on a Linux VM showed each of
+these, and that `-p` stops them (ADR 0003, Sources). bash still reads
+`POSIXLY_CORRECT` and `BASH_COMPAT` in privileged mode; the session's
+check found that neither changes what the three steps do, and both are
+trusted (below).
 
 These refusals, and privileged mode, catch a stray or misconfigured
 setting: one in the runner image or the workflow, or one that an earlier
@@ -294,9 +298,27 @@ step wrote to `$GITHUB_ENV` or `$GITHUB_PATH` by mistake. They do not
 defend against a hostile earlier step in the same job, which runs as the
 same user and could just as well change `~/.rustup`, `~/.cargo`, the
 extracted crate sources, the compiler or `bash` itself directly. Within
-that limit `HOME`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `CARGO_HOME`
-and `RUSTUP_HOME` are trusted as the runner's environment (ADR 0003,
-assumption 20).
+that limit `HOME`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `CARGO_HOME`,
+`RUSTUP_HOME`, `POSIXLY_CORRECT`, `BASH_COMPAT` and `EXECIGNORE` are
+trusted as the runner's environment (ADR 0003, assumption 20).
+`EXECIGNORE`, which hides commands from bash's search of `PATH`, is
+trusted on reasoning, not on a test: hiding a command either fails the
+step or runs another file of that name from `PATH`, which a change to
+`PATH` could do as well.
+
+Only the build, replay and fuzz steps run in privileged mode. Every other
+run step, in the fuzzing job and in the Go, Rust and nftables jobs, runs
+under a shell that runs the `BASH_ENV` file, imports exported functions
+and honours `SHELLOPTS` and `BASHOPTS`, so a stray setting of one of them
+could make such a step pass without running, the Rust job's `cargo deny`
+check included. A setting that reaches the whole workflow (from the runner
+image or the workflow's top-level `env:`) also reaches the fuzzing job's
+build step, which refuses it and fails the run, although the other jobs
+still show as passed; that refusal is what catches it, as long as every
+job runs on the same image with the same top-level environment. A setting
+that reaches only one other job (its own `env:`, or a write to
+`$GITHUB_ENV` by one of its steps) is not caught; adding one to `ci.yml`
+is a reviewed change. This is a recorded limit (ADR 0003, assumption 20).
 
 ADR 0003, D7 and assumptions 20 and 29, gives the reasons and the full
 lists. Two checks then confirm what the refusals protect:

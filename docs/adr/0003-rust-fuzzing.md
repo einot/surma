@@ -251,12 +251,27 @@ The `fuzz` job in `.github/workflows/ci.yml`, in `agent/fuzz/`:
 
 Steps 5, 7 and 8 run in bash's privileged mode. Their `shell` is
 `bash --noprofile --norc -p -eo pipefail {0}`: the command GitHub runs for
-`shell: bash`, with `-p` added (Sources). In that mode bash does not run
-the file that `BASH_ENV` names, imports no exported function, and ignores
+`shell: bash`, with `-p` added (Sources), which is the line the CI run on
+1fff2ab shows for these three steps. In that mode bash does not run the
+file that `BASH_ENV` names, imports no exported function, and ignores
 `SHELLOPTS` and `BASHOPTS` from the environment, so none of them can act
 before a step's first line, where no check in the step could see it
-(assumption 20). Step 5's refusals of the same variables stay as a second
-layer.
+(assumption 20). The manual says so, and the session's runs of 1fff2ab's
+steps on a Linux VM showed it (Sources). Step 5's refusals of the same
+variables stay as a second layer. bash still reads `POSIXLY_CORRECT` and
+`BASH_COMPAT` in privileged mode. They are trusted as the runner's
+environment: the session's check found that neither changes what the
+three steps do (assumption 20).
+
+Only these three steps run in privileged mode. Every other run step, in
+this job and in the `go`, `rust` and `nftables` jobs, runs under a shell
+line without `-p`, which runs the `BASH_ENV` file, imports exported
+functions and honours `SHELLOPTS` and `BASHOPTS`. A stray setting of one
+of them could make such a step pass without running, the `rust` job's
+`cargo deny` check included. A setting that reaches the whole workflow
+also reaches step 5, which refuses it and fails the run; that refusal is
+what catches it. A setting that reaches only another job is not caught
+(assumption 20).
 
 Steps 7 and 8 refuse to run if `RUST_LIBFUZZER_DEBUG_PATH`, `ASAN_OPTIONS`
 or `LSAN_OPTIONS` is set. Steps 7 to 9 stop the runner's processing of
@@ -425,11 +440,13 @@ earlier ADR, except where an item names a decision of the user.
       before the script's first line, among them `noexec`, with which bash
       reads the script without running it and exits 0. Any of them can
       replace what the step runs, its checks included (senior security
-      audit of 896202f; review and senior security audit of 1d79768).
+      audit of 896202f; review and senior security audit of 1d79768; the
+      session's VM runs, Sources).
     CI refuses to run the targets while one of the first two kinds is set,
     and to build while one of the others is set or such a file exists;
-    the shell of the build, replay and fuzz steps also ignores the shell's
-    variables (D7; the lists are in assumption 29). Refusing the file also
+    the shell of the build, replay and fuzz steps also ignores `BASH_ENV`,
+    exported functions, `SHELLOPTS` and `BASHOPTS`, but no other step has
+    that shell (D7; the lists are in assumption 29). Refusing the file also
     covers `include`, which only a file can set. `--config` on Cargo's
     command line would override both variables and files. The workflow's
     cargo command lines pass none, and they are reviewed code, so nothing
@@ -460,8 +477,9 @@ earlier ADR, except where an item names a decision of the user.
     environment and are not refused, as in every other job: `HOME`,
     `PATH` (which `$GITHUB_PATH` extends, and in which GitHub looks for
     `bash`), `LD_PRELOAD`, `LD_LIBRARY_PATH`, `CARGO_HOME`, `RUSTUP_HOME`,
-    and which compiler is installed (assumption 29 says what `HOME`,
-    `CARGO_HOME` and `RUSTUP_HOME` select).
+    `POSIXLY_CORRECT`, `BASH_COMPAT` and `EXECIGNORE` (below), and which
+    compiler is installed (assumption 29 says what `HOME`, `CARGO_HOME`
+    and `RUSTUP_HOME` select).
     No check inside a step can see what bash does before the step's first
     line. Started without privileged mode, bash first runs the file that
     `BASH_ENV` names, imports exported functions, and turns on the options
@@ -473,12 +491,25 @@ earlier ADR, except where an item names a decision of the user.
     build step prints its refusal and builds anyway); or `SHELLOPTS`
     holding `noexec`, with which bash reads the step without running a
     line of it and the step passes (review and senior security audit of
-    1d79768). The build, replay and fuzz steps therefore run in privileged
+    1d79768). The session's runs of 1fff2ab's build step on a Linux VM,
+    under the shell line without `-p`, showed each of these: a `BASH_ENV`
+    file that unset `BASH_ENV` ran and the step built; with the `exit`
+    function the step printed its refusal and built; a `command` function
+    that dropped `BASH_FUNC_` names from `env`'s output hid them, and the
+    step built; and with `SHELLOPTS=noexec` the step printed nothing and
+    exited 0 (Sources). The build, replay and fuzz steps therefore run in
+    privileged
     mode (D7): their shell is GitHub's command for `shell: bash`,
     `bash --noprofile --norc -eo pipefail {0}`, with `-p` added. In that
     mode bash does not process the `BASH_ENV` and `ENV` files, imports no
     function from the environment, and ignores `SHELLOPTS`, `BASHOPTS`,
-    `CDPATH` and `GLOBIGNORE` if they are in it (Sources). `-p` also keeps
+    `CDPATH` and `GLOBIGNORE` if they are in it (Sources). The session's VM
+    runs under the line with `-p` showed this for `BASH_ENV`, exported
+    functions, `SHELLOPTS` and `BASHOPTS`: no `BASH_ENV` file ran, no
+    function was imported and neither option was applied; the build step
+    refused `BASH_ENV`, `BASH_FUNC_exit%%`, `BASH_FUNC_command%%` and
+    `SHELLOPTS`; and with `SHELLOPTS=noexec` the fuzz step ran its targets
+    (Sources). `-p` also keeps
     an effective user id that differs from the real one, which bash would
     otherwise reset; on the runner the two are the same, so that changes
     nothing. The three steps do not use `cd`, and the only words they
@@ -489,6 +520,49 @@ earlier ADR, except where an item names a decision of the user.
     depend on the shell line; the replay and fuzz steps refuse none of
     them. Privileged mode has the same limit as the refusals: a hostile
     earlier step can change the files these steps use, or `bash` itself.
+    Privileged mode covers only the build, replay and fuzz steps; the CI
+    run on 1fff2ab shows `-p` on those three and on no other step of the
+    run (Sources). Every other run step, in this job and in the `go`,
+    `rust` and `nftables` jobs, runs under a shell line without `-p`:
+    `bash --noprofile --norc -e -o pipefail {0}` in this job, from its
+    `shell: bash` default, and `bash -e {0}` in the others, which set no
+    shell (the same run's log, Sources). Those steps run the `BASH_ENV`
+    file, import exported functions and honour `SHELLOPTS` and `BASHOPTS`,
+    so a stray setting of one of them could make such a step pass without
+    running what it should, the `rust` job's `cargo deny` check, the
+    tripwire of assumption 39, included (senior security audit of
+    1fff2ab). Nothing in the workflow refuses these variables outside the
+    build step, and that step is what catches them: a setting that
+    reaches the whole workflow, from the runner image or the workflow's
+    top-level `env:`, reaches the build step too, which refuses it and
+    fails the run, although the other jobs still show as passed. The
+    runner of the CI run on 1fff2ab set none of them (Sources). This holds
+    only while every job runs on the same image and gets the workflow's
+    top-level environment. A setting that reaches only one job other than
+    this one, through that job's or a step's `env:` or a write to
+    `$GITHUB_ENV` by one of its steps, is not caught; adding one to
+    `ci.yml` is a reviewed change. This is a recorded limit, within the
+    threat model above, not a defence.
+    Privileged mode does not keep out every variable bash reads at
+    startup. Under `-p` bash still reads `POSIXLY_CORRECT`, which puts it
+    in POSIX mode, and `BASH_COMPAT`, which sets its compatibility level
+    (senior security audit of 1fff2ab), and the build step does not
+    refuse them. They are trusted as the runner's environment (above):
+    the session ran every case of its 144-case VM harness that runs a
+    step under `-p` again with `POSIXLY_CORRECT=1`, with `BASH_COMPAT=3.1`
+    and with `BASH_COMPAT=4.4`, and every exit status and output was the
+    same as without them, while a probe showed that each took effect
+    (Sources). That was bash 5.2.21 on aarch64, not the runner's bash,
+    whose version the log does not show; Ubuntu 24.04's bash is also
+    5.2.21 to the architect's knowledge, which was not checked. A later
+    runner image whose bash behaves differently in POSIX mode or at those
+    levels would not be detected: the check was run once, not in CI.
+    `EXECIGNORE`, which hides matching files from bash's search of
+    `PATH`, is trusted on reasoning, not on a test (review of 1fff2ab):
+    hiding `env`, `rustc`, `cargo`, `grep`, `sed`, `od` or another command
+    a step runs either makes the step fail, because the command is not
+    found, or runs another file of that name found later on `PATH`, which
+    a change to `PATH`, already trusted, could do as well.
     What one of the listed variables or files could take away is also
     checked positively:
     - coverage instrumentation, and a target that skips its body: the
@@ -688,13 +762,24 @@ earlier ADR, except where an item names a decision of the user.
       would act first (assumption 20). The step's shell is
       `bash --noprofile --norc -p -eo pipefail {0}`, which ignores all four
       (assumption 20; senior security audit of 896202f; review and senior
-      security audit of 1d79768). They are refused as well, as a second
-      layer: each is cheap to refuse and, in a build step, can only be a
-      setting that arrived by mistake. If the shell line ever lost `-p`,
-      the refusals alone would not be enough: `noexec` would stop the
-      script before them, and an exported function could defeat them. A
-      runner that sets one of them fails the build, which names it, as for
-      an unexpected `RUSTUP_` variable;
+      security audit of 1d79768; the session's VM runs, Sources). They are
+      refused as well, as a second layer: each is cheap to refuse and, in
+      a build step, can only be a setting that arrived by mistake. Under
+      `-p` bash does not import an exported function but still passes its
+      `BASH_FUNC_<name>%%` variable on to the programs it starts, so
+      `env -0` lists it and the refusal sees it; and with `SHELLOPTS`
+      holding `noexec`, which `-p` ignores, the step runs and refuses it
+      (the session's VM runs, Sources). The refusals also make this step
+      the one that catches any of the four set for the whole workflow,
+      which the steps without `-p` do not resist (assumption 20). If the
+      shell line ever lost `-p`, the refusals alone would not be enough:
+      `noexec` would stop the script before them, and an exported function
+      could defeat them, as the same runs showed. A runner that sets one of
+      them fails the build, which names it, as for an unexpected `RUSTUP_`
+      variable; the runner of the CI run on 1fff2ab set none (Sources).
+      `POSIXLY_CORRECT` and `BASH_COMPAT`, which bash reads even under
+      `-p`, and `EXECIGNORE` are not refused but trusted as the runner's
+      environment (assumption 20);
     - a `.cargo/config` or `.cargo/config.toml` in `agent/fuzz/` or any
       directory above it, up to `/`, or in `CARGO_HOME` (else
       `$HOME/.cargo`). Those are the places Cargo reads configuration
@@ -814,10 +899,17 @@ earlier ADR, except where an item names a decision of the user.
     of them enters `agent/Cargo.lock`'s graph for the targets that its
     `[graph]` lists. In the session's runs of the pinned cargo-deny 0.20.2,
     the check failed with `error[banned]` when a package named after any of
-    `cc`, `cmake`, `bindgen`, `pkg-config` and `vcpkg` was added to a
-    workspace crate as a build dependency, and when `cc` was added as a dev
-    dependency (Sources); no such run of the `gcc` entry, added in round 7,
-    is recorded here. `cc` compiles C or C++ from a build script, and so
+    `cc`, `gcc`, `cmake`, `bindgen`, `pkg-config` and `vcpkg` was added to
+    a workspace crate as a build dependency, and when `cc` was added as a
+    dev dependency (Sources). For `gcc`, added in round 7, the run used
+    1fff2ab's policy and gave exit 2 with exactly one error,
+    `error[banned]: crate 'gcc = 0.1.0' is explicitly banned`, with the
+    entry's reason; under 1d79768's policy the same case passes. The
+    `rust` job runs this check under `bash -e {0}`, without bash's
+    privileged mode (the CI run on 1fff2ab, Sources), so a stray shell
+    setting could make the step pass without running it; assumption 20
+    says what catches that and what does not. `cc` compiles C or C++ from
+    a build script, and so
     does `gcc`, the name under which `cc` was published before it was
     renamed; `cmake` runs CMake and the C or C++ compiler, and `bindgen`
     runs libclang over C headers. `pkg-config` and `vcpkg` find a C or C++
@@ -825,8 +917,9 @@ earlier ADR, except where an item names a decision of the user.
     to link, so its code would enter the shipped binaries without being
     compiled in the build. None of `gcc`, `pkg-config` and `vcpkg` is in
     `agent/Cargo.lock` or `agent/fuzz/Cargo.lock` (checked by the session
-    on 2026-12-17 for `pkg-config` and `vcpkg`, and by the architect's
-    search of both files at 1d79768 for `gcc`). `[graph]` does not set
+    on 2026-12-17 for `pkg-config` and `vcpkg`, and for `gcc` by the
+    architect's search of both files at 1d79768 and at 1fff2ab and by the
+    session at 1fff2ab). `[graph]` does not set
     `exclude-dev`, so the ban covers dev-dependencies too, which never
     reach the shipped binaries; that is stricter than the condition, and
     such a change also goes to the user.
@@ -1207,6 +1300,17 @@ earlier ADR, except where an item names a decision of the user.
     `error[banned]`, quoting that crate's reason;
   - the `pkg-config` case under 896202f's `agent/deny.toml`: exit 0, with
     no banned output.
+  Against 1fff2ab's policy, with `gcc` added to the ban in round 7, on a
+  scratch copy of 1fff2ab's tree:
+  - with that policy, `agent/` and `agent/fuzz/` each exit 0;
+  - a path package named `gcc`, version 0.1.0, added to `surma-ruleset` as
+    a build dependency: exit 2, with exactly one error,
+    `error[banned]: crate 'gcc = 0.1.0' is explicitly banned`, quoting the
+    `gcc` entry's reason and showing the path
+    `(build) surma-ruleset v0.1.0`;
+  - the same case under 1d79768's `agent/deny.toml`: exit 0, with no
+    `banned` output;
+  - neither lock file contains `gcc`.
   Used in assumption 39.
 - GNU Bash manual, "Conditional Constructs", the `[[…]]` entry,
   https://www.gnu.org/software/bash/manual/html_node/Conditional-Constructs.html,
@@ -1219,7 +1323,11 @@ earlier ADR, except where an item names a decision of the user.
   assumptions 20 and 29 say about exported functions
   (`BASH_FUNC_<name>%%`) and `command` rests on the reviews and senior
   security audits of 896202f and 1d79768 and on the architect's
-  knowledge, not on the manual.
+  knowledge, not on the manual. The session's VM runs of 2026-12-17
+  (below) showed, for bash 5.2.21, what bash does with an exported
+  function with and without `-p`, including one named `exit` and one
+  named `command`. That `command` skips a function named `env`, `rustc`
+  or `cargo` was not among them and still rests on knowledge.
 - GNU Bash manual, read 2026-12-17 by the architect through a fetch tool
   that summarized the pages and quoted short excerpts; the statements
   here rest on those excerpts and summaries, not on a full reading:
@@ -1243,7 +1351,13 @@ earlier ADR, except where an item names a decision of the user.
     but do not execute them", and `-o noexec` is the same as `-n`. The
     separate pages "The Set Builtin" and "Bash Variables" could not be
     read (HTTP 429, twice each).
-  Used in D7 and assumptions 20 and 29.
+  Used in D7 and assumptions 20 and 29. The session's VM runs below
+  showed the same for `BASH_ENV`, exported functions, `SHELLOPTS` and
+  `BASHOPTS`; what `-p` does with `ENV`, `CDPATH`, `GLOBIGNORE` and the
+  effective user id rests on the manual alone. Neither source says which
+  other variables bash still reads under `-p`; that it reads
+  `POSIXLY_CORRECT` and `BASH_COMPAT` comes from the senior security
+  audit of 1fff2ab and the session's check below.
 - GitHub Docs, Workflow syntax for GitHub Actions,
   https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax,
   read 2026-12-17 by the architect through the same fetch tool: with
@@ -1284,3 +1398,63 @@ earlier ADR, except where an item names a decision of the user.
   in `windows-link` and `windows-sys`, which are only for Windows. The
   shipped crates have none, and none of the five build scripts emits a
   link instruction. Used in assumption 39.
+- The session's runs on a Linux VM on 2026-12-17, recorded as reported
+  (the architect did not run them): GNU bash 5.2.21(1)-release on
+  aarch64, with GNU tools and stub `cargo` and `rustc`, each case in a
+  clean environment (`env -i`). A harness of 144 cases, all as intended.
+  Each new case ran 1fff2ab's build step under GitHub's line for
+  `shell: bash` (`bash --noprofile --norc -eo pipefail`) and under the
+  same line with `-p`:
+  - `BASH_ENV` naming a file that prints a marker and unsets `BASH_ENV`:
+    without `-p` the marker printed and the step built (exit 0); with
+    `-p` no marker, and the step refused `BASH_ENV` (exit 1). Without the
+    `unset`, the line without `-p` printed the marker and then refused
+    (exit 1);
+  - `BASH_FUNC_exit%%=() { :; }`: without `-p` the step printed
+    `BASH_FUNC_exit%% is set; refusing to build the fuzz targets.` and
+    built anyway (exit 0); with `-p` the same line and exit 1;
+  - an exported `command` function that drops `BASH_FUNC_` names from
+    `env`'s output: without `-p` no refusal and the step built (exit 0);
+    with `-p`,
+    `BASH_FUNC_command%% is set; refusing to build the fuzz targets.`
+    (exit 1);
+  - `SHELLOPTS=noexec`: without `-p` no output and exit 0; with `-p`,
+    `SHELLOPTS is set; refusing to build the fuzz targets.` (exit 1). The
+    fuzz step with `SHELLOPTS=noexec`: without `-p` no output and exit 0;
+    with `-p` the targets ran;
+  - `BASHOPTS=nocasematch`: refused under both lines (exit 1);
+  - a probe script with `SHELLOPTS=noglob`, `BASHOPTS=nocasematch` and
+    `BASH_FUNC_exit%%`: without `-p` both options applied and the
+    function was imported; with `-p` both were ignored and the function
+    was not imported;
+  - under `-p` bash does not import an exported function but passes its
+    `BASH_FUNC_<name>%%` variable on to its children, so `env` lists it
+    and the refusal sees it (also checked with `bash -p -c env`);
+  - the near-miss names `SHELLOPTSX` and `MY_BASHOPTS` are not refused.
+  In a second check the whole harness was run four times: as above, and
+  with `POSIXLY_CORRECT=1`, with `BASH_COMPAT=3.1` and with
+  `BASH_COMPAT=4.4` added to every case run under `-p` (the build,
+  replay and fuzz steps and their variants). Each run passed 144 of 144,
+  with every exit status and output the same as in the run without them,
+  apart from the output directory's name and the random stop-commands
+  token. A probe under `bash --noprofile --norc -p -eo pipefail` showed
+  that each took effect: `set -o` shows `posix on` with
+  `POSIXLY_CORRECT=1`, and `shopt` shows `compat31` on with
+  `BASH_COMPAT=3.1` and `compat44` on with `BASH_COMPAT=4.4`.
+  `EXECIGNORE` was not tested. Used in D7 and assumptions 20 and 29.
+- GitHub Actions run 50112660137 of the workflow on 1fff2ab, on
+  `ubuntu-24.04` runners, read by the session on 2026-12-17 and recorded
+  as reported (the architect did not read the log); all four jobs
+  passed. In the "Rust fuzzing" job the log shows
+  `shell: /usr/bin/bash --noprofile --norc -p -eo pipefail {0}` for
+  "Build the fuzz targets", "Replay regression inputs and seeds" and
+  "Fuzz", and `shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}`
+  for the job's other run steps. In the "Go", "Rust" and
+  "nftables (Tier 2)" jobs every run step shows
+  `shell: /usr/bin/bash -e {0}`, the "Rust" job's "Dependency policy"
+  step, which runs `cargo deny`, included. The build step printed
+  `HOME is set: /home/runner` and refused nothing, so the runner sets none
+  of the refused names, `SHELLOPTS` and `BASHOPTS` included. The
+  `INITED` coverage figures were 1131, 628, 913, 1800 and 2052; this
+  round does not change the floors. Used in D7 and assumptions 20, 29
+  and 39.
