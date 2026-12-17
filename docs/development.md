@@ -29,11 +29,16 @@ sources are compiled by the system's C++ compiler, which is not pinned. That
 is a recorded exception, the user's decision, on the condition that nothing
 it compiles reaches the shipped agent in any way (ADR 0003, assumption 39):
 the shipped workspace does not use the `cc` crate, and none of its build
-scripts compiles C or C++. `agent/deny.toml` bans `cc`, `cmake` and
-`bindgen`, so `cargo deny` fails if one of them enters the shipped
-workspace's dependencies. A build script that runs a compiler without them
-is not caught; adding one, like adding those crates, needs the user's
-decision.
+scripts compiles C or C++ or links a library. `agent/deny.toml` bans `cc`,
+`cmake` and `bindgen`, which compile C or C++ or run libclang, and
+`pkg-config` and `vcpkg`, which find a C or C++ library for a build script
+to link, so `cargo deny` fails if one of them enters the shipped
+workspace's dependencies, build and dev dependencies included. Not caught:
+a build script that runs a compiler itself or links a library with a bare
+`cargo:rustc-link-lib`, prebuilt object files or archives shipped in a
+crate, a fork of one of those crates under another name, and dependencies
+only for targets other than the two Linux targets the policy checks.
+Adding any of these, like adding those crates, needs the user's decision.
 
 Before adding or upgrading a dependency:
 
@@ -253,14 +258,27 @@ meant, so the job refuses them:
     options (`CPATH`, `GCC_EXEC_PREFIX` and the like);
   - `LIBRARY_PATH` or `LD_RUN_PATH`, which change the libraries the
     targets are linked against or load;
+  - `BASH_ENV`, or an exported shell function (a `BASH_FUNC_` variable),
+    either of which can replace a command the build step runs;
 - it refuses to build if a `.cargo/config` or `.cargo/config.toml` exists in
   `agent/fuzz/`, any directory above it, or `CARGO_HOME`;
 - it refuses to build unless `rustc --version` is the nightly's exact
-  version, checked again in the build step; that step also prints whether
-  `CARGO_HOME` and `RUSTUP_HOME` are set, and trusts both as the runner's
-  environment (ADR 0003, assumption 29);
+  version, checked again in the build step; that step also prints `HOME`,
+  and whether `CARGO_HOME` and `RUSTUP_HOME` are set, and trusts all three
+  as the runner's environment (ADR 0003, assumption 29);
 - it refuses to run the targets if `RUST_LIBFUZZER_DEBUG_PATH`,
   `ASAN_OPTIONS` or `LSAN_OPTIONS` is set.
+
+These refusals catch a stray or misconfigured setting: one in the runner
+image or the workflow, or one that an earlier step wrote to `$GITHUB_ENV`
+or `$GITHUB_PATH` by mistake. They do not defend against a hostile earlier
+step in the same job, which runs as the same user and could just as well
+change `~/.rustup`, `~/.cargo`, the extracted crate sources or the compiler
+directly. Within that limit `HOME`, `PATH`, `LD_PRELOAD`,
+`LD_LIBRARY_PATH`, `CARGO_HOME` and `RUSTUP_HOME` are trusted as the
+runner's environment. So is whatever the file named by `BASH_ENV` did:
+bash runs it before the build step's first line, so refusing `BASH_ENV`
+only fails the build afterwards (ADR 0003, assumption 20).
 
 ADR 0003, D7 and assumptions 20 and 29, gives the reasons and the full
 lists. Two checks then confirm what the refusals protect:
@@ -595,8 +613,9 @@ request, in four jobs:
   `govulncheck`.
 - **Rust:** formatting, clippy with warnings as errors, tests (including the
   shared vectors), and `cargo-deny` (RustSec advisories, licenses, duplicate
-  versions, crates.io only, and a ban on `cc`, `cmake` and `bindgen`, ADR
-  0003 assumption 39; policy in `agent/deny.toml`). `cargo-deny` checks
+  versions, crates.io only, and a ban on `cc`, `cmake`, `bindgen`,
+  `pkg-config` and `vcpkg`, ADR 0003 assumption 39; policy in
+  `agent/deny.toml`). `cargo-deny` checks
   the two Linux targets Surma ships, so it skips `errno`, `windows-sys` and
   `windows-link`, which are only in `Cargo.lock` for other platforms. Before
   adding a build that compiles them (another target, Miri, or
@@ -623,7 +642,8 @@ request, in four jobs:
     `agent/fuzz/deny.toml`);
   - the instrumented build, which it refuses to start while a variable or
     a Cargo configuration file that could change the flags, the toolchain,
-    the compilers, the libraries linked or libFuzzer is present, or unless
+    the compilers, the libraries linked, libFuzzer or a command the step
+    runs is present, or unless
     the nightly's exact version is in use, and after which every binary
     must contain the AddressSanitizer runtime;
   - a check that the job, the corpus tool and the build agree on the list

@@ -29,13 +29,21 @@ wildcards = "deny"
 highlight = "all"
 # The system C++ compiler is unpinned on the user's condition that no C or
 # C++ it compiles reaches the shipped agent (ADR 0003, assumption 39). These
-# crates bring C or C++ compilation, or libclang, into a build, so none of
-# them may enter this graph without the user's decision. A build script that
-# runs a compiler without them is not caught here.
+# crates bring C or C++ into a build: cc, cmake and bindgen compile it or
+# run libclang over its headers, and pkg-config and vcpkg (banned by the
+# user's decision) find a C or C++ library for a build script to link. None
+# of them may enter this graph without the user's decision. Not caught here:
+# a build script that runs a compiler itself, or that links a library with
+# a bare cargo:rustc-link-lib (usually in a package with a links key);
+# prebuilt object files or archives shipped in a crate; a fork or copy of
+# these crates under another name; and dependencies only for targets
+# outside [graph].
 deny = [
     { crate = "cc", reason = "compiles C or C++ from a build script; needs the user's decision (ADR 0003, assumption 39)" },
     { crate = "cmake", reason = "runs CMake and the system C or C++ compiler from a build script; needs the user's decision (ADR 0003, assumption 39)" },
     { crate = "bindgen", reason = "runs libclang over C headers from a build script; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "pkg-config", reason = "finds a system C or C++ library for a build script to link; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "vcpkg", reason = "finds a C or C++ library built by vcpkg for a build script to link; needs the user's decision (ADR 0003, assumption 39)" },
 ]
 
 [sources]
