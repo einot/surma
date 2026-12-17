@@ -1984,7 +1984,9 @@ left behind; no rule changed.
   task, to be done before Milestone 1a ships, with a pinned nightly
   toolchain and `cargo-fuzz` whose exact versions and checksums the
   session will propose first. Neither exists in the repository yet, and
-  nothing in this ADR assumes that they do.
+  nothing in this ADR assumes that they do. Superseded (noted 2026-12-17)
+  by ADR 0003, which adds the fuzz targets with a pinned nightly toolchain
+  and without `cargo-fuzz`.
 - After a service restart the helper cannot restore its table or leave the
   failsafe until the reload succeeds (§42). If the saved ruleset is not
   the one the marker records, that lasts until the controller's ruleset
