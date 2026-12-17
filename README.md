@@ -128,6 +128,7 @@ separate workspace with its own pinned nightly toolchain, `agent/fuzz/`; see
 `docs/development.md`, "Fuzzing the Rust agent". In `agent/fuzz/`:
 
 ```bash
+awk -f lock-check.awk ../Cargo.lock Cargo.lock
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo deny --locked check
@@ -149,10 +150,15 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every push to
 Every dependency, tool, code generator and toolchain is pinned to an exact
 version with committed checksums (`go.sum`, `tools/go.sum`,
 `agent/Cargo.lock`, `rust-toolchain.toml`, and for the fuzz targets only,
-`agent/fuzz/Cargo.lock` and `agent/fuzz/rust-toolchain.toml`). The standard
-library is preferred, and nothing is added or upgraded without an explicit
-decision by the project owner. CI actions are pinned to full commit SHAs,
-and dependency updates are reviewed, never merged automatically.
+`agent/fuzz/Cargo.lock` and `agent/fuzz/rust-toolchain.toml`). Three
+exceptions are recorded, each the project owner's decision: the `nft` test
+oracle of the Tier 2 CI job, `gpg` for checking a new nightly's signature,
+and the system C++ compiler that builds libFuzzer into the fuzz targets.
+None of them reaches the shipped agent (`docs/development.md`). The
+standard library is preferred, and nothing is added or upgraded without an
+explicit decision by the project owner. CI actions are pinned to full
+commit SHAs, and dependency updates are reviewed, never merged
+automatically.
 
 ## Development process
 

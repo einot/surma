@@ -27,6 +27,29 @@ ignore = true
 multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
+# The system C++ compiler is unpinned on the user's condition that no C or
+# C++ it compiles reaches the shipped agent (ADR 0003, assumption 39). These
+# crates bring C or C++ into a build: cc, gcc (cc's old name), cmake and
+# bindgen compile it or run libclang over its headers, and pkg-config and
+# vcpkg find a C or C++ library for a build script to link. gcc, pkg-config
+# and vcpkg are banned by the user's decisions. None of them may enter this
+# graph without the user's decision. Not caught here: a build script that
+# runs a compiler itself, or that links a library or sets the linker's
+# search path or arguments with cargo:rustc-link-lib, rustc-link-search,
+# rustc-flags or rustc-link-arg (and its per-target forms); a native
+# library linked by a #[link] attribute in a crate's Rust source, of any
+# kind, with no build script (libc's links to the system C library are the
+# accepted case); prebuilt object files or archives shipped in a crate; a
+# fork or copy of these crates under another name; and dependencies only
+# for targets outside [graph].
+deny = [
+    { crate = "cc", reason = "compiles C or C++ from a build script; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "gcc", reason = "cc's old name; compiles C or C++ from a build script; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "cmake", reason = "runs CMake and the system C or C++ compiler from a build script; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "bindgen", reason = "runs libclang over C headers from a build script; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "pkg-config", reason = "finds a system C or C++ library for a build script to link; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "vcpkg", reason = "finds a C or C++ library built by vcpkg for a build script to link; needs the user's decision (ADR 0003, assumption 39)" },
+]
 
 [sources]
 # Only crates.io. No git dependencies and no other registries.

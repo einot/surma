@@ -119,8 +119,10 @@ pub const fn reject_number(c: Code) -> u8 {
     }
 }
 
-/// Checks the tables above against each other and against the crate, once.
+/// Runs the self-check (`selfcheck.rs`), then checks the tables above
+/// against each other and against the crate, once.
 pub fn check_tables() {
+    crate::selfcheck::run();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         for (i, c) in ALL_CODES.iter().enumerate() {

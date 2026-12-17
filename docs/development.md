@@ -3,8 +3,11 @@
 Surma is security-critical, so every toolchain, dependency and code
 generator is pinned to an exact version with checksums committed to the
 repository. Nothing is installed globally except the Go and Rust toolchain
-managers themselves, and GnuPG for the one check that proposing a new
-nightly needs (Fuzzing the Rust agent, The nightly toolchain).
+managers themselves; GnuPG, for the one check that proposing a new nightly
+needs (Fuzzing the Rust agent, The nightly toolchain); and a C++17
+compiler, which builds libFuzzer into the fuzz targets (Fuzzing the Rust
+agent). Neither of the last two is pinned (ADR 0003, assumptions 38 and
+39).
 
 ## Pinned toolchains and dependencies
 
@@ -22,8 +25,26 @@ The build tools live in a separate module (`tools/`), so that their
 dependencies never enter Surma's own binaries. For the same reason the fuzz
 targets live in a separate workspace (`agent/fuzz/`, ADR 0003): neither the
 nightly toolchain nor libFuzzer reaches the shipped agent. libFuzzer's C++
-sources are compiled by the system's C++ compiler, which is not pinned, like
-the linker that every Rust build already uses.
+sources are compiled by the system's C++ compiler, which is not pinned. That
+is a recorded exception, the user's decision, on the condition that nothing
+it compiles reaches the shipped agent in any way (ADR 0003, assumption 39):
+the shipped workspace does not use the `cc` crate, none of its build
+scripts compiles C or C++ or links a library, and on Linux the only
+library its crates link by a `#[link]` attribute is the system C library,
+through `libc`. `agent/deny.toml` bans `cc`, `gcc` (`cc`'s old name),
+`cmake` and `bindgen`, which compile C or C++ or run libclang, and
+`pkg-config` and `vcpkg`, which find a C or C++ library for a build script
+to link, so `cargo deny` fails if one of them enters the shipped
+workspace's dependencies, build and dev dependencies included. Not caught:
+a build script that runs a compiler itself, or that links a library or
+sets the linker's search path or arguments with `cargo:rustc-link-lib`,
+`rustc-link-search`, `rustc-flags` or `rustc-link-arg`; a library linked
+by a `#[link]` attribute in a crate's Rust source, of any kind, with no
+build script (`libc`'s links to the system C library are the accepted
+case); prebuilt object files or archives shipped in a crate; a fork of
+one of those crates under another name; and dependencies only for targets
+other than the two Linux targets the policy checks. Adding any of these,
+like adding those crates, needs the user's decision.
 
 Before adding or upgrading a dependency:
 
@@ -94,6 +115,7 @@ which come from the spec; the input layouts are documented in
 
 Building libFuzzer needs a C++17 compiler: `g++` on Linux (Ubuntu package
 `g++`), the Xcode Command Line Tools on macOS (`xcode-select --install`).
+It is not pinned (Pinned toolchains and dependencies, above).
 
 Run everything below in `agent/fuzz/`. `rustup toolchain install` installs
 the pinned nightly the first time. Set your machine's target triple:
@@ -199,6 +221,7 @@ The fuzzing job fails unless each target, in its 30 seconds:
 
 - ran at least 1,000 inputs;
 - never printed libFuzzer's warning `no interesting inputs were found`;
+- printed the harness's self-check line (below);
 - reached at least its coverage floor.
 
 The coverage is the `cov:` figure of the target's `INITED` line: the number
@@ -224,16 +247,90 @@ floor to 80% of the new figure, with the reason in its description
 (The nightly toolchain). Take the figure from the CI job's output, not
 from a local run: the floor is compared with what CI measures.
 
-Some variables can make a run pass without fuzzing what was meant, so the
-job refuses them:
+Some variables and files can make a run pass without fuzzing what was
+meant, so the job refuses them:
 
-- it refuses to build if `CARGO_ENCODED_RUSTFLAGS`, `RUSTC`,
-  `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, their `CARGO_BUILD_` forms,
-  `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX` is set;
+- it refuses to build if any of these is set:
+  - a `CARGO_` variable other than `CARGO_HOME` and `CARGO_TERM_COLOR`;
+  - a `RUSTUP_` variable other than `RUSTUP_HOME`, such as
+    `RUSTUP_TOOLCHAIN`;
+  - `RUSTC` or a `RUSTC_` variable;
+  - `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX`;
+  - a `cc` crate variable for the C++ compiler, the archiver, their flags
+    or the C++ library (`CXX`, `CXXFLAGS`, `AR` and the rest, with their
+    `HOST_`, `TARGET_` and per-triple forms), or one of its `CC_` or
+    `CRATE_CC_` switches or `CROSS_COMPILE`;
+  - a variable that GCC or Clang reads to find headers, subprograms or
+    options (`CPATH`, `GCC_EXEC_PREFIX` and the like);
+  - `LIBRARY_PATH` or `LD_RUN_PATH`, which change the libraries the
+    targets are linked against or load;
+  - `BASH_ENV`, an exported shell function (a `BASH_FUNC_` variable),
+    `SHELLOPTS` or `BASHOPTS`, any of which can change what the build
+    step runs; its shell already ignores all four (below), so this is a
+    second layer;
+- it refuses to build if a `.cargo/config` or `.cargo/config.toml` exists in
+  `agent/fuzz/`, any directory above it, or `CARGO_HOME`;
+- it refuses to build unless `rustc --version` is the nightly's exact
+  version, checked again in the build step; that step also prints `HOME`,
+  and whether `CARGO_HOME` and `RUSTUP_HOME` are set, and trusts all three
+  as the runner's environment (ADR 0003, assumption 29);
 - it refuses to run the targets if `RUST_LIBFUZZER_DEBUG_PATH`,
   `ASAN_OPTIONS` or `LSAN_OPTIONS` is set.
 
-ADR 0003, D7 and assumption 20, gives the reasons.
+The build, replay and fuzz steps run in bash's privileged mode: their
+shell is `bash --noprofile --norc -p -eo pipefail {0}`, GitHub's command
+for `shell: bash` with `-p` added. In that mode bash does not run the file
+that `BASH_ENV` names, imports no exported function, and ignores
+`SHELLOPTS` and `BASHOPTS` (and `CDPATH` and `GLOBIGNORE`) from the
+environment. Without it, all of these act before a step's first line,
+where no refusal can see them: an exported function named like a command
+the checks use, such as `exit`, or named `command`, or `SHELLOPTS=noexec`,
+which makes bash read the step without running it and pass, would defeat
+the checks. The session's runs of these steps on a Linux VM showed each of
+these, and that `-p` stops them (ADR 0003, Sources). bash still reads
+`POSIXLY_CORRECT` and `BASH_COMPAT` in privileged mode; the session's
+check found that neither changes what the three steps do, and both are
+trusted (below).
+
+These refusals, and privileged mode, catch a stray or misconfigured
+setting: one in the runner image or the workflow, or one that an earlier
+step wrote to `$GITHUB_ENV` or `$GITHUB_PATH` by mistake. They do not
+defend against a hostile earlier step in the same job, which runs as the
+same user and could just as well change `~/.rustup`, `~/.cargo`, the
+extracted crate sources, the compiler or `bash` itself directly. Within
+that limit `HOME`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `CARGO_HOME`,
+`RUSTUP_HOME`, `POSIXLY_CORRECT`, `BASH_COMPAT` and `EXECIGNORE` are
+trusted as the runner's environment (ADR 0003, assumption 20).
+`EXECIGNORE`, which hides commands from bash's search of `PATH`, is
+trusted on reasoning, not on a test: hiding a command either fails the
+step or runs another file of that name from `PATH`, which a change to
+`PATH` could do as well.
+
+Only the build, replay and fuzz steps run in privileged mode. Every other
+run step, in the fuzzing job and in the Go, Rust and nftables jobs, runs
+under a shell that runs the `BASH_ENV` file, imports exported functions
+and honours `SHELLOPTS` and `BASHOPTS`, so a stray setting of one of them
+could make such a step pass without running, the Rust job's `cargo deny`
+check included. A setting that reaches the whole workflow (from the runner
+image or the workflow's top-level `env:`) also reaches the fuzzing job's
+build step, which refuses it and fails the run, although the other jobs
+still show as passed; that refusal is what catches it, as long as every
+job runs on the same image with the same top-level environment. A setting
+that reaches only one other job (its own `env:`, or a write to
+`$GITHUB_ENV` by one of its steps) is not caught; adding one to `ci.yml`
+is a reviewed change. This is a recorded limit (ADR 0003, assumption 20).
+
+ADR 0003, D7 and assumptions 20 and 29, gives the reasons and the full
+lists. Two checks then confirm what the refusals protect:
+
+- after the build, each binary must contain `__asan_init`, the
+  AddressSanitizer runtime's initializer;
+- the harness checks, once per process before its first input, that a
+  debug assertion and an integer overflow each panic, and prints
+  `surma-fuzz-harness: self-check passed: debug assertions and overflow checks are on`.
+  If either does not panic, the target, and the corpus tool, panic with
+  `harness: self-check: …` before any input runs. The job fails if a
+  target's log lacks the line.
 
 ### The nightly toolchain
 
@@ -276,8 +373,8 @@ A new nightly is a dependency change, and Dependabot does not watch
 3. In one pull request, change:
    - `agent/fuzz/rust-toolchain.toml`;
    - the URL and SHA256 of the CI step "Nightly release manifest";
-   - the rustc version string that the fuzzing job's "Toolchain" step
-     expects;
+   - the rustc version string that the fuzzing job's "Toolchain" and
+     "Build the fuzz targets" steps expect;
    - the URL, hash and date in this subsection, and the nightly's row in
      the table under Pinned toolchains and dependencies;
    - ADR 0003, D1 and Context, recording the user's approval.
@@ -361,15 +458,17 @@ nftables backend's, do not appear.
 The next step of the job runs the same program against six altered copies
 of the file:
 
-- a changed checksum;
+- a changed checksum in the shared `sha2` entry;
 - a second `libc` entry;
 - a `[metadata]` section;
-- a CRLF line ending;
+- a CRLF line ending on the shared `sha2` entry's checksum line;
 - an unapproved crate;
-- a changed dependency list.
+- a changed dependency list in the shared `sha2` entry.
 
-The step fails unless the program refuses each copy with exit status 1, so
-it is tested on every run with the runner's own `awk`.
+The step fails unless the program refuses each copy with exit status 1 and
+prints the `lock check:` message of the rule that copy breaks (ADR 0003,
+assumption 31). So it is tested on every run with the runner's own `awk`,
+and a copy refused for the wrong reason fails the step.
 
 The file is written only by Cargo, in `agent/fuzz/`:
 
@@ -554,7 +653,9 @@ request, in four jobs:
   `govulncheck`.
 - **Rust:** formatting, clippy with warnings as errors, tests (including the
   shared vectors), and `cargo-deny` (RustSec advisories, licenses, duplicate
-  versions, crates.io only; policy in `agent/deny.toml`). `cargo-deny` checks
+  versions, crates.io only, and a ban on `cc`, `gcc`, `cmake`, `bindgen`,
+  `pkg-config` and `vcpkg`, ADR 0003 assumption 39; policy in
+  `agent/deny.toml`). `cargo-deny` checks
   the two Linux targets Surma ships, so it skips `errno`, `windows-sys` and
   `windows-link`, which are only in `Cargo.lock` for other platforms. Before
   adding a build that compiles them (another target, Miri, or
@@ -576,18 +677,24 @@ request, in four jobs:
   - the lock check (`lock-check.awk`: every lock-file entry shared with
     `agent/Cargo.lock` is identical to it, and every other entry is
     approved for fuzzing), and a run of it against six altered lock files,
-    each of which it must refuse;
+    each of which it must refuse with the message of the rule it breaks;
   - formatting, clippy with warnings as errors, and `cargo-deny` (policy in
     `agent/fuzz/deny.toml`);
-  - the instrumented build;
+  - the instrumented build, which it refuses to start while a variable or
+    a Cargo configuration file that could change the flags, the toolchain,
+    the compilers, the libraries linked, libFuzzer or a command the step
+    runs is present, or unless
+    the nightly's exact version is in use, and after which every binary
+    must contain the AddressSanitizer runtime;
   - a check that the job, the corpus tool and the build agree on the list
     of targets;
   - a replay of every seed and committed regression input;
   - 30 seconds of fuzzing per target (ADR 0003).
 
   The job fails on a crash, and also on a target that ran fewer than 1,000
-  inputs, found no interesting input, or stayed below its coverage floor
-  (Fuzzing the Rust agent, Coverage floors). Its last step prints each
+  inputs, found no interesting input, did not print the harness's
+  self-check line, or stayed below its coverage floor (Fuzzing the Rust
+  agent, Coverage floors). Its last step prints each
   crashing input as hex, with the command that saves it as a regression
   input.
 
@@ -607,11 +714,15 @@ Supply-chain rules for the workflow:
   action.
 - `cargo-deny` is the released binary at a fixed version, checked against a
   SHA-256 recorded in the workflow.
-- The one exception to checksum pinning is the `nft` test oracle of the
-  Tier 2 job: three Ubuntu packages (`nftables`, `libnftables1`,
-  `libnftnl11`) at exact versions, verified only by apt's archive
-  signatures, with no committed checksum, and with their own dependencies
-  taken from the runner's archive (the user's decision, ADR 0002 D3).
+- There are two exceptions to pinning in the workflow. The first is the
+  `nft` test oracle of the Tier 2 job: three Ubuntu packages (`nftables`,
+  `libnftables1`, `libnftnl11`) at exact versions, verified only by apt's
+  archive signatures, with no committed checksum, and with their own
+  dependencies taken from the runner's archive (the user's decision, ADR
+  0002 D3). The second is the runner's C++ compiler, which the fuzzing job
+  uses to build libFuzzer's sources into the fuzz targets and for nothing
+  else, and whose version it prints (the user's decision, ADR 0003
+  assumption 39).
 - The Tier 2 job uses `sudo` to install the oracle, to set
   `net.core.rmem_default`, to load the modules and to create the test
   namespace (ADR 0002, D2). Its network namespace and `CAP_NET_ADMIN`

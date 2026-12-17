@@ -17,7 +17,8 @@
   under Context; ADR 0001 (the IPC wire format and the `Backend` contract);
   ADR 0002 (the limits of §20, including `MAX_ICMP_TYPES`).
 - Implemented by: `agent/fuzz/` (new); the `fuzz` job in
-  `.github/workflows/ci.yml`.
+  `.github/workflows/ci.yml`; the `[bans]` deny list in `agent/deny.toml`
+  (assumption 39).
 
 ## Context
 
@@ -106,7 +107,19 @@ names in `vectors.txt` through §17's table, not through the crate. Where an
 expected result follows from the input bytes and the spec, the harness
 computes it from them instead of taking it from the crate under test. Every
 target also fails on a panic, an AddressSanitizer report, a debug assertion
-or an arithmetic overflow.
+or an arithmetic overflow. So that the last two cannot be lost without
+notice, the harness checks them once per process, before its first input:
+a `debug_assert!` of a false condition and an overflowing `u8` addition
+must each panic. It catches both panics with the panic hook silenced, puts
+the hook back, and then prints this line to standard error:
+
+`surma-fuzz-harness: self-check passed: debug assertions and overflow checks are on`
+
+If either probe does not panic, it panics with
+`harness: self-check: debug assertions are off` or
+`harness: self-check: overflow checks are off` before any input runs. The
+check has no conditional compilation of its own and reads no environment
+variable (assumption 20).
 
 | Target | API | Oracles |
 |---|---|---|
@@ -187,26 +200,78 @@ The `fuzz` job in `.github/workflows/ci.yml`, in `agent/fuzz/`:
    its exact version;
 2. checks the lock file with `agent/fuzz/lock-check.awk` (D8), then runs the
    same program against six altered copies of the lock file and fails
-   unless it refuses each with exit status 1;
+   unless it refuses each with exit status 1 and prints the `lock check:`
+   message of the rule that copy breaks (assumption 31);
 3. runs `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`;
 4. runs `cargo deny --locked check` with `agent/fuzz/deny.toml` (the
-   agent's policy plus the NCSA license and arm64 macOS);
-5. builds the targets (D5), and refuses to if `CARGO_ENCODED_RUSTFLAGS`,
-   `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER` (or their
-   `CARGO_BUILD_` forms), `CUSTOM_LIBFUZZER_PATH` or
-   `CUSTOM_LIBFUZZER_STD_CXX` is set: each would replace the flags, the
-   compiler or the bundled libFuzzer;
+   agent's policy plus the NCSA license and arm64 macOS, and without the
+   agent's ban on `cc`, `gcc`, `cmake`, `bindgen`, `pkg-config` and
+   `vcpkg`, assumption 39);
+5. builds the targets (D5). It first prints `HOME`, and whether
+   `CARGO_HOME` and `RUSTUP_HOME` are set, and their values. It refuses to
+   build while a variable or a Cargo configuration file is present that
+   could replace the flags, the Rust toolchain, the C++ compiler, the
+   libraries the targets are linked against, the bundled libFuzzer or a
+   command the step runs: any `CARGO_` variable other than `CARGO_HOME`
+   and `CARGO_TERM_COLOR`; any `RUSTUP_` variable other than
+   `RUSTUP_HOME`; `RUSTC` or any `RUSTC_` variable;
+   `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX`; a variable
+   through which the `cc` crate chooses the C++ compiler, the archiver,
+   their flags or the C++ library, in any of its per-target forms, or one
+   of its switches; a variable that GCC or Clang reads to find headers,
+   subprograms or options; `LIBRARY_PATH` or `LD_RUN_PATH`; `BASH_ENV`, an
+   exported shell function (a `BASH_FUNC_` variable), `SHELLOPTS` or
+   `BASHOPTS`, which the step's shell already ignores (below); or a
+   `.cargo/config` or `.cargo/config.toml` in `agent/fuzz/`, in any
+   directory above it or in `CARGO_HOME` (assumption 29). The test of a
+   name against the refused pattern fails closed: the pattern must first
+   match five names that it refuses, and any result of the test other than
+   a match or no match fails the step. The step runs `env`, `rustc` and
+   `cargo` through bash's `command`, which skips a shell function named
+   `env`, `rustc` or `cargo`, but not a function named `command`, nor one
+   named like another command the checks use, such as `exit`, `read`,
+   `echo` or `[`; only privileged mode keeps exported functions out. It
+   then checks the exact rustc version again, as in step 1, because an
+   earlier step can change a later step's environment. These checks catch
+   a stray or misconfigured setting, not a hostile earlier step
+   (assumption 20). After the build it fails unless every binary contains
+   `__asan_init`, the AddressSanitizer runtime's initializer;
 6. writes the corpus and checks that the corpus tool's targets, the binaries
    the build produced and the job's list are the same;
 7. replays every regression input and seed (`-runs=0`);
 8. fuzzes each target for 30 seconds, failing on any crash; on a target
    that ran fewer than 1,000 inputs; on libFuzzer's warning that no input
    was interesting, which it prints, and then carries on, when it sees no
-   coverage; and on a target whose coverage once the seeds and regression
+   coverage; on a target whose log lacks the harness's self-check line
+   (D4); and on a target whose coverage once the seeds and regression
    inputs have run (the `cov:` figure of the `INITED` line) is below its
    floor;
 9. after any failure, prints each crashing input as hex with the command
    that saves it as a regression input.
+
+Steps 5, 7 and 8 run in bash's privileged mode. Their `shell` is
+`bash --noprofile --norc -p -eo pipefail {0}`: the command GitHub runs for
+`shell: bash`, with `-p` added (Sources), which is the line the CI run on
+1fff2ab shows for these three steps. In that mode bash does not run the
+file that `BASH_ENV` names, imports no exported function, and ignores
+`SHELLOPTS` and `BASHOPTS` from the environment, so none of them can act
+before a step's first line, where no check in the step could see it
+(assumption 20). The manual says so, and the session's runs of 1fff2ab's
+steps on a Linux VM showed it (Sources). Step 5's refusals of the same
+variables stay as a second layer. bash still reads `POSIXLY_CORRECT` and
+`BASH_COMPAT` in privileged mode. They are trusted as the runner's
+environment: the session's check found that neither changes what the
+three steps do (assumption 20).
+
+Only these three steps run in privileged mode. Every other run step, in
+this job and in the `go`, `rust` and `nftables` jobs, runs under a shell
+line without `-p`, which runs the `BASH_ENV` file, imports exported
+functions and honours `SHELLOPTS` and `BASHOPTS`. A stray setting of one
+of them could make such a step pass without running, the `rust` job's
+`cargo deny` check included. A setting that reaches the whole workflow
+also reaches step 5, which refuses it and fails the run; that refusal is
+what catches it. A setting that reaches only another job is not caught
+(assumption 20).
 
 Steps 7 and 8 refuse to run if `RUST_LIBFUZZER_DEBUG_PATH`, `ASAN_OPTIONS`
 or `LSAN_OPTIONS` is set. Steps 7 to 9 stop the runner's processing of
@@ -216,8 +281,10 @@ from libFuzzer's output must be one decimal integer without a sign or a
 leading zero, or the step fails, so a malformed log cannot pass a
 comparison. A target's coverage floor is 80% of its `INITED` figure on the
 runner, rounded down to a multiple of ten, and is written next to its
-`-max_len` in the workflow. `docs/development.md` (Fuzzing the Rust agent,
-Coverage floors) says when and how to change it.
+`-max_len` in the workflow. Both are cleared before each target's are set,
+so that a target written without them fails instead of taking the previous
+target's. `docs/development.md` (Fuzzing the Rust agent, Coverage floors)
+says when and how to change it.
 
 The job has `permissions: contents: read`, `persist-credentials: false`, no
 caches, `timeout-minutes: 30`, and uses only `actions/checkout`.
@@ -258,9 +325,10 @@ crate against its checksum when it downloads it, and cargo-deny checks
 advisories, licenses, duplicate versions and sources (D7).
 
 CI also runs the program against six altered copies of the file and fails
-unless it refuses each with exit status 1 (D7 step 2). So the check is
-tested on every run with the runner's own `awk`, which the job prints, not
-only with the `awk` it was written against.
+unless it refuses each with exit status 1 and the message of the rule that
+copy breaks (D7 step 2; assumption 31). So the check is tested on every run
+with the runner's own `awk`, which the job prints, not only with the `awk`
+it was written against, and a copy refused by the wrong rule fails the job.
 
 ## Assumptions
 
@@ -338,24 +406,184 @@ earlier ADR, except where an item names a decision of the user.
 16. The shipped crates are compiled with the nightly for fuzzing. Any
     difference from 1.98.1 is assumed not to affect the properties checked.
 17. The system C++ compiler (GCC on the runner, Apple clang on macOS) is
-    not pinned. It is in the same position as the system linker every Rust
-    build uses.
+    not pinned. That is a recorded exception to the pinning rule of
+    `CLAUDE.md`, the user's decision, with its condition (assumption 39).
 18. Dependabot does not watch `agent/fuzz/`. An update in `agent/Cargo.lock`
     of a crate the fuzz workspace also uses fails D8's check until the fuzz
     lock gets the same change. An update of a crate it does not use needs no
     change. A fuzzing-crate or nightly update is proposed by hand.
 19. No corpus is kept between CI runs (no caches, by policy). Each run
     starts from the generated seeds and the regression inputs.
-20. Some variables make a run pass without fuzzing what was meant:
+20. Some variables and files make a run pass without fuzzing what was meant:
     - `RUST_LIBFUZZER_DEBUG_PATH` makes a target skip its body;
     - `ASAN_OPTIONS` and `LSAN_OPTIONS` can change the exit status or
       suppress reports;
-    - `CARGO_ENCODED_RUSTFLAGS` replaces `RUSTFLAGS`;
-    - `RUSTC`, the wrappers and `CUSTOM_LIBFUZZER_PATH` replace the compiler
-      or libFuzzer.
-    CI refuses to build or run while any of them is set (D7). The list is
-    not exhaustive (a `.cargo/config.toml` could set a wrapper), and the
-    coverage floor is the backstop for what it misses.
+    - Cargo's variables can replace the flags (`CARGO_ENCODED_RUSTFLAGS`
+      comes before `RUSTFLAGS`), the compiler, a wrapper, the linker or the
+      profile. A Cargo configuration file can set the compiler, a wrapper,
+      the linker or the profile; its `rustflags` are not used while
+      `RUSTFLAGS` is set. Through its `[env]` table it can set variables
+      for build scripts, `CUSTOM_LIBFUZZER_PATH` included, without them
+      being in the step's environment. Through `include` it can pull in
+      further files;
+    - `CUSTOM_LIBFUZZER_PATH` and `CUSTOM_LIBFUZZER_STD_CXX` replace the
+      bundled libFuzzer, and the `cc` crate's variables and those GCC and
+      Clang read replace the C++ compiler, its flags or what it includes;
+    - `RUSTUP_TOOLCHAIN`, which rustup's `cargo` and `rustc` proxies obey
+      ahead of `agent/fuzz/rust-toolchain.toml`, replaces the toolchain;
+    - `LIBRARY_PATH` and `LD_RUN_PATH` change which libraries the targets
+      are linked against, or load when they run;
+    - `BASH_ENV` names a file that bash runs before the step's script; an
+      exported shell function (a `BASH_FUNC_<name>%%` variable) is
+      imported by bash and runs in place of a command or builtin of the
+      same name; and `SHELLOPTS` and `BASHOPTS` turn on shell options
+      before the script's first line, among them `noexec`, with which bash
+      reads the script without running it and exits 0. Any of them can
+      replace what the step runs, its checks included (senior security
+      audit of 896202f; review and senior security audit of 1d79768; the
+      session's VM runs, Sources).
+    CI refuses to run the targets while one of the first two kinds is set,
+    and to build while one of the others is set or such a file exists;
+    the shell of the build, replay and fuzz steps also ignores `BASH_ENV`,
+    exported functions, `SHELLOPTS` and `BASHOPTS`, but no other step has
+    that shell (D7; the lists are in assumption 29). Refusing the file also
+    covers `include`, which only a file can set. `--config` on Cargo's
+    command line would override both variables and files. The workflow's
+    cargo command lines pass none, and they are reviewed code, so nothing
+    checks for it. The lists follow what libfuzzer-sys 0.4.13, cc 1.12.0
+    and Cargo read; the `RUSTUP_` prefix and the two linker variables were
+    added after the review and senior security audit of f6750dd,
+    `BASH_ENV` and the `BASH_FUNC_` prefix after the senior security audit
+    of 896202f, and `SHELLOPTS`, `BASHOPTS` and privileged mode after the
+    review and senior security audit of 1d79768 (assumption 29). The
+    refusals have a limit, which the review
+    and senior security audit of 896202f asked to be stated. They catch a
+    variable or a configuration file that is present by mistake: set by
+    the runner image or the workflow, or written to `$GITHUB_ENV` or
+    `$GITHUB_PATH` by an earlier step that did not mean to change the
+    build. They do not defend against a hostile earlier step in the same
+    job. Every earlier step runs as the same user as the build step, and
+    some run code that is not Surma's: rustup and the toolchain it
+    installs, the build scripts and proc macros of the pinned crates, which
+    `cargo clippy` compiles and runs, cargo-deny, and the runner image's
+    own tools. Code in any of them that meant harm could just as well edit
+    `~/.rustup`, `~/.cargo`, the extracted crate sources or the compiler
+    directly, or set a variable that is trusted below, and no check inside
+    the build step would see it. Such code is trusted as far as its pin
+    is: the toolchain against the release manifest (D1), the crates against
+    the lock file's checksums and D8, and cargo-deny against its SHA-256;
+    rustup and the image's tools are trusted as the runner's environment.
+    Within that limit, the following are trusted as the runner's
+    environment and are not refused, as in every other job: `HOME`,
+    `PATH` (which `$GITHUB_PATH` extends, and in which GitHub looks for
+    `bash`), `LD_PRELOAD`, `LD_LIBRARY_PATH`, `CARGO_HOME`, `RUSTUP_HOME`,
+    `POSIXLY_CORRECT`, `BASH_COMPAT` and `EXECIGNORE` (below), and which
+    compiler is installed (assumption 29 says what `HOME`, `CARGO_HOME`
+    and `RUSTUP_HOME` select).
+    No check inside a step can see what bash does before the step's first
+    line. Started without privileged mode, bash first runs the file that
+    `BASH_ENV` names, imports exported functions, and turns on the options
+    that `SHELLOPTS` and `BASHOPTS` list, and each of these can defeat the
+    refusals: a `BASH_ENV` file that unsets `BASH_ENV`; an exported
+    function named like a command or builtin the checks use, such as
+    `exit`, `read`, `echo` or `[`, or named `command`, which can filter
+    what `env -0` lists (with `BASH_FUNC_exit%%` set to `() { :; }`, the
+    build step prints its refusal and builds anyway); or `SHELLOPTS`
+    holding `noexec`, with which bash reads the step without running a
+    line of it and the step passes (review and senior security audit of
+    1d79768). The session's runs of 1fff2ab's build step on a Linux VM,
+    under the shell line without `-p`, showed each of these: a `BASH_ENV`
+    file that unset `BASH_ENV` ran and the step built; with the `exit`
+    function the step printed its refusal and built; a `command` function
+    that dropped `BASH_FUNC_` names from `env`'s output hid them, and the
+    step built; and with `SHELLOPTS=noexec` the step printed nothing and
+    exited 0 (Sources). The build, replay and fuzz steps therefore run in
+    privileged
+    mode (D7): their shell is GitHub's command for `shell: bash`,
+    `bash --noprofile --norc -eo pipefail {0}`, with `-p` added. In that
+    mode bash does not process the `BASH_ENV` and `ENV` files, imports no
+    function from the environment, and ignores `SHELLOPTS`, `BASHOPTS`,
+    `CDPATH` and `GLOBIGNORE` if they are in it (Sources). The session's VM
+    runs under the line with `-p` showed this for `BASH_ENV`, exported
+    functions, `SHELLOPTS` and `BASHOPTS`: no `BASH_ENV` file ran, no
+    function was imported and neither option was applied; the build step
+    refused `BASH_ENV`, `BASH_FUNC_exit%%`, `BASH_FUNC_command%%` and
+    `SHELLOPTS`; and with `SHELLOPTS=noexec` the fuzz step ran its targets
+    (Sources). `-p` also keeps
+    an effective user id that differs from the real one, which bash would
+    otherwise reset; on the runner the two are the same, so that changes
+    nothing. The three steps do not use `cd`, and the only words they
+    leave to pathname expansion are the target names, which hold no
+    pattern characters, so `CDPATH` and `GLOBIGNORE` did not affect them
+    before either. The build step still refuses `BASH_ENV`, exported
+    functions, `SHELLOPTS` and `BASHOPTS`, as a second layer that does not
+    depend on the shell line; the replay and fuzz steps refuse none of
+    them. Privileged mode has the same limit as the refusals: a hostile
+    earlier step can change the files these steps use, or `bash` itself.
+    Privileged mode covers only the build, replay and fuzz steps; the CI
+    run on 1fff2ab shows `-p` on those three and on no other step of the
+    run (Sources). Every other run step, in this job and in the `go`,
+    `rust` and `nftables` jobs, runs under a shell line without `-p`:
+    `bash --noprofile --norc -e -o pipefail {0}` in this job, from its
+    `shell: bash` default, and `bash -e {0}` in the others, which set no
+    shell (the same run's log, Sources). Those steps run the `BASH_ENV`
+    file, import exported functions and honour `SHELLOPTS` and `BASHOPTS`,
+    so a stray setting of one of them could make such a step pass without
+    running what it should, the `rust` job's `cargo deny` check, the
+    tripwire of assumption 39, included (senior security audit of
+    1fff2ab). Nothing in the workflow refuses these variables outside the
+    build step, and that step is what catches them: a setting that
+    reaches the whole workflow, from the runner image or the workflow's
+    top-level `env:`, reaches the build step too, which refuses it and
+    fails the run, although the other jobs still show as passed. The
+    runner of the CI run on 1fff2ab set none of them (Sources). This holds
+    only while every job runs on the same image and gets the workflow's
+    top-level environment. A setting that reaches only one job other than
+    this one, through that job's or a step's `env:` or a write to
+    `$GITHUB_ENV` by one of its steps, is not caught; adding one to
+    `ci.yml` is a reviewed change. This is a recorded limit, within the
+    threat model above, not a defence.
+    Privileged mode does not keep out every variable bash reads at
+    startup. Under `-p` bash still reads `POSIXLY_CORRECT`, which puts it
+    in POSIX mode, and `BASH_COMPAT`, which sets its compatibility level
+    (senior security audit of 1fff2ab), and the build step does not
+    refuse them. They are trusted as the runner's environment (above):
+    the session ran every case of its 144-case VM harness that runs a
+    step under `-p` again with `POSIXLY_CORRECT=1`, with `BASH_COMPAT=3.1`
+    and with `BASH_COMPAT=4.4`, and every exit status and output was the
+    same as without them, while a probe showed that each took effect
+    (Sources). That was bash 5.2.21 on aarch64, not the runner's bash,
+    whose version the log does not show; Ubuntu 24.04's bash is also
+    5.2.21 to the architect's knowledge, which was not checked. A later
+    runner image whose bash behaves differently in POSIX mode or at those
+    levels would not be detected: the check was run once, not in CI.
+    `EXECIGNORE`, which hides matching files from bash's search of
+    `PATH`, is trusted on reasoning, not on a test (review of 1fff2ab):
+    hiding `env`, `rustc`, `cargo`, `grep`, `sed`, `od` or another command
+    a step runs either makes the step fail, because the command is not
+    found, or runs another file of that name found later on `PATH`, which
+    a change to `PATH`, already trusted, could do as well.
+    What one of the listed variables or files could take away is also
+    checked positively:
+    - coverage instrumentation, and a target that skips its body: the
+      coverage floor and the check for libFuzzer's warning;
+    - AddressSanitizer: each binary must contain `__asan_init`. That shows
+      the runtime is linked, which needs `-Zsanitizer=address` at the final
+      link; it does not show that every crate was instrumented;
+    - debug assertions and overflow checks: the harness's self-check (D4).
+      It shows them on in the harness's own code, which is compiled with
+      the same `RUSTFLAGS` and profile as the crates under test; it does
+      not test those crates separately. If the targets were ever built
+      with `panic = "abort"`, the first probe would abort the process
+      before any input, which also fails the job;
+    - the Rust toolchain: the build step checks the exact rustc version
+      again before it builds. That shows which toolchain rustup chose, not
+      that its files are the ones rustup verified when it installed them
+      (assumption 29, `RUSTUP_HOME`).
+    The coverage floor alone cannot detect a lost sanitizer, debug
+    assertions or overflow checks, which change little coverage. An earlier
+    version of this assumption called it the backstop for what the list
+    missed, which overstated it (senior security audit of 2f957e5).
 21. A mutation cannot produce a valid Ed25519 signature, so an accepted
     signature outside the vectors is a bug, not chance.
 22. Who writes regression inputs to the repository is for the user to
@@ -370,11 +598,20 @@ earlier ADR, except where an item names a decision of the user.
     lock was refreshed after a change to a crate it does not use. Such
     crates do not affect what is fuzzed.
 25. `-runs=0`, given corpus directories, runs every input in them and then
-    stops. The LLVM documentation does not state this. The replays of
-    2026-12-16 and 2026-12-17 are consistent with it but do not prove it:
-    every target exited 0 after at least as many runs as it had seed files,
-    and on 2026-12-16 a regression input reached a temporary assertion
-    (Sources).
+    stops. The LLVM documentation does not state this, but libfuzzer-sys
+    0.4.13's copy of libFuzzer shows it (Sources). When not every input is
+    a file, `FuzzerDriver.cpp` calls `Loop` (922-923). `Loop` first calls
+    `ReadAndExecuteSeedCorpora` (`FuzzerLoop.cpp` 872), which runs the
+    empty input once (810-812) and then every seed file (831-840) without
+    consulting `-runs`. `-runs` (`MaxNumberOfRuns`, `FuzzerDriver.cpp`
+    721-722) is first checked in the fuzzing loop (`FuzzerLoop.cpp` 891),
+    so with `-runs=0` that loop stops before any mutation. The empty input
+    is the one run more than the seed files in the replays of 2026-12-16
+    and 2026-12-17. A seed can also run a second time in
+    `TryDetectingAMemoryLeak` (680-696) when the run allocated more than it
+    freed and the LeakSanitizer interface is present. That may be
+    ipc_session's second extra run on 2026-12-17, which was not
+    established.
 26. The harness does not check the response buffer beyond the response's
     length: §17 and ADR 0001 define only `response[..len]`.
 27. Regression input names are `[a-z0-9_-]+`, which libFuzzer's
@@ -390,6 +627,19 @@ earlier ADR, except where an item names a decision of the user.
     The first floors were set from the CI run on 90397a0, whose `INITED`
     coverage was 1100, 627, 831, 1718 and 1947 for `ruleset_decode`,
     `ruleset_verify`, `ruleset_validator`, `ipc_frame` and `ipc_session`.
+    The fix round for the review of einot/surma#111, whose changes are in
+    einot/surma#112, raised them to 900, 500, 720, 1430 and 1640: 80% of
+    the `INITED` figures 1130, 627, 912, 1799 and 2051 from the CI run on
+    2f957e5, rounded down to a multiple of ten. It did so under the rule
+    below for the pull request that introduces the floors, which was a
+    misreading: that rule does not apply to a later fix pull request. The
+    user was not asked at the time, and no reason for the coverage growth
+    was given. The review of f6750dd found that this assumption
+    misattributed the raise to that rule. The user then approved these
+    floors on 2026-12-17: "I approve the 900/500/720/1430/1640 floors".
+    This is no precedent: later raises and cuts follow the rules in the
+    rest of this assumption and in `docs/development.md` (Fuzzing the
+    Rust agent, Coverage floors).
     The pull request that introduces the floors may raise any of them to
     80% of the figure from its own first CI run; lowering one there needs
     the user's approval, given in that pull request. After that, a floor
@@ -400,12 +650,163 @@ earlier ADR, except where an item names a decision of the user.
     reason in its description (the user's decision of 2026-12-17). The
     floors in force are those in the `Fuzz` step. They are taken from the
     CI runner because the job compares them with the runner's figures.
-29. The variables refused in D7 are:
+29. The variables and files refused in D7 are:
     - those that libfuzzer-sys 0.4.13's sources read (`RUST_LIBFUZZER_DEBUG_PATH`;
       `CUSTOM_LIBFUZZER_PATH` and `CUSTOM_LIBFUZZER_STD_CXX` in `build.rs`);
     - the option variables of the sanitizer the targets use (`ASAN_OPTIONS`,
       `LSAN_OPTIONS`);
-    - Cargo's variables that override `RUSTFLAGS` or replace the compiler.
+    - every `CARGO_` variable except `CARGO_HOME` and `CARGO_TERM_COLOR`,
+      and `RUSTC` and every `RUSTC_` variable. A configuration key that has
+      a variable maps to `CARGO_<KEY>`, uppercased, with dots and dashes
+      as underscores. Examples: `CARGO_BUILD_RUSTC_WRAPPER`
+      (`build.rustc-wrapper`); `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS` and
+      `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS`
+      (`profile.<name>.debug-assertions` and
+      `profile.<name>.overflow-checks`); and `CARGO_TARGET_<tuple>_LINKER`
+      (`target.<tuple>.linker`). Every such variable begins with `CARGO_`,
+      so refusing that prefix covers every such variable except the two
+      exempted above, without listing the keys that matter. Cargo also reads
+      `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
+      `CARGO_ENCODED_RUSTFLAGS` and `RUSTFLAGS` for the compiler and its
+      flags (Sources). The prefixes refuse the first four. `RUSTFLAGS` is
+      not refused, because the step sets it itself. Not every key has a
+      variable: only integer, boolean, string and some array values do.
+      `paths`, `include`, `net.ssh.known-hosts`,
+      `profile.<name>.package.<name>` and every `source.<name>.*` key are
+      marked as not supported, and `target.<cfg>.linker` and
+      `target.<cfg>.runner` have no variable. A key without a variable can
+      come only from a configuration file or `--config` (assumption 20).
+      `CARGO_TARGET_DIR` is refused too, harmlessly. The job sets only
+      `CARGO_TERM_COLOR` (`term.color`). `CARGO_HOME` is exempt as the
+      runner's environment, which may set it; the build step prints
+      whether it is set. Its configuration file is checked as a file. It
+      also selects the folder of extracted registry sources: Cargo checks a
+      crate's checksum when it downloads it, extracts it into
+      `registry/src/<index>/<name>-<version>/` and marks the folder with
+      `.cargo-ok`, and a later build that finds the mark compiles the
+      folder's files without checking them again (senior security audit of
+      f6750dd). Those files include libFuzzer's C++ sources. The job keeps
+      no cache, so on the runner the folder holds this job's own downloads
+      and whatever the image put there. A `CARGO_HOME` that points
+      elsewhere is therefore trusted as much as the runner's default
+      `~/.cargo`, and nothing more is checked. Cargo
+      takes the flags from the first of four sources it finds, in this
+      order: `CARGO_ENCODED_RUSTFLAGS`; `RUSTFLAGS`; all matching
+      `target.<tuple>.rustflags` and `target.<cfg>.rustflags` entries,
+      joined together; `build.rustflags`. It does not merge the four
+      sources with each other. While the step's
+      `RUSTFLAGS` is set, only `CARGO_ENCODED_RUSTFLAGS`, which is refused,
+      could replace them;
+    - every `RUSTUP_` variable except `RUSTUP_HOME`. `RUSTUP_TOOLCHAIN`
+      chooses the toolchain ahead of `agent/fuzz/rust-toolchain.toml`
+      (review of f6750dd), and the exact version check in the Toolchain
+      step does not cover the build step, whose environment an earlier step
+      can change through `$GITHUB_ENV`. The rest are refused by prefix
+      rather than listed: rustup is the runner's, not pinned (the image the
+      session read lists Rustup 1.29.3, Sources), and a prefix also covers
+      variables that a later rustup adds, as `CARGO_` does for Cargo. A
+      runner that sets another `RUSTUP_` variable fails the build, which
+      names it; such a variable is then exempted here, with its reason, as
+      the runner's environment. `RUSTUP_HOME` is exempt as the runner's
+      environment, which may set it; the build step prints whether it is
+      set. It selects the installed toolchains, whose files rustup checked
+      against the release manifest when it installed them (D1) and does
+      not check again when it runs them, and rustup's settings file, which
+      can hold a toolchain override for a directory. A `RUSTUP_HOME` that
+      points elsewhere is therefore trusted as much as the runner's default
+      `~/.rustup`. The build step's second exact version check shows which
+      toolchain was chosen, not that its files are unchanged. When
+      `CARGO_HOME` is not set, Cargo uses `$HOME/.cargo`, and when
+      `RUSTUP_HOME` is not set, rustup uses `$HOME/.rustup`, so `HOME` then
+      selects the same directories, trusted in the same way
+      (assumption 20). The build step prints `HOME` beside the two, so
+      that a log that reports both as not set, as the CI run on 896202f
+      did, also shows where they are (senior security audit of 896202f);
+    - `LIBRARY_PATH`, which the GCC driver that links the targets for rustc
+      searches for `-l` libraries, and `LD_RUN_PATH`, which ld writes into
+      a binary as its run-time search path when it is given no `-rpath`
+      (review and senior security audit of f6750dd). cc 1.12.0 leaves
+      `LIBRARY_PATH` out of its list of compiler variables because it only
+      changes linking (Sources), which is why the earlier list missed it.
+      `LD_LIBRARY_PATH` is not refused: like `LD_PRELOAD`, it changes every
+      dynamically linked program the step runs, `bash` and `cargo`
+      included, so it is the runner's environment (assumption 20);
+    - the variables through which `cc` 1.12.0, which libfuzzer-sys's
+      `build.rs` calls (lines 24-38), chooses the compiler, the archiver,
+      their flags and the C++ library: `CC`, `CXX`, `CFLAGS`, `CXXFLAGS`,
+      `CPPFLAGS`, `AR`, `ARFLAGS`, `RANLIB`, `RANLIBFLAGS`, `CXXSTDLIB`,
+      `CXXSTDLIB_STATIC` and `NVCC`, each also with a `HOST_` or `TARGET_`
+      prefix and with any `_` or `-` suffix, which covers cc's per-triple
+      forms such as `CXX_x86_64-unknown-linux-gnu` and
+      `CXX_x86_64_unknown_linux_gnu`; its `CC_` switches
+      (`CC_FORCE_DISABLE`, `CC_SHELL_ESCAPED_FLAGS`,
+      `CC_KNOWN_WRAPPER_CUSTOM` and others); `CRATE_CC_NO_DEFAULTS`; and
+      `CROSS_COMPILE`;
+    - the variables that cc 1.12.0 lists as read by GCC and Clang
+      themselves, to find headers, subprograms or options: `CPATH`,
+      `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`,
+      `OBJCPLUS_INCLUDE_PATH`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`,
+      `CCC_OVERRIDE_OPTIONS` and `CLANG_NO_DEFAULT_CONFIG`.
+      `SOURCE_DATE_EPOCH`, in the same list, only changes timestamps and is
+      not refused. The Apple-only variables are not refused, because CI
+      builds on Linux;
+    - `BASH_ENV`; every variable whose name begins with `BASH_FUNC_`,
+      which is how bash passes an exported function to the bash it starts
+      (`BASH_FUNC_<name>%%`); and `SHELLOPTS` and `BASHOPTS`, which a bash
+      started without `-p` reads to turn on options before the script's
+      first line. The `BASH_FUNC_` prefix matches the variable of every
+      exported function, whatever its name, so no name is listed. That is
+      a statement about the pattern, not about protection: a refusal runs
+      only after bash has imported the functions, so without `-p` a
+      function named like a command the checks use, or named `command`,
+      would act first (assumption 20). The step's shell is
+      `bash --noprofile --norc -p -eo pipefail {0}`, which ignores all four
+      (assumption 20; senior security audit of 896202f; review and senior
+      security audit of 1d79768; the session's VM runs, Sources). They are
+      refused as well, as a second layer: each is cheap to refuse and, in
+      a build step, can only be a setting that arrived by mistake. Under
+      `-p` bash does not import an exported function but still passes its
+      `BASH_FUNC_<name>%%` variable on to the programs it starts, so
+      `env -0` lists it and the refusal sees it; and with `SHELLOPTS`
+      holding `noexec`, which `-p` ignores, the step runs and refuses it
+      (the session's VM runs, Sources). The refusals also make this step
+      the one that catches any of the four set for the whole workflow,
+      which the steps without `-p` do not resist (assumption 20). If the
+      shell line ever lost `-p`, the refusals alone would not be enough:
+      `noexec` would stop the script before them, and an exported function
+      could defeat them, as the same runs showed. A runner that sets one of
+      them fails the build, which names it, as for an unexpected `RUSTUP_`
+      variable; the runner of the CI run on 1fff2ab set none (Sources).
+      `POSIXLY_CORRECT` and `BASH_COMPAT`, which bash reads even under
+      `-p`, and `EXECIGNORE` are not refused but trusted as the runner's
+      environment (assumption 20);
+    - a `.cargo/config` or `.cargo/config.toml` in `agent/fuzz/` or any
+      directory above it, up to `/`, or in `CARGO_HOME` (else
+      `$HOME/.cargo`). Those are the places Cargo reads configuration
+      files from. Where both names exist in one directory, Cargo uses the
+      one without the extension; both are refused. Such a file could set
+      keys that have no variable, and could pull in other files through
+      `include`. Its `[env]` table sets variables for build scripts, rustc
+      and `cargo run`: by default only those not already in the
+      environment, such as `CUSTOM_LIBFUZZER_PATH`, and with
+      `force = true` even over the environment (Sources).
+    The variables are taken from `env -0`, not from the shell's own
+    variables, so that a name the shell cannot hold, such as
+    `CXX_x86_64-unknown-linux-gnu`, is seen too. The step fails if that
+    listing does not include `PATH`. It runs `env`, and later `rustc` and
+    `cargo`, through bash's `command`, which skips a shell function named
+    `env`, `rustc` or `cargo`. That is a second layer behind privileged
+    mode: `command` does not skip a function named `command` itself, and
+    does not protect the builtins the checks use, such as `exit` or `read`
+    (assumption 20). Each name is tested against one extended
+    regular expression with bash's `[[ =~ ]]`, which returns 0 on a match,
+    1 on no match and 2 when the pattern does not compile (Sources). An
+    `if` would treat 2 as no match and admit every variable (review of
+    896202f), so the test fails closed in two ways: before reading the
+    environment, the step checks that the pattern matches
+    `RUSTUP_TOOLCHAIN`, `CXX_x86_64-unknown-linux-gnu`, `LIBRARY_PATH`,
+    `BASH_ENV` and `BASH_FUNC_probe%%`; and in the loop, any status other
+    than 0 and 1 fails the step.
     Among the files `build.rs` compiles, libFuzzer's own C++ sources read
     only `TMPDIR`. Its `afl/` driver, which reads more, is in a
     subdirectory that is not compiled.
@@ -413,12 +814,18 @@ earlier ADR, except where an item names a decision of the user.
     GitHub's documentation asks ("randomly generated and unique for each
     run").
 31. The six altered lock files (D7 step 2) are chosen to reach the rules of
-    D8:
-    - rule 1 by a `[metadata]` section;
-    - rule 2 by a second `libc` entry;
+    D8, and each must produce the message of its rule:
+    - rule 1 by a `[metadata]` section (`unexpected section [metadata]`);
+    - rule 2 by a second `libc` entry (`more than one entry named libc`);
     - rule 3 by a changed `sha2` checksum, a changed `sha2` dependency list
-      and a CRLF line ending in the `sha2` entry;
-    - rule 4 by an unapproved crate.
+      and a CRLF line ending on the `sha2` entry's checksum line (each
+      `differs from every entry of agent/Cargo.lock, which also has
+      sha2`). The CR is on the checksum line so that the entry keeps its
+      name. Until round 10 it was on the name line. There the name no longer
+      matched `sha2`, and the copy was refused by rule 4's fallthrough
+      instead, which the senior security audit of 2f957e5 found;
+    - rule 4 by an unapproved crate (`unapproved-crate 1.0.0: not in
+      agent/Cargo.lock and not approved for fuzzing`).
     Rule 5 (both Surma fuzz packages present) and rule 4's exact dependency
     lists of the two path packages are not exercised.
 32. The staging order is checked before the §20 checks on the record (§19,
@@ -449,6 +856,105 @@ earlier ADR, except where an item names a decision of the user.
     against Keybase on 2026-12-17 (Sources). An expired or revoked Rust
     key, or a different key, stops the update for the user to decide
     rather than being accepted.
+39. The system C++ compiler is not pinned. It is the compiler that builds
+    libFuzzer's C++ sources for the fuzz targets, which libfuzzer-sys
+    0.4.13's `build.rs` calls through `cc` 1.12.0: `c++` from the runner
+    image in CI, whose version the job prints, and the Xcode Command Line
+    Tools' clang on macOS. Like `nft` in ADR 0002 D3 and `gpg` in
+    assumption 38, it is an exception to the pinning rule of `CLAUDE.md`
+    (the user's decision of 2026-12-17). The user's condition is that the
+    C++ code does not end up in the product binaries in any way. On
+    2026-12-17 the session checked it, and the architect checked the same
+    files at 2f957e5:
+    - `cc` is not in `agent/Cargo.lock`, so no shipped crate's build can
+      call it;
+    - the agent workspace's members are the four crates under
+      `agent/crates/`. `agent/fuzz/` is a separate workspace (D3);
+    - no shipped crate has a build script (`build.rs` or a `build` key);
+    - of the 28 crates the shipped crates depend on, five have build
+      scripts: `curve25519-dalek` 5.1.0, `libc` 0.2.189, `proc-macro2`
+      1.0.107, `quote` 1.0.47 and `rustix` 1.1.6. The other 23 have none:
+      22 declare `build = false`, and `curve25519-dalek-derive` 0.1.1 has
+      no `build` or `links` key and no top-level `build.rs`. The five run
+      `rustc` probes and set `cfg`s. `libc`'s also runs `emcc
+      -dumpversion` if `emcc` is on `PATH`, and `freebsd-version` if
+      `LIBC_CI` is set. That output only sets `cfg`s that select
+      Emscripten, FreeBSD and VxWorks code, which no Linux build compiles.
+      None of the five compiles C or C++ or links a library;
+    - the shipped binaries are linked by the system linker against the
+      system C library. That is C, not C++, and this decision does not
+      change it.
+    The exception lasts only while that stays true. A change that brings
+    `cc`, or any other C or C++ compilation, or that links a C or C++
+    library beyond the system C library above, into `agent/Cargo.lock` or
+    a shipped crate's build needs the user's decision again.
+    A tripwire enforces part of the condition (the user's choice of
+    2026-12-17, after the senior security audit of f6750dd, extended by the
+    user's decisions of 2026-12-17 after the senior security audit of
+    896202f, "ban pkg-config and vcpkg", and after the review and senior
+    security audit of 1d79768, "yes, run fix round 7 and ban gcc").
+    `agent/deny.toml` bans the crates `cc`, `gcc`, `cmake`, `bindgen`,
+    `pkg-config` and `vcpkg`, each with a reason that cites this
+    assumption, so `cargo deny --locked check` fails the `rust` job if one
+    of them enters `agent/Cargo.lock`'s graph for the targets that its
+    `[graph]` lists. In the session's runs of the pinned cargo-deny 0.20.2,
+    the check failed with `error[banned]` when a package named after any of
+    `cc`, `gcc`, `cmake`, `bindgen`, `pkg-config` and `vcpkg` was added to
+    a workspace crate as a build dependency, and when `cc` was added as a
+    dev dependency (Sources). For `gcc`, added in round 7, the run used
+    1fff2ab's policy and gave exit 2 with exactly one error,
+    `error[banned]: crate 'gcc = 0.1.0' is explicitly banned`, with the
+    entry's reason; under 1d79768's policy the same case passes. The
+    `rust` job runs this check under `bash -e {0}`, without bash's
+    privileged mode (the CI run on 1fff2ab, Sources), so a stray shell
+    setting could make the step pass without running it; assumption 20
+    says what catches that and what does not. `cc` compiles C or C++ from
+    a build script, and so
+    does `gcc`, the name under which `cc` was published before it was
+    renamed; `cmake` runs CMake and the C or C++ compiler, and `bindgen`
+    runs libclang over C headers. `pkg-config` and `vcpkg` find a C or C++
+    library, installed on the system or built by vcpkg, for a build script
+    to link, so its code would enter the shipped binaries without being
+    compiled in the build. None of `gcc`, `pkg-config` and `vcpkg` is in
+    `agent/Cargo.lock` or `agent/fuzz/Cargo.lock` (checked by the session
+    on 2026-12-17 for `pkg-config` and `vcpkg`, and for `gcc` by the
+    architect's search of both files at 1d79768 and at 1fff2ab and by the
+    session at 1fff2ab). `[graph]` does not set
+    `exclude-dev`, so the ban covers dev-dependencies too, which never
+    reach the shipped binaries; that is stricter than the condition, and
+    such a change also goes to the user.
+    The tripwire does not catch:
+    - a build script that runs a compiler itself, for example `c++` or
+      `clang`;
+    - a build script that links a library without `pkg-config` or `vcpkg`,
+      with a bare `cargo:rustc-link-lib` instruction, usually in a package
+      with a `links` key;
+    - a build script's other link instructions: `cargo:rustc-link-search`,
+      which adds a directory to the library search path (`-L`);
+      `cargo:rustc-flags`, which passes `-l` and `-L`; and
+      `cargo:rustc-link-arg` and its per-target forms
+      (`rustc-link-arg-bins` and the like), which pass any argument to the
+      linker (`-C link-arg`), a library or an object file included
+      (Sources);
+    - a native library linked by a `#[link(name = ...)]` attribute on an
+      `extern` block in a crate's Rust source, which needs no build script.
+      Its `kind` is `dylib` by default, or `static`; `raw-dylib`, with
+      which the compiler generates the import library itself, is valid
+      only for Windows targets (Sources), so on the two Linux targets it
+      fails to compile rather than link. `libc` 0.2.189 links the system C
+      library this way: on Linux, built without its `std` feature, `c`,
+      `m`, `rt` and `pthread` (`src/unix/mod.rs` 604-610); with `std`, it
+      leaves them to the standard library (439-441). That is the system C
+      library above, the accepted case. The architect's search on
+      2026-12-17 found no other `#[link]` attribute for Linux in the
+      shipped crates or their dependencies (Sources);
+    - prebuilt object files or archives (`.o`, `.a`) shipped in a crate and
+      linked from its build script;
+    - a fork or copy of one of the banned crates under another name;
+    - dependencies only for targets outside `[graph]`.
+    A change of any of these kinds still needs the user's decision, and only
+    review finds it. `agent/fuzz/deny.toml` does not have the ban, because
+    libfuzzer-sys builds libFuzzer with `cc`.
 
 ## Consequences
 
@@ -467,6 +973,16 @@ earlier ADR, except where an item names a decision of the user.
 - Changing the nightly or a fuzzing crate is a dependency change: it needs
   the user's approval and, under `CLAUDE.md`, a senior security audit
   before it merges.
+- The system C++ compiler is unpinned under a recorded exception with a
+  condition (assumption 39). A change that would bring C or C++
+  compilation, or a linked C or C++ library beyond the system C library,
+  into the shipped agent's build, such as the `cc` crate in
+  `agent/Cargo.lock`, needs the user's decision again. `cargo deny` fails
+  the `rust` job if `cc`, `gcc`, `cmake`, `bindgen`, `pkg-config` or
+  `vcpkg` enters the agent's graph; a build script that runs a compiler
+  or links a library without them, a library linked by a `#[link]`
+  attribute, and prebuilt object files in a crate, are left to review
+  (assumption 39).
 - The nftables codec's decoders of kernel replies (ADR 0002, open item 8)
   can now get targets of their own; this ADR does not add them.
 - The lock check lives in one file, `agent/fuzz/lock-check.awk`. CI and
@@ -556,8 +1072,9 @@ earlier ADR, except where an item names a decision of the user.
   ipc_session 17, 19. For ipc_session, libFuzzer printed
   `17 files found in …/seeds/ipc_session`, `seed corpus: files: 17` and
   `INITED … corp: 17/18Kb`. The run counts exceeded the seed counts by
-  one, or by two for ipc_session on 2026-12-17; the reason was not
-  established. Used in D7 and assumption 25.
+  one, or by two for ipc_session on 2026-12-17. The one is the empty input
+  libFuzzer runs before the seeds (`FuzzerLoop.cpp` 810-812, below); the
+  second for ipc_session was not established. Used in D7 and assumption 25.
 - The Rust Unstable Book, "sanitizer",
   https://doc.rust-lang.org/unstable-book/compiler-flags/sanitizer.html —
   AddressSanitizer supports `aarch64-apple-darwin` and
@@ -648,3 +1165,296 @@ earlier ADR, except where an item names a decision of the user.
   `EXPSIG`, `EXPKEYSIG` and `REVKEYSIG`, and `VALIDSIG`, whose last field
   is the primary key's fingerprint. Used in `docs/development.md`, The
   nightly toolchain.
+- libfuzzer-sys 0.4.13, the copy of the published crate in the local Cargo
+  registry, read 2026-12-17 for round 10:
+  - `build.rs` 1-40: `CUSTOM_LIBFUZZER_PATH` is read with `std::env::var`
+    (line 3), so a Cargo configuration file's `[env]` table reaches it;
+    otherwise `cc::Build` compiles every `.cpp` in `libfuzzer/` as C++17
+    (24-38). Used in D7 and assumptions 20, 29 and 39.
+  - `src/lib.rs` 59-73 and 82-97: `LLVMFuzzerTestOneInput` runs the target
+    under `catch_unwind` and aborts on a panic, and `initialize` installs a
+    panic hook that calls the previous hook and then aborts. Used in D4.
+  - `libfuzzer/FuzzerDriver.cpp`: `-runs` sets `MaxNumberOfRuns`
+    (721-722); when not every input is a file, the driver reaches `Loop`
+    (756, 862-882, 922-923). `libfuzzer/FuzzerLoop.cpp`: each callback
+    counts one run (594-597); `Loop` calls `ReadAndExecuteSeedCorpora`
+    first (872), which runs the empty input once (810-812) and then every
+    seed file (831-840) without consulting `MaxNumberOfRuns`;
+    `TryDetectingAMemoryLeak` can run an input again (680-696); the warning
+    about no interesting inputs is printed only when `MaxNumberOfRuns` is
+    not zero (853-857); `MaxNumberOfRuns` is first checked in the fuzzing
+    loop (891). Used in assumption 25.
+- cc 1.12.0, `src/lib.rs`, the copy in the local Cargo registry, read
+  2026-12-17: the documented variables (65-183); the per-target forms
+  `<VAR>_<triple>`, `<VAR>_<triple with underscores>`, `HOST_<VAR>` or
+  `TARGET_<VAR>`, and `<VAR>` (5506-5523), used for the compiler
+  (`env_tool`, 4564), `CXXSTDLIB` (4654), `CXXSTDLIB_STATIC` (4731), `AR`
+  (4794), `RANLIB` (4839) and the flag variables (`envflags`, 5543-5565);
+  `CRATE_CC_NO_DEFAULTS` (2856); `CPPFLAGS` and `CXXFLAGS` (2884-2885);
+  the variables GCC and Clang read themselves (5415-5442); `c++` as the
+  default C++ compiler on Linux (4271-4290). Used in D7 and assumption 29.
+- The manifests and build scripts of the shipped crates' dependencies, in
+  the local Cargo registry, read 2026-12-17. Five have a build script:
+  `curve25519-dalek` 5.1.0, `libc` 0.2.189 (78-141, 318-374),
+  `proc-macro2` 1.0.107, `quote` 1.0.47 and `rustix` 1.1.6. Of the other
+  23, 22 declare `build = false`, and `curve25519-dalek-derive` 0.1.1 has
+  no `build` or `links` key and no top-level `build.rs` (found by the
+  supervisor's review of round 10). Used in assumption 39.
+- The Cargo Book, read 2026-12-17 by the session through its fetch tool.
+  https://doc.rust-lang.org/cargo/reference/environment-variables.html
+  was read in full in one fetch.
+  https://doc.rust-lang.org/cargo/reference/config.html was read in two
+  fetches. The first returned the page's first ~39,900 characters
+  verbatim and the rest only as a model-written summary. The second
+  returned the rest of the page as page text, from character 39,938,
+  covering "[install]" to "[term]", including "[profile]" and "[target]".
+  The statements below were not checked character by character against
+  the pages:
+  - "Hierarchical structure": configuration files are read from
+    `<dir>/.cargo/config.toml` in the current directory and every parent
+    up to `/`, then from `$CARGO_HOME/config.toml`; the legacy name
+    `.cargo/config` is also read, and wins if both exist in one directory;
+  - "Command-line overrides": `--config` overrides environment variables,
+    which override configuration files;
+  - "Including extra configuration files": a top-level `include` key;
+  - "Environment variables" (configuration page): keys map to
+    `CARGO_<KEY>`; only integer, boolean, string and some array values are
+    supported;
+  - "Environment: not supported" is marked on `paths`, `include`,
+    `net.ssh.known-hosts`, `profile.<name>.package.<name>` and every
+    `source.<name>.*` key, and `target.<cfg>.linker` and
+    `target.<cfg>.runner` have no "Environment:" line;
+  - "[profile]" and "[target]", and "Configuration environment variables"
+    on the environment variables page: `CARGO_PROFILE_<name>_DEBUG_ASSERTIONS`
+    (`profile.<name>.debug-assertions`),
+    `CARGO_PROFILE_<name>_OVERFLOW_CHECKS`
+    (`profile.<name>.overflow-checks`) and `CARGO_TARGET_<tuple>_LINKER`
+    (`target.<tuple>.linker`);
+  - "[env]": sets variables for build scripts, rustc invocations,
+    `cargo run` and `cargo build`; it does not override variables already
+    set unless `force = true`;
+  - the environment variables page: Cargo reads `CARGO_HOME`,
+    `CARGO_TERM_COLOR` (`term.color`), `RUSTC`, `RUSTC_WRAPPER`,
+    `RUSTC_WORKSPACE_WRAPPER`, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`;
+  - "build.rustflags" (configuration page): the flags come from the first
+    of four sources found, in this order: `CARGO_ENCODED_RUSTFLAGS`;
+    `RUSTFLAGS`; "All matching `target.<tuple>.rustflags` and
+    `target.<cfg>.rustflags` config entries, joined together";
+    `build.rustflags`. The four sources are not merged with each other.
+  Used in D7 and assumptions 20 and 29.
+- cargo-deny, the bans configuration page,
+  https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html, and the
+  configuration page's package specs and `[graph]` sections,
+  https://embarkstudios.github.io/cargo-deny/checks/cfg.html, read
+  2026-12-17 by the architect through a fetch tool that summarized the
+  pages; the statements here rest on the lines it quoted. The pages show
+  no version: they are the current documentation, not a copy for the
+  pinned 0.20.2, so a run of 0.20.2 settles that it accepts the syntax.
+  - `deny` "Determines specific crates that are denied"; each entry is a
+    package spec, as a string or as a table with a `crate` key, with an
+    optional `reason` ("surfaced in diagnostic output"), `wrappers` and
+    `use-instead`;
+  - a package spec that is just a crate name matches every version ("`*`
+    meaning it will match against all versions");
+  - the older `name`/`version` table form "is deprecated and should not be
+    used";
+  - `[graph]`: "By default, cargo-deny will consider every single crate
+    that is resolved by cargo, including target specific dependencies",
+    narrowed by `targets`; dev-dependencies are left out only with
+    `exclude-dev`. The pages do not say whether build-dependencies are in
+    the graph; the session's run of 0.20.2, below, shows that they are.
+  Used in assumption 39 and `agent/deny.toml`.
+- cc 1.12.0, `src/lib.rs` 1768-1770, the copy in the local Cargo registry,
+  read 2026-12-17 by the architect: variables "that only change
+  diagnostics, logs, temporary files or linking are left out" of cc's
+  list, "such as `GCC_COLORS`, `CC_PRINT_OPTIONS`, `TMPDIR` and
+  `LIBRARY_PATH`". Used in assumption 29.
+- The local Cargo registry, read 2026-12-17 by the architect: the folder
+  `registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/`
+  holds a `.cargo-ok` file. That Cargo compiles a marked folder without
+  checking it again is the senior security audit's finding on f6750dd,
+  not read in Cargo's source here. Used in assumption 29.
+- actions/runner-images, `images/ubuntu/Ubuntu2404-Readme.md`, Image
+  Version 20261129.29.1, read by the session on 2026-12-17 and recorded as
+  reported (the architect did not read it): its Rust Tools section lists
+  Cargo 1.100.1, Rust 1.100.1, Rustdoc 1.100.1, Rustup 1.29.3 and Rustfmt
+  1.11.0, and the file names neither `CARGO_HOME` nor `RUSTUP_HOME`. Used
+  in assumption 29.
+- The session's runs of the pinned cargo-deny 0.20.2 on 2026-12-17, on
+  scratch copies of the workspace, recorded as reported (the architect
+  did not run them). Against 896202f's policy:
+  - with that policy, `agent/` and `agent/fuzz/` each exit 0;
+  - `cc` added to the workspace crate `surma-ruleset` as a build
+    dependency: exit 2, `error[banned]`, with the ban's reason quoted;
+  - `cc` added to `surma-ruleset` as a dev dependency: exit 2,
+    `error[banned]`;
+  - path packages named `cmake` and `bindgen` added to `surma-ruleset` as
+    build dependencies: exit 2, `error[banned]` for each;
+  - the `cc` build-dependency case under the policy before the ban (no
+    `deny` list): exit 0, with no banned output.
+  Against the policy with `pkg-config` and `vcpkg` added to the ban (this
+  change's `agent/deny.toml`, applied to a scratch copy of 896202f):
+  - with that policy, `agent/` and `agent/fuzz/` each exit 0;
+  - path packages named `pkg-config` and `vcpkg`, each added on its own to
+    `surma-ruleset` as a build dependency: exit 2, with exactly one error,
+    `error[banned]`, quoting that crate's reason;
+  - the `pkg-config` case under 896202f's `agent/deny.toml`: exit 0, with
+    no banned output.
+  Against 1fff2ab's policy, with `gcc` added to the ban in round 7, on a
+  scratch copy of 1fff2ab's tree:
+  - with that policy, `agent/` and `agent/fuzz/` each exit 0;
+  - a path package named `gcc`, version 0.1.0, added to `surma-ruleset` as
+    a build dependency: exit 2, with exactly one error,
+    `error[banned]: crate 'gcc = 0.1.0' is explicitly banned`, quoting the
+    `gcc` entry's reason and showing the path
+    `(build) surma-ruleset v0.1.0`;
+  - the same case under 1d79768's `agent/deny.toml`: exit 0, with no
+    `banned` output;
+  - neither lock file contains `gcc`.
+  Used in assumption 39.
+- GNU Bash manual, "Conditional Constructs", the `[[…]]` entry,
+  https://www.gnu.org/software/bash/manual/html_node/Conditional-Constructs.html,
+  read 2026-12-17 by the architect through a fetch tool that quoted it:
+  with `=~`, "The return value is 0 if the string matches the pattern, and
+  1 if it does not. If the regular expression is syntactically incorrect,
+  the conditional expression returns 2." Used in assumption 29. The
+  manual's pages on shell functions and the `command` builtin could not
+  be read on 2026-12-17 (the server answered HTTP 429), so what D7 and
+  assumptions 20 and 29 say about exported functions
+  (`BASH_FUNC_<name>%%`) and `command` rests on the reviews and senior
+  security audits of 896202f and 1d79768 and on the architect's
+  knowledge, not on the manual. The session's VM runs of 2026-12-17
+  (below) showed, for bash 5.2.21, what bash does with an exported
+  function with and without `-p`, including one named `exit` and one
+  named `command`. That `command` skips a function named `env`, `rustc`
+  or `cargo` was not among them and still rests on knowledge.
+- GNU Bash manual, read 2026-12-17 by the architect through a fetch tool
+  that summarized the pages and quoted short excerpts; the statements
+  here rest on those excerpts and summaries, not on a full reading:
+  - "Bash Startup Files",
+    https://www.gnu.org/software/bash/manual/html_node/Bash-Startup-Files.html:
+    a non-interactive bash "looks for the variable `BASH_ENV` in the
+    environment" and uses its expanded value "as the name of a file to
+    read and execute"; started with unequal effective and real user (group)
+    ids, "no startup files are read, shell functions are not inherited from
+    the environment", "the `SHELLOPTS`, `BASHOPTS`, `CDPATH`, and
+    `GLOBIGNORE` variables, if they appear in the environment, are
+    ignored", and the effective user id is set to the real one; "If the -p
+    option is supplied at invocation, the startup behavior is the same, but
+    the effective user id is not reset."
+  - the one-page manual, https://www.gnu.org/software/bash/manual/bash.html,
+    "The Set Builtin": `-p` begins "Turn on privileged mode. In this mode,
+    the `$BASH_ENV` and `$ENV` files are not processed," and, as the tool
+    summarized the rest of the entry, shell functions are not inherited
+    from the environment and `SHELLOPTS`, `BASHOPTS`, `CDPATH` and
+    `GLOBIGNORE` are ignored if they appear in it; `-n` is "Read commands
+    but do not execute them", and `-o noexec` is the same as `-n`. The
+    separate pages "The Set Builtin" and "Bash Variables" could not be
+    read (HTTP 429, twice each).
+  Used in D7 and assumptions 20 and 29. The session's VM runs below
+  showed the same for `BASH_ENV`, exported functions, `SHELLOPTS` and
+  `BASHOPTS`; what `-p` does with `ENV`, `CDPATH`, `GLOBIGNORE` and the
+  effective user id rests on the manual alone. Neither source says which
+  other variables bash still reads under `-p`; that it reads
+  `POSIXLY_CORRECT` and `BASH_COMPAT` comes from the senior security
+  audit of 1fff2ab and the session's check below.
+- GitHub Docs, Workflow syntax for GitHub Actions,
+  https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax,
+  read 2026-12-17 by the architect through the same fetch tool: with
+  `shell: bash` the runner runs `bash --noprofile --norc -eo pipefail {0}`,
+  and with no shell on Linux `bash -e {0}`; a step's `shell` overrides the
+  job's default; a custom shell is a template
+  `command [options] {0} [more_options]`, whose first word is the command
+  and whose `{0}` is replaced by the script's file name, and with which
+  "You can take full control over shell parameters", so the template here
+  gives `-e` and `-o pipefail` itself. Used in D7 and assumption 20.
+- The Cargo Book, Build scripts,
+  https://doc.rust-lang.org/cargo/reference/build-scripts.html, read
+  2026-12-17 by the architect through the same fetch tool: `rustc-link-arg`
+  and its `-bin`, `-bins`, `-tests`, `-examples`, `-benches` and `-cdylib`
+  forms pass `-C link-arg=FLAG`; `rustc-link-lib` passes `-l`;
+  `rustc-link-search` passes `-L` "to add a directory to the library
+  search path"; `rustc-flags` "only allows the `-l` and `-L` flags, and is
+  equivalent to using `rustc-link-lib` and `rustc-link-search`". The page
+  writes them `cargo::KEY=VALUE`; `cargo:KEY=VALUE` is the form for Cargo
+  before 1.77. Used in assumption 39.
+- The Rust Reference, External blocks,
+  https://doc.rust-lang.org/reference/items/external-blocks.html, read
+  2026-12-17 by the architect through the same fetch tool: the `link`
+  attribute "specifies the name of a native library that the compiler
+  should link with for the items within an `extern` block"; its `kind` is
+  `dylib` (the default), `static`, `framework` (macOS only) or
+  `raw-dylib`, which "instructs the compiler to generate an import library
+  during compilation", and "`raw-dylib` is only supported on Windows.
+  Using it when targeting other platforms will result in a compiler
+  error." Used in assumption 39.
+- The four shipped crates in the worktree at 1d79768, and the 28 crates
+  they depend on in the local Cargo registry, searched 2026-12-17 by the
+  architect for `#[link`, `link(name`, `rustc-link-` and `rustc-flags`.
+  In libc 0.2.189's `src/unix/mod.rs`, Linux without the `std` feature
+  reaches the last branch, which links `c`, `m`, `rt` and `pthread`
+  (604-610), and with `std` libc links nothing itself (439-441); its other
+  `#[link]` attributes are for other systems. The only other matches are
+  in `windows-link` and `windows-sys`, which are only for Windows. The
+  shipped crates have none, and none of the five build scripts emits a
+  link instruction. Used in assumption 39.
+- The session's runs on a Linux VM on 2026-12-17, recorded as reported
+  (the architect did not run them): GNU bash 5.2.21(1)-release on
+  aarch64, with GNU tools and stub `cargo` and `rustc`, each case in a
+  clean environment (`env -i`). A harness of 144 cases, all as intended.
+  Each new case ran 1fff2ab's build step under GitHub's line for
+  `shell: bash` (`bash --noprofile --norc -eo pipefail`) and under the
+  same line with `-p`:
+  - `BASH_ENV` naming a file that prints a marker and unsets `BASH_ENV`:
+    without `-p` the marker printed and the step built (exit 0); with
+    `-p` no marker, and the step refused `BASH_ENV` (exit 1). Without the
+    `unset`, the line without `-p` printed the marker and then refused
+    (exit 1);
+  - `BASH_FUNC_exit%%=() { :; }`: without `-p` the step printed
+    `BASH_FUNC_exit%% is set; refusing to build the fuzz targets.` and
+    built anyway (exit 0); with `-p` the same line and exit 1;
+  - an exported `command` function that drops `BASH_FUNC_` names from
+    `env`'s output: without `-p` no refusal and the step built (exit 0);
+    with `-p`,
+    `BASH_FUNC_command%% is set; refusing to build the fuzz targets.`
+    (exit 1);
+  - `SHELLOPTS=noexec`: without `-p` no output and exit 0; with `-p`,
+    `SHELLOPTS is set; refusing to build the fuzz targets.` (exit 1). The
+    fuzz step with `SHELLOPTS=noexec`: without `-p` no output and exit 0;
+    with `-p` the targets ran;
+  - `BASHOPTS=nocasematch`: refused under both lines (exit 1);
+  - a probe script with `SHELLOPTS=noglob`, `BASHOPTS=nocasematch` and
+    `BASH_FUNC_exit%%`: without `-p` both options applied and the
+    function was imported; with `-p` both were ignored and the function
+    was not imported;
+  - under `-p` bash does not import an exported function but passes its
+    `BASH_FUNC_<name>%%` variable on to its children, so `env` lists it
+    and the refusal sees it (also checked with `bash -p -c env`);
+  - the near-miss names `SHELLOPTSX` and `MY_BASHOPTS` are not refused.
+  In a second check the whole harness was run four times: as above, and
+  with `POSIXLY_CORRECT=1`, with `BASH_COMPAT=3.1` and with
+  `BASH_COMPAT=4.4` added to every case run under `-p` (the build,
+  replay and fuzz steps and their variants). Each run passed 144 of 144,
+  with every exit status and output the same as in the run without them,
+  apart from the output directory's name and the random stop-commands
+  token. A probe under `bash --noprofile --norc -p -eo pipefail` showed
+  that each took effect: `set -o` shows `posix on` with
+  `POSIXLY_CORRECT=1`, and `shopt` shows `compat31` on with
+  `BASH_COMPAT=3.1` and `compat44` on with `BASH_COMPAT=4.4`.
+  `EXECIGNORE` was not tested. Used in D7 and assumptions 20 and 29.
+- GitHub Actions run 50112660137 of the workflow on 1fff2ab, on
+  `ubuntu-24.04` runners, read by the session on 2026-12-17 and recorded
+  as reported (the architect did not read the log); all four jobs
+  passed. In the "Rust fuzzing" job the log shows
+  `shell: /usr/bin/bash --noprofile --norc -p -eo pipefail {0}` for
+  "Build the fuzz targets", "Replay regression inputs and seeds" and
+  "Fuzz", and `shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}`
+  for the job's other run steps. In the "Go", "Rust" and
+  "nftables (Tier 2)" jobs every run step shows
+  `shell: /usr/bin/bash -e {0}`, the "Rust" job's "Dependency policy"
+  step, which runs `cargo deny`, included. The build step printed
+  `HOME is set: /home/runner` and refused nothing, so the runner sets none
+  of the refused names, `SHELLOPTS` and `BASHOPTS` included. The
+  `INITED` coverage figures were 1131, 628, 913, 1800 and 2052; this
+  round does not change the floors. Used in D7 and assumptions 20, 29
+  and 39.
