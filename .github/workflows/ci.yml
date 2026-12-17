@@ -341,17 +341,22 @@ jobs:
 
       # Instrumented for libFuzzer and AddressSanitizer, with debug
       # assertions and overflow checks. The explicit --target keeps RUSTFLAGS
-      # off build scripts and proc macros. Refuses to build if a variable or
-      # a Cargo configuration file could replace these flags, the Rust or C++
-      # compiler or the bundled libFuzzer (ADR 0003, D7 and assumption 29):
-      # any CARGO_ variable but CARGO_HOME and CARGO_TERM_COLOR; RUSTC and
+      # off build scripts and proc macros. Prints whether CARGO_HOME and
+      # RUSTUP_HOME are set, which are trusted as the runner's environment.
+      # Refuses to build if a variable or a Cargo configuration file could
+      # replace these flags, the Rust toolchain, the C++ compiler, the
+      # libraries the targets are linked against or the bundled libFuzzer
+      # (ADR 0003, D7 and assumption 29): any CARGO_ variable but CARGO_HOME
+      # and CARGO_TERM_COLOR; any RUSTUP_ variable but RUSTUP_HOME; RUSTC and
       # RUSTC_ variables; CUSTOM_LIBFUZZER_PATH and CUSTOM_LIBFUZZER_STD_CXX;
       # the cc crate's variables, in every per-target form; the variables
-      # GCC and Clang read themselves; and .cargo/config or
-      # .cargo/config.toml here, in any directory above, or in CARGO_HOME.
-      # Names are read with env -0, so that a name bash cannot hold is seen
-      # too. After the build, each binary must contain the AddressSanitizer
-      # runtime's __asan_init.
+      # GCC and Clang read themselves; LIBRARY_PATH and LD_RUN_PATH; and
+      # .cargo/config or .cargo/config.toml here, in any directory above, or
+      # in CARGO_HOME. Names are read with env -0, so that a name bash cannot
+      # hold is seen too. Then checks the exact rustc version again, because
+      # an earlier step can change this step's environment (through
+      # GITHUB_ENV). After the build, each binary must contain the
+      # AddressSanitizer runtime's __asan_init.
       - name: Build the fuzz targets
         env:
           RUSTFLAGS: >-
@@ -369,15 +374,23 @@ jobs:
             -Ccodegen-units=1
         run: |
           set -u
+          for v in CARGO_HOME RUSTUP_HOME; do
+            if [ -n "${!v+set}" ]; then
+              echo "$v is set: ${!v}"
+            else
+              echo "$v is not set."
+            fi
+          done
           cc_vars='CC|CXX|CFLAGS|CXXFLAGS|CPPFLAGS|AR|ARFLAGS|RANLIB|RANLIBFLAGS|CXXSTDLIB|CXXSTDLIB_STATIC|NVCC'
           compiler_vars='CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH|OBJC_INCLUDE_PATH|OBJCPLUS_INCLUDE_PATH|COMPILER_PATH|GCC_EXEC_PREFIX|CCC_OVERRIDE_OPTIONS|CLANG_NO_DEFAULT_CONFIG'
-          refused="^(CARGO_.*|RUSTC|RUSTC_.*|CUSTOM_LIBFUZZER_.*|((HOST|TARGET)_)?($cc_vars)([_-].*)?|CROSS_COMPILE|CRATE_CC_.*|$compiler_vars)\$"
+          linker_vars='LIBRARY_PATH|LD_RUN_PATH'
+          refused="^(CARGO_.*|RUSTUP_.*|RUSTC|RUSTC_.*|CUSTOM_LIBFUZZER_.*|((HOST|TARGET)_)?($cc_vars)([_-].*)?|CROSS_COMPILE|CRATE_CC_.*|$compiler_vars|$linker_vars)\$"
           seen_path=0
           while IFS= read -r -d '' kv; do
             v="${kv%%=*}"
             case "$v" in
               PATH) seen_path=1 ;;
-              CARGO_HOME | CARGO_TERM_COLOR) ;;
+              CARGO_HOME | CARGO_TERM_COLOR | RUSTUP_HOME) ;;
               *)
                 if [[ "$v" =~ $refused ]]; then
                   echo "$v is set; refusing to build the fuzz targets."
@@ -410,6 +423,12 @@ jobs:
               exit 1
             fi
           done
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            "rustc 1.102.0-nightly (75a3786af "*) ;;
+            *) echo "Unexpected toolchain; refusing to build the fuzz targets."; exit 1 ;;
+          esac
           cargo build --locked --release --target "$FUZZ_TRIPLE" -p surma-fuzz --bins
           for t in $FUZZ_TARGETS; do
             found=0

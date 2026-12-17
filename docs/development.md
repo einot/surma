@@ -29,7 +29,11 @@ sources are compiled by the system's C++ compiler, which is not pinned. That
 is a recorded exception, the user's decision, on the condition that nothing
 it compiles reaches the shipped agent in any way (ADR 0003, assumption 39):
 the shipped workspace does not use the `cc` crate, and none of its build
-scripts compiles C or C++.
+scripts compiles C or C++. `agent/deny.toml` bans `cc`, `cmake` and
+`bindgen`, so `cargo deny` fails if one of them enters the shipped
+workspace's dependencies. A build script that runs a compiler without them
+is not caught; adding one, like adding those crates, needs the user's
+decision.
 
 Before adding or upgrading a dependency:
 
@@ -237,6 +241,8 @@ meant, so the job refuses them:
 
 - it refuses to build if any of these is set:
   - a `CARGO_` variable other than `CARGO_HOME` and `CARGO_TERM_COLOR`;
+  - a `RUSTUP_` variable other than `RUSTUP_HOME`, such as
+    `RUSTUP_TOOLCHAIN`;
   - `RUSTC` or a `RUSTC_` variable;
   - `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX`;
   - a `cc` crate variable for the C++ compiler, the archiver, their flags
@@ -245,8 +251,14 @@ meant, so the job refuses them:
     `CRATE_CC_` switches or `CROSS_COMPILE`;
   - a variable that GCC or Clang reads to find headers, subprograms or
     options (`CPATH`, `GCC_EXEC_PREFIX` and the like);
+  - `LIBRARY_PATH` or `LD_RUN_PATH`, which change the libraries the
+    targets are linked against or load;
 - it refuses to build if a `.cargo/config` or `.cargo/config.toml` exists in
   `agent/fuzz/`, any directory above it, or `CARGO_HOME`;
+- it refuses to build unless `rustc --version` is the nightly's exact
+  version, checked again in the build step; that step also prints whether
+  `CARGO_HOME` and `RUSTUP_HOME` are set, and trusts both as the runner's
+  environment (ADR 0003, assumption 29);
 - it refuses to run the targets if `RUST_LIBFUZZER_DEBUG_PATH`,
   `ASAN_OPTIONS` or `LSAN_OPTIONS` is set.
 
@@ -303,8 +315,8 @@ A new nightly is a dependency change, and Dependabot does not watch
 3. In one pull request, change:
    - `agent/fuzz/rust-toolchain.toml`;
    - the URL and SHA256 of the CI step "Nightly release manifest";
-   - the rustc version string that the fuzzing job's "Toolchain" step
-     expects;
+   - the rustc version string that the fuzzing job's "Toolchain" and
+     "Build the fuzz targets" steps expect;
    - the URL, hash and date in this subsection, and the nightly's row in
      the table under Pinned toolchains and dependencies;
    - ADR 0003, D1 and Context, recording the user's approval.
@@ -583,7 +595,8 @@ request, in four jobs:
   `govulncheck`.
 - **Rust:** formatting, clippy with warnings as errors, tests (including the
   shared vectors), and `cargo-deny` (RustSec advisories, licenses, duplicate
-  versions, crates.io only; policy in `agent/deny.toml`). `cargo-deny` checks
+  versions, crates.io only, and a ban on `cc`, `cmake` and `bindgen`, ADR
+  0003 assumption 39; policy in `agent/deny.toml`). `cargo-deny` checks
   the two Linux targets Surma ships, so it skips `errno`, `windows-sys` and
   `windows-link`, which are only in `Cargo.lock` for other platforms. Before
   adding a build that compiles them (another target, Miri, or
@@ -609,9 +622,10 @@ request, in four jobs:
   - formatting, clippy with warnings as errors, and `cargo-deny` (policy in
     `agent/fuzz/deny.toml`);
   - the instrumented build, which it refuses to start while a variable or
-    a Cargo configuration file that could change the flags, the compilers
-    or libFuzzer is present, and after which every binary must contain the
-    AddressSanitizer runtime;
+    a Cargo configuration file that could change the flags, the toolchain,
+    the compilers, the libraries linked or libFuzzer is present, or unless
+    the nightly's exact version is in use, and after which every binary
+    must contain the AddressSanitizer runtime;
   - a check that the job, the corpus tool and the build agree on the list
     of targets;
   - a replay of every seed and committed regression input;

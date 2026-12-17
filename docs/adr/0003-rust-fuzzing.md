@@ -17,7 +17,8 @@
   under Context; ADR 0001 (the IPC wire format and the `Backend` contract);
   ADR 0002 (the limits of §20, including `MAX_ICMP_TYPES`).
 - Implemented by: `agent/fuzz/` (new); the `fuzz` job in
-  `.github/workflows/ci.yml`.
+  `.github/workflows/ci.yml`; the `[bans]` deny list in `agent/deny.toml`
+  (assumption 39).
 
 ## Context
 
@@ -203,19 +204,26 @@ The `fuzz` job in `.github/workflows/ci.yml`, in `agent/fuzz/`:
    message of the rule that copy breaks (assumption 31);
 3. runs `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`;
 4. runs `cargo deny --locked check` with `agent/fuzz/deny.toml` (the
-   agent's policy plus the NCSA license and arm64 macOS);
-5. builds the targets (D5). It refuses to while a variable or a Cargo
-   configuration file is present that could replace the flags, the Rust or
-   C++ compiler or the bundled libFuzzer: any `CARGO_` variable other than
-   `CARGO_HOME` and `CARGO_TERM_COLOR`; `RUSTC` or any `RUSTC_` variable;
+   agent's policy plus the NCSA license and arm64 macOS, and without the
+   agent's ban on `cc`, `cmake` and `bindgen`, assumption 39);
+5. builds the targets (D5). It first prints whether `CARGO_HOME` and
+   `RUSTUP_HOME` are set, and their values. It refuses to build while a
+   variable or a Cargo configuration file is present that could replace
+   the flags, the Rust toolchain, the C++ compiler, the libraries the
+   targets are linked against or the bundled libFuzzer: any `CARGO_`
+   variable other than `CARGO_HOME` and `CARGO_TERM_COLOR`; any `RUSTUP_`
+   variable other than `RUSTUP_HOME`; `RUSTC` or any `RUSTC_` variable;
    `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX`; a variable through
    which the `cc` crate chooses the C++ compiler, the archiver, their flags
    or the C++ library, in any of its per-target forms, or one of its
    switches; a variable that GCC or Clang reads to find headers,
-   subprograms or options; or a `.cargo/config` or `.cargo/config.toml` in
-   `agent/fuzz/`, in any directory above it or in `CARGO_HOME`
-   (assumption 29). After the build it fails unless every binary contains
-   `__asan_init`, the AddressSanitizer runtime's initializer;
+   subprograms or options; `LIBRARY_PATH` or `LD_RUN_PATH`; or a
+   `.cargo/config` or `.cargo/config.toml` in `agent/fuzz/`, in any
+   directory above it or in `CARGO_HOME` (assumption 29). It then checks
+   the exact rustc version again, as in step 1, because an earlier step
+   can change a later step's environment. After the build it fails unless
+   every binary contains `__asan_init`, the AddressSanitizer runtime's
+   initializer;
 6. writes the corpus and checks that the corpus tool's targets, the binaries
    the build produced and the job's list are the same;
 7. replays every regression input and seed (`-runs=0`);
@@ -384,17 +392,24 @@ earlier ADR, except where an item names a decision of the user.
       further files;
     - `CUSTOM_LIBFUZZER_PATH` and `CUSTOM_LIBFUZZER_STD_CXX` replace the
       bundled libFuzzer, and the `cc` crate's variables and those GCC and
-      Clang read replace the C++ compiler, its flags or what it includes.
+      Clang read replace the C++ compiler, its flags or what it includes;
+    - `RUSTUP_TOOLCHAIN`, which rustup's `cargo` and `rustc` proxies obey
+      ahead of `agent/fuzz/rust-toolchain.toml`, replaces the toolchain;
+    - `LIBRARY_PATH` and `LD_RUN_PATH` change which libraries the targets
+      are linked against, or load when they run.
     CI refuses to build or run while any of them is set or any such file
     exists (D7; the lists are in assumption 29). Refusing the file also
     covers `include`, which only a file can set. `--config` on Cargo's
     command line would override both variables and files. The workflow's
     cargo command lines pass none, and they are reviewed code, so nothing
     checks for it. The lists follow what libfuzzer-sys 0.4.13, cc 1.12.0
-    and Cargo read. They do not cover the runner's own environment, such as
-    `PATH`, `LD_PRELOAD` or which compiler is installed, which is trusted,
-    as in every other job. What such an input could take away is also
-    checked positively:
+    and Cargo read; the `RUSTUP_` prefix and the two linker variables were
+    added after the review and senior security audit of f6750dd
+    (assumption 29). They do not cover the runner's own environment, such
+    as `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `CARGO_HOME`, `RUSTUP_HOME`
+    or which compiler is installed, which is trusted, as in every other job
+    (assumption 29 says what `CARGO_HOME` and `RUSTUP_HOME` select). What
+    such an input could take away is also checked positively:
     - coverage instrumentation, and a target that skips its body: the
       coverage floor and the check for libFuzzer's warning;
     - AddressSanitizer: each binary must contain `__asan_init`. That shows
@@ -405,7 +420,11 @@ earlier ADR, except where an item names a decision of the user.
       the same `RUSTFLAGS` and profile as the crates under test; it does
       not test those crates separately. If the targets were ever built
       with `panic = "abort"`, the first probe would abort the process
-      before any input, which also fails the job.
+      before any input, which also fails the job;
+    - the Rust toolchain: the build step checks the exact rustc version
+      again before it builds. That shows which toolchain rustup chose, not
+      that its files are the ones rustup verified when it installed them
+      (assumption 29, `RUSTUP_HOME`).
     The coverage floor alone cannot detect a lost sanitizer, debug
     assertions or overflow checks, which change little coverage. An earlier
     version of this assumption called it the backstop for what the list
@@ -453,9 +472,19 @@ earlier ADR, except where an item names a decision of the user.
     The first floors were set from the CI run on 90397a0, whose `INITED`
     coverage was 1100, 627, 831, 1718 and 1947 for `ruleset_decode`,
     `ruleset_verify`, `ruleset_validator`, `ipc_frame` and `ipc_session`.
-    Under the rule in the next sentence, round 10 of this pull request
-    raised them to 900, 500, 720, 1430 and 1640 from the CI run on 2f957e5,
-    whose figures were 1130, 627, 912, 1799 and 2051.
+    The fix round for the review of einot/surma#111, whose changes are in
+    einot/surma#112, raised them to 900, 500, 720, 1430 and 1640: 80% of
+    the `INITED` figures 1130, 627, 912, 1799 and 2051 from the CI run on
+    2f957e5, rounded down to a multiple of ten. It did so under the rule
+    below for the pull request that introduces the floors, which was a
+    misreading: that rule does not apply to a later fix pull request. The
+    user was not asked at the time, and no reason for the coverage growth
+    was given. The review of f6750dd found that this assumption
+    misattributed the raise to that rule. The user then approved these
+    floors on 2026-12-17: "I approve the 900/500/720/1430/1640 floors".
+    This is no precedent: later raises and cuts follow the rules in the
+    rest of this assumption and in `docs/development.md` (Fuzzing the
+    Rust agent, Coverage floors).
     The pull request that introduces the floors may raise any of them to
     80% of the figure from its own first CI run; lowering one there needs
     the user's approval, given in that pull request. After that, a floor
@@ -493,8 +522,19 @@ earlier ADR, except where an item names a decision of the user.
       `target.<cfg>.runner` have no variable. A key without a variable can
       come only from a configuration file or `--config` (assumption 20).
       `CARGO_TARGET_DIR` is refused too, harmlessly. The job sets only
-      `CARGO_TERM_COLOR` (`term.color`). Cargo reads `CARGO_HOME` from the
-      environment, and its configuration file is checked as a file. Cargo
+      `CARGO_TERM_COLOR` (`term.color`). `CARGO_HOME` is exempt as the
+      runner's environment, which may set it; the build step prints
+      whether it is set. Its configuration file is checked as a file. It
+      also selects the folder of extracted registry sources: Cargo checks a
+      crate's checksum when it downloads it, extracts it into
+      `registry/src/<index>/<name>-<version>/` and marks the folder with
+      `.cargo-ok`, and a later build that finds the mark compiles the
+      folder's files without checking them again (senior security audit of
+      f6750dd). Those files include libFuzzer's C++ sources. The job keeps
+      no cache, so on the runner the folder holds this job's own downloads
+      and whatever the image put there. A `CARGO_HOME` that points
+      elsewhere is therefore trusted as much as the runner's default
+      `~/.cargo`, and nothing more is checked. Cargo
       takes the flags from the first of four sources it finds, in this
       order: `CARGO_ENCODED_RUSTFLAGS`; `RUSTFLAGS`; all matching
       `target.<tuple>.rustflags` and `target.<cfg>.rustflags` entries,
@@ -502,6 +542,34 @@ earlier ADR, except where an item names a decision of the user.
       sources with each other. While the step's
       `RUSTFLAGS` is set, only `CARGO_ENCODED_RUSTFLAGS`, which is refused,
       could replace them;
+    - every `RUSTUP_` variable except `RUSTUP_HOME`. `RUSTUP_TOOLCHAIN`
+      chooses the toolchain ahead of `agent/fuzz/rust-toolchain.toml`
+      (review of f6750dd), and the exact version check in the Toolchain
+      step does not cover the build step, whose environment an earlier step
+      can change through `$GITHUB_ENV`. The rest are refused by prefix
+      rather than listed: rustup is the runner's, not pinned (the image the
+      session read lists Rustup 1.29.3, Sources), and a prefix also covers
+      variables that a later rustup adds, as `CARGO_` does for Cargo. A
+      runner that sets another `RUSTUP_` variable fails the build, which
+      names it; such a variable is then exempted here, with its reason, as
+      the runner's environment. `RUSTUP_HOME` is exempt as the runner's
+      environment, which may set it; the build step prints whether it is
+      set. It selects the installed toolchains, whose files rustup checked
+      against the release manifest when it installed them (D1) and does
+      not check again when it runs them, and rustup's settings file, which
+      can hold a toolchain override for a directory. A `RUSTUP_HOME` that
+      points elsewhere is therefore trusted as much as the runner's default
+      `~/.rustup`. The build step's second exact version check shows which
+      toolchain was chosen, not that its files are unchanged;
+    - `LIBRARY_PATH`, which the GCC driver that links the targets for rustc
+      searches for `-l` libraries, and `LD_RUN_PATH`, which ld writes into
+      a binary as its run-time search path when it is given no `-rpath`
+      (review and senior security audit of f6750dd). cc 1.12.0 leaves
+      `LIBRARY_PATH` out of its list of compiler variables because it only
+      changes linking (Sources), which is why the earlier list missed it.
+      `LD_LIBRARY_PATH` is not refused: like `LD_PRELOAD`, it changes every
+      dynamically linked program the step runs, `bash` and `cargo`
+      included, so it is the runner's environment (assumption 20);
     - the variables through which `cc` 1.12.0, which libfuzzer-sys's
       `build.rs` calls (lines 24-38), chooses the compiler, the archiver,
       their flags and the C++ library: `CC`, `CXX`, `CFLAGS`, `CXXFLAGS`,
@@ -615,6 +683,23 @@ earlier ADR, except where an item names a decision of the user.
     The exception lasts only while that stays true. A change that brings
     `cc`, or any other C or C++ compilation, into `agent/Cargo.lock` or a
     shipped crate's build needs the user's decision again.
+    A tripwire enforces part of the condition (the user's choice of
+    2026-12-17, after the senior security audit of f6750dd).
+    `agent/deny.toml` bans the crates `cc`, `cmake` and `bindgen`, each
+    with a reason that cites this assumption, so `cargo deny --locked
+    check` fails the `rust` job if one of them enters `agent/Cargo.lock`'s
+    graph for the targets that its `[graph]` lists (Sources). `cc` compiles
+    C or C++ from a build script, `cmake` runs CMake and the C or C++
+    compiler, and `bindgen` runs libclang over C headers. `[graph]` does
+    not set `exclude-dev`, so the ban covers dev-dependencies too, which
+    never reach the shipped binaries; that is stricter than the condition,
+    and such a change also goes to the user. The tripwire cannot catch a
+    build script that runs a compiler without these crates, for example
+    one that runs `c++` or `clang` itself, or a crate under another name
+    that does the same, and it does not see dependencies only for targets
+    outside `[graph]`. A change there still needs the user's decision, and
+    only review finds it. `agent/fuzz/deny.toml` does not have the ban,
+    because libfuzzer-sys builds libFuzzer with `cc`.
 
 ## Consequences
 
@@ -636,7 +721,9 @@ earlier ADR, except where an item names a decision of the user.
 - The system C++ compiler is unpinned under a recorded exception with a
   condition (assumption 39). A change that would bring C or C++
   compilation into the shipped agent's build, such as the `cc` crate in
-  `agent/Cargo.lock`, needs the user's decision again.
+  `agent/Cargo.lock`, needs the user's decision again. `cargo deny` fails
+  the `rust` job if `cc`, `cmake` or `bindgen` enters the agent's graph;
+  a build script that runs a compiler without them is left to review.
 - The nftables codec's decoders of kernel replies (ADR 0002, open item 8)
   can now get targets of their own; this ADR does not add them.
 - The lock check lives in one file, `agent/fuzz/lock-check.awk`. CI and
@@ -896,3 +983,41 @@ earlier ADR, except where an item names a decision of the user.
     `target.<cfg>.rustflags` config entries, joined together";
     `build.rustflags`. The four sources are not merged with each other.
   Used in D7 and assumptions 20 and 29.
+- cargo-deny, the bans configuration page,
+  https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html, and the
+  configuration page's package specs and `[graph]` sections,
+  https://embarkstudios.github.io/cargo-deny/checks/cfg.html, read
+  2026-12-17 by the architect through a fetch tool that summarized the
+  pages; the statements here rest on the lines it quoted. The pages show
+  no version: they are the current documentation, not a copy for the
+  pinned 0.20.2, so a run of 0.20.2 settles that it accepts the syntax.
+  - `deny` "Determines specific crates that are denied"; each entry is a
+    package spec, as a string or as a table with a `crate` key, with an
+    optional `reason` ("surfaced in diagnostic output"), `wrappers` and
+    `use-instead`;
+  - a package spec that is just a crate name matches every version ("`*`
+    meaning it will match against all versions");
+  - the older `name`/`version` table form "is deprecated and should not be
+    used";
+  - `[graph]`: "By default, cargo-deny will consider every single crate
+    that is resolved by cargo, including target specific dependencies",
+    narrowed by `targets`; dev-dependencies are left out only with
+    `exclude-dev`. The pages do not say whether build-dependencies are in
+    the graph.
+  Used in assumption 39 and `agent/deny.toml`.
+- cc 1.12.0, `src/lib.rs` 1768-1770, the copy in the local Cargo registry,
+  read 2026-12-17 by the architect: variables "that only change
+  diagnostics, logs, temporary files or linking are left out" of cc's
+  list, "such as `GCC_COLORS`, `CC_PRINT_OPTIONS`, `TMPDIR` and
+  `LIBRARY_PATH`". Used in assumption 29.
+- The local Cargo registry, read 2026-12-17 by the architect: the folder
+  `registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/`
+  holds a `.cargo-ok` file. That Cargo compiles a marked folder without
+  checking it again is the senior security audit's finding on f6750dd,
+  not read in Cargo's source here. Used in assumption 29.
+- actions/runner-images, `images/ubuntu/Ubuntu2404-Readme.md`, Image
+  Version 20261129.29.1, read by the session on 2026-12-17 and recorded as
+  reported (the architect did not read it): its Rust Tools section lists
+  Cargo 1.100.1, Rust 1.100.1, Rustdoc 1.100.1, Rustup 1.29.3 and Rustfmt
+  1.11.0, and the file names neither `CARGO_HOME` nor `RUSTUP_HOME`. Used
+  in assumption 29.

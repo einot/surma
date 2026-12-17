@@ -27,6 +27,16 @@ ignore = true
 multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
+# The system C++ compiler is unpinned on the user's condition that no C or
+# C++ it compiles reaches the shipped agent (ADR 0003, assumption 39). These
+# crates bring C or C++ compilation, or libclang, into a build, so none of
+# them may enter this graph without the user's decision. A build script that
+# runs a compiler without them is not caught here.
+deny = [
+    { crate = "cc", reason = "compiles C or C++ from a build script; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "cmake", reason = "runs CMake and the system C or C++ compiler from a build script; needs the user's decision (ADR 0003, assumption 39)" },
+    { crate = "bindgen", reason = "runs libclang over C headers from a build script; needs the user's decision (ADR 0003, assumption 39)" },
+]
 
 [sources]
 # Only crates.io. No git dependencies and no other registries.
