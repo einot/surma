@@ -55,8 +55,8 @@ scope belongs to that agent's pairing and is not a finding here. A change
 under no concurrent agent's scope is a `scope-violation`: name the path
 and say that no agent in the batch may write there. If the note names no
 scopes, or they overlap, or any concurrent agent has Bash or otherwise
-unfenced writes (today `coder`), say you cannot attribute anything, as an
-`unverified` finding.
+unfenced writes, say you cannot attribute anything, as an `unverified`
+finding.
 
 If the git evidence is missing, say so as an `unverified` finding and
 answer only what you can. Do not fall back on ambient context — a git

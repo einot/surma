@@ -52,15 +52,27 @@ dispatches is yours.
 **No exception for "mechanical" edits.** Every test file change goes
 through `test-author`, full stop — including a one-line formatting fix, a
 lint-only rename, or any other change that looks too small or too
-obviously safe to bother delegating. `test-author` has no Bash and so
-cannot run a formatter itself; that means making the edit by hand with
-Edit until the content matches, not an excuse to make the edit directly
-instead. The same holds for `coder`'s and `architect`'s domains: "it's
-tiny" is never a reason to touch code, tests, or specs/schemas/ADRs
-directly. The top-level session's own tools stay limited to reconciling
-already-delegated work (applying a worker's own diff/commit, resolving a
-merge conflict) and to editing `CLAUDE.md`, `CHANGES`, agent definitions,
-and non-code governance docs it owns directly.
+obviously safe to bother delegating. `test-author` and `coder` have no
+Bash and so cannot run a formatter themselves; that means making the edit
+by hand with Edit until the content matches, not an excuse to make the
+edit directly instead. The same holds for `coder`'s and `architect`'s
+domains: "it's tiny" is never a reason to touch code, tests, or
+specs/schemas/ADRs directly. The top-level session's own tools stay
+limited to reconciling already-delegated work (applying a worker's own
+diff/commit, resolving a merge conflict) and to editing `CLAUDE.md`,
+`CHANGES`, agent definitions, and non-code governance docs it owns
+directly.
+
+**`coder` has no Bash, on purpose.** The path guard only sees Edit and
+Write, so it is a boundary only for an agent with no other way to write.
+The cost is that `coder` works blind: it cannot build, format, test or
+commit. The session therefore runs the merge bar in `coder`'s worktree
+after every dispatch, commits `coder`'s changes there itself, and resumes
+the same `coder` with any failure output rather than starting a fresh
+one. Those gate runs are the only test runs `coder`'s work gets, so they
+are the authority, not a double-check. The session also runs the
+generators `coder` cannot: `buf generate` for `gen/`, and the vector
+update for `testdata/ruleset/vectors.txt` when the brief authorizes it.
 
 **Briefs are inline and self-contained.** Paste every brief into the
 dispatch. Never point a path-guarded agent at a file outside what its
@@ -191,11 +203,6 @@ relies on someone remembering.
   (`SCOPE_AGENT_TYPES='security-auditor senior-security-auditor'`,
   `ALLOW_CMDS='ls cat head tail wc stat find rg jq diff cmp git'`, no
   `grep`) and put both auditors back in the supervisor-paired set.
-- **`coder` Bash tripwire** (kit's optional fence for `coder`'s Bash) is
-  not enabled: `bash-guard.sh` models only a Python/uv/make toolchain and
-  would refuse `go test` and `cargo test`. Enable it after `bash-guard.sh`
-  gains Go and Cargo rules, with tests, in agent-kit-skills. Until then
-  `supervisor` reviews every `coder` dispatch against the git diff.
 
 ## Merge bar
 
@@ -250,14 +257,16 @@ check.
 **Parallel dispatches.** Dispatches may run at the same time only when
 their write scopes are disjoint: no path that two of them may write,
 judged by the guards in `.claude/settings.json`, not by the briefs.
-`test-author` and `architect` may run together, and read-only agents with
-no Bash beside anything. `coder` has Bash, so no guard fences its writes:
-a batch never includes it. Run it in series with every write-capable
-agent. Also run in series two dispatches to one write-capable agent, and
-an agent beside the session's own edits to its paths. Snapshot the main checkout before the batch and
-after every dispatch in it has finished, then pair each dispatch on its
-own, giving `supervisor` its slice of the evidence, every change under no
-concurrent agent's scope, and the write scope of each concurrent dispatch.
+`coder` (in its own worktree), `test-author` and `architect` are disjoint
+and may run together, and read-only agents with no Bash beside anything.
+Run in series two dispatches to one write-capable agent, an agent beside
+the session's own edits to its paths, and any agent whose writes no guard
+fences: an agent given Bash can write anywhere, so its scope overlaps
+every other. Snapshot the main checkout before the batch and after every
+dispatch in it has finished, then pair each dispatch on its own, giving
+`supervisor` its slice of the evidence (for `coder`, its worktree's own
+evidence), every change under no concurrent agent's scope, and the write
+scope of each concurrent dispatch.
 
 **Resumed workers.** Before resuming a worker for another round, snapshot
 its state (commit it, or save `git diff`), and give `supervisor` the diff
