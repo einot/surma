@@ -28,17 +28,23 @@ nightly toolchain nor libFuzzer reaches the shipped agent. libFuzzer's C++
 sources are compiled by the system's C++ compiler, which is not pinned. That
 is a recorded exception, the user's decision, on the condition that nothing
 it compiles reaches the shipped agent in any way (ADR 0003, assumption 39):
-the shipped workspace does not use the `cc` crate, and none of its build
-scripts compiles C or C++ or links a library. `agent/deny.toml` bans `cc`,
+the shipped workspace does not use the `cc` crate, none of its build
+scripts compiles C or C++ or links a library, and on Linux the only
+library its crates link by a `#[link]` attribute is the system C library,
+through `libc`. `agent/deny.toml` bans `cc`, `gcc` (`cc`'s old name),
 `cmake` and `bindgen`, which compile C or C++ or run libclang, and
 `pkg-config` and `vcpkg`, which find a C or C++ library for a build script
 to link, so `cargo deny` fails if one of them enters the shipped
 workspace's dependencies, build and dev dependencies included. Not caught:
-a build script that runs a compiler itself or links a library with a bare
-`cargo:rustc-link-lib`, prebuilt object files or archives shipped in a
-crate, a fork of one of those crates under another name, and dependencies
-only for targets other than the two Linux targets the policy checks.
-Adding any of these, like adding those crates, needs the user's decision.
+a build script that runs a compiler itself, or that links a library or
+sets the linker's search path or arguments with `cargo:rustc-link-lib`,
+`rustc-link-search`, `rustc-flags` or `rustc-link-arg`; a library linked
+by a `#[link]` attribute in a crate's Rust source, of any kind, with no
+build script (`libc`'s links to the system C library are the accepted
+case); prebuilt object files or archives shipped in a crate; a fork of
+one of those crates under another name; and dependencies only for targets
+other than the two Linux targets the policy checks. Adding any of these,
+like adding those crates, needs the user's decision.
 
 Before adding or upgrading a dependency:
 
@@ -258,8 +264,10 @@ meant, so the job refuses them:
     options (`CPATH`, `GCC_EXEC_PREFIX` and the like);
   - `LIBRARY_PATH` or `LD_RUN_PATH`, which change the libraries the
     targets are linked against or load;
-  - `BASH_ENV`, or an exported shell function (a `BASH_FUNC_` variable),
-    either of which can replace a command the build step runs;
+  - `BASH_ENV`, an exported shell function (a `BASH_FUNC_` variable),
+    `SHELLOPTS` or `BASHOPTS`, any of which can change what the build
+    step runs; its shell already ignores all four (below), so this is a
+    second layer;
 - it refuses to build if a `.cargo/config` or `.cargo/config.toml` exists in
   `agent/fuzz/`, any directory above it, or `CARGO_HOME`;
 - it refuses to build unless `rustc --version` is the nightly's exact
@@ -269,16 +277,26 @@ meant, so the job refuses them:
 - it refuses to run the targets if `RUST_LIBFUZZER_DEBUG_PATH`,
   `ASAN_OPTIONS` or `LSAN_OPTIONS` is set.
 
-These refusals catch a stray or misconfigured setting: one in the runner
-image or the workflow, or one that an earlier step wrote to `$GITHUB_ENV`
-or `$GITHUB_PATH` by mistake. They do not defend against a hostile earlier
-step in the same job, which runs as the same user and could just as well
-change `~/.rustup`, `~/.cargo`, the extracted crate sources or the compiler
-directly. Within that limit `HOME`, `PATH`, `LD_PRELOAD`,
-`LD_LIBRARY_PATH`, `CARGO_HOME` and `RUSTUP_HOME` are trusted as the
-runner's environment. So is whatever the file named by `BASH_ENV` did:
-bash runs it before the build step's first line, so refusing `BASH_ENV`
-only fails the build afterwards (ADR 0003, assumption 20).
+The build, replay and fuzz steps run in bash's privileged mode: their
+shell is `bash --noprofile --norc -p -eo pipefail {0}`, GitHub's command
+for `shell: bash` with `-p` added. In that mode bash does not run the file
+that `BASH_ENV` names, imports no exported function, and ignores
+`SHELLOPTS` and `BASHOPTS` (and `CDPATH` and `GLOBIGNORE`) from the
+environment. Without it, all of these act before a step's first line,
+where no refusal can see them: an exported function named like a command
+the checks use, such as `exit`, or named `command`, or `SHELLOPTS=noexec`,
+which makes bash read the step without running it and pass, would defeat
+the checks.
+
+These refusals, and privileged mode, catch a stray or misconfigured
+setting: one in the runner image or the workflow, or one that an earlier
+step wrote to `$GITHUB_ENV` or `$GITHUB_PATH` by mistake. They do not
+defend against a hostile earlier step in the same job, which runs as the
+same user and could just as well change `~/.rustup`, `~/.cargo`, the
+extracted crate sources, the compiler or `bash` itself directly. Within
+that limit `HOME`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `CARGO_HOME`
+and `RUSTUP_HOME` are trusted as the runner's environment (ADR 0003,
+assumption 20).
 
 ADR 0003, D7 and assumptions 20 and 29, gives the reasons and the full
 lists. Two checks then confirm what the refusals protect:
@@ -613,7 +631,7 @@ request, in four jobs:
   `govulncheck`.
 - **Rust:** formatting, clippy with warnings as errors, tests (including the
   shared vectors), and `cargo-deny` (RustSec advisories, licenses, duplicate
-  versions, crates.io only, and a ban on `cc`, `cmake`, `bindgen`,
+  versions, crates.io only, and a ban on `cc`, `gcc`, `cmake`, `bindgen`,
   `pkg-config` and `vcpkg`, ADR 0003 assumption 39; policy in
   `agent/deny.toml`). `cargo-deny` checks
   the two Linux targets Surma ships, so it skips `errno`, `windows-sys` and

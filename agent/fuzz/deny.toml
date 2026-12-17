@@ -2,7 +2,7 @@
 # `cargo deny --locked check` in agent/fuzz/. It is agent/deny.toml's policy
 # with three differences: NCSA is allowed, the license of the libFuzzer
 # sources that libfuzzer-sys bundles; arm64 macOS is checked, where
-# developers fuzz; and agent/deny.toml's ban on cc, cmake, bindgen,
+# developers fuzz; and agent/deny.toml's ban on cc, gcc, cmake, bindgen,
 # pkg-config and vcpkg is left out, because libfuzzer-sys builds libFuzzer
 # with cc (ADR 0003, assumption 39). The fuzz targets are never shipped.
 # https://embarkstudios.github.io/cargo-deny/

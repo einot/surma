@@ -129,8 +129,8 @@ jobs:
             cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
 
       # Advisories (RustSec), licenses, duplicate versions, sources, and the
-      # ban on cc, cmake, bindgen, pkg-config and vcpkg (ADR 0003, assumption
-      # 39), with the policy in agent/deny.toml.
+      # ban on cc, gcc, cmake, bindgen, pkg-config and vcpkg (ADR 0003,
+      # assumption 39), with the policy in agent/deny.toml.
       - name: Dependency policy
         run: '"$RUNNER_TEMP/cargo-deny" --locked check'
 
@@ -346,6 +346,13 @@ jobs:
       # off build scripts and proc macros. Prints HOME, and whether CARGO_HOME
       # and RUSTUP_HOME are set; HOME selects both when they are not. All
       # three are trusted as the runner's environment.
+      # The shell is GitHub's command for "shell: bash" with -p (privileged
+      # mode) added, as in the replay and fuzz steps. bash then does not run
+      # the file BASH_ENV names, imports no exported shell function, and
+      # ignores SHELLOPTS and BASHOPTS. Without -p each of these acts before
+      # the script's first line and can defeat the refusals below: for
+      # example an exported function named exit or command, or
+      # SHELLOPTS=noexec (ADR 0003, D7 and assumption 20).
       # Refuses to build if a variable or a Cargo configuration file could
       # replace these flags, the Rust toolchain, the C++ compiler, the
       # libraries the targets are linked against, the bundled libFuzzer or a
@@ -354,22 +361,24 @@ jobs:
       # RUSTUP_HOME; RUSTC and RUSTC_ variables; CUSTOM_LIBFUZZER_PATH and
       # CUSTOM_LIBFUZZER_STD_CXX; the cc crate's variables, in every
       # per-target form; the variables GCC and Clang read themselves;
-      # LIBRARY_PATH and LD_RUN_PATH; BASH_ENV and exported shell functions
-      # (BASH_FUNC_ variables); and .cargo/config or .cargo/config.toml here,
-      # in any directory above, or in CARGO_HOME. Names are read with env -0,
-      # so that a name bash cannot hold is seen too. The pattern must first
+      # LIBRARY_PATH and LD_RUN_PATH; BASH_ENV, exported shell functions
+      # (BASH_FUNC_ variables), SHELLOPTS and BASHOPTS, as a second layer
+      # behind -p; and .cargo/config or .cargo/config.toml here, in any
+      # directory above, or in CARGO_HOME. Names are read with env -0, so
+      # that a name bash cannot hold is seen too. The pattern must first
       # match five names it refuses, and a test result other than match or
       # no match fails the step, so a pattern that stops compiling fails
-      # closed. env, rustc and cargo run through command, so that a shell
-      # function of the same name does not run instead. Then checks the exact
-      # rustc version again, because an earlier step can change this step's
-      # environment (through GITHUB_ENV). These refusals catch a stray or
-      # misconfigured setting, not a hostile earlier step, which could change
-      # the toolchain or the sources directly; and bash runs BASH_ENV's file
-      # before this script, so refusing it cannot undo what that file did
-      # (ADR 0003, assumption 20). After the build, each binary must contain
-      # the AddressSanitizer runtime's __asan_init.
+      # closed. env, rustc and cargo run through command, which skips a
+      # function named env, rustc or cargo, but not one named command or
+      # like a builtin the checks use; only -p keeps exported functions
+      # out. Then checks the exact rustc version again, because an earlier
+      # step can change this step's environment (through GITHUB_ENV).
+      # These refusals and -p catch a stray or misconfigured setting, not a
+      # hostile earlier step, which could change the toolchain, the sources
+      # or bash itself directly (ADR 0003, assumption 20). After the build,
+      # each binary must contain the AddressSanitizer runtime's __asan_init.
       - name: Build the fuzz targets
+        shell: bash --noprofile --norc -p -eo pipefail {0}
         env:
           RUSTFLAGS: >-
             -Cpasses=sancov-module
@@ -396,7 +405,7 @@ jobs:
           cc_vars='CC|CXX|CFLAGS|CXXFLAGS|CPPFLAGS|AR|ARFLAGS|RANLIB|RANLIBFLAGS|CXXSTDLIB|CXXSTDLIB_STATIC|NVCC'
           compiler_vars='CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH|OBJC_INCLUDE_PATH|OBJCPLUS_INCLUDE_PATH|COMPILER_PATH|GCC_EXEC_PREFIX|CCC_OVERRIDE_OPTIONS|CLANG_NO_DEFAULT_CONFIG'
           linker_vars='LIBRARY_PATH|LD_RUN_PATH'
-          shell_vars='BASH_ENV|BASH_FUNC_.*'
+          shell_vars='BASH_ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS'
           refused="^(CARGO_.*|RUSTUP_.*|RUSTC|RUSTC_.*|CUSTOM_LIBFUZZER_.*|((HOST|TARGET)_)?($cc_vars)([_-].*)?|CROSS_COMPILE|CRATE_CC_.*|$compiler_vars|$linker_vars|$shell_vars)\$"
           for probe in RUSTUP_TOOLCHAIN CXX_x86_64-unknown-linux-gnu LIBRARY_PATH BASH_ENV 'BASH_FUNC_probe%%'; do
             if ! [[ "$probe" =~ $refused ]]; then
@@ -476,12 +485,13 @@ jobs:
           diff <(printf '%s\n' $FUZZ_TARGETS | LC_ALL=C sort) \
             <(find "target/$FUZZ_TRIPLE/release" -maxdepth 1 -type f -perm -u+x -printf '%f\n' | LC_ALL=C sort)
 
-      # Runs every regression input and every seed. Refuses to run if a
-      # variable is set that skips the targets' bodies or changes the
-      # sanitizer's behaviour. libFuzzer prints input bytes as text, so the
-      # runner's workflow commands are stopped before any target output
-      # (ADR 0003, D7).
+      # Runs every regression input and every seed, with the build step's
+      # shell (bash -p). Refuses to run if a variable is set that skips the
+      # targets' bodies or changes the sanitizer's behaviour. libFuzzer
+      # prints input bytes as text, so the runner's workflow commands are
+      # stopped before any target output (ADR 0003, D7).
       - name: Replay regression inputs and seeds
+        shell: bash --noprofile --norc -p -eo pipefail {0}
         run: |
           set -u
           for v in RUST_LIBFUZZER_DEBUG_PATH ASAN_OPTIONS LSAN_OPTIONS; do
@@ -504,9 +514,10 @@ jobs:
               -artifact_prefix="$w/artifacts/$t/" "$w/regressions/$t" "$w/seeds/$t"
           done
 
-      # Each target for FUZZ_SECONDS, with the same refusals and the same
-      # stop on workflow commands as the replay. The step fails on a crash;
-      # on fewer than 1,000 executed inputs; on libFuzzer's warning that no
+      # Each target for FUZZ_SECONDS, with the same shell (bash -p), the
+      # same refusals and the same stop on workflow commands as the replay.
+      # The step fails on a crash; on fewer than 1,000 executed inputs; on
+      # libFuzzer's warning that no
       # input was interesting, which it prints, and then carries on, when it
       # sees no coverage; on a log without the harness's self-check line,
       # which says that debug assertions and overflow checks are on (ADR
@@ -518,6 +529,7 @@ jobs:
       # fails. max_len and cov_floor are unset for each target, so that a
       # target without them fails instead of taking the previous target's.
       - name: Fuzz
+        shell: bash --noprofile --norc -p -eo pipefail {0}
         run: |
           set -u
           for v in RUST_LIBFUZZER_DEBUG_PATH ASAN_OPTIONS LSAN_OPTIONS; do
