@@ -20,6 +20,7 @@ mod hex;
 mod model;
 mod order;
 mod ruleset_oracles;
+mod selfcheck;
 mod session;
 mod spec;
 mod vectors;

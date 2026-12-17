@@ -4,6 +4,10 @@
 # - Actions are pinned to full commit SHAs. The only action is actions/checkout.
 # - Toolchains come from pinned versions verified by checksum: Go via
 #   GOTOOLCHAIN and the Go checksum database, Rust via rust-toolchain.toml (the fuzz job: agent/fuzz/rust-toolchain.toml, and it checks the nightly's release manifest against a SHA-256 recorded here).
+#   The exception is the runner's C++ compiler, which only the fuzz job
+#   uses, to build libFuzzer's sources into the fuzz targets; nothing it
+#   compiles reaches the shipped agent (decided by the user, ADR 0003
+#   assumption 39).
 # - Tools are pinned in tools/go.mod, or downloaded at a fixed version and
 #   checked against a SHA-256 recorded here. The one exception is the
 #   nftables (Tier 2) job's test oracle: three Ubuntu packages at exact
@@ -224,7 +228,8 @@ jobs:
       # Installs the nightly and the components pinned in
       # agent/fuzz/rust-toolchain.toml. rustup verifies each component's
       # SHA-256 against the release manifest. The system C++ compiler builds
-      # libFuzzer's sources; like the linker, it is not pinned.
+      # libFuzzer's sources; it is not pinned, a recorded exception (ADR
+      # 0003, assumption 39), and its version is printed.
       - name: Toolchain
         run: |
           rustup --version
@@ -250,8 +255,9 @@ jobs:
           awk -f lock-check.awk ../Cargo.lock Cargo.lock
 
       # ADR 0003, D7 step 2. The same program, with this runner's awk, must
-      # refuse each altered copy of Cargo.lock with exit status 1. awk exits
-      # 2 on its own errors, so only 1 counts.
+      # refuse each altered copy of Cargo.lock with exit status 1 and print
+      # the "lock check:" message of the rule that copy breaks (assumption
+      # 31). awk exits 2 on its own errors, so only 1 counts.
       - name: Lock check refuses altered lock files
         run: |
           set -u
@@ -266,8 +272,11 @@ jobs:
           { cat Cargo.lock; awk -v RS= 'index($0, "[[package]]\nname = \"libc\"\n") == 1 { print ""; print }' Cargo.lock; } >"$d/libc-twice.lock"
           # A section other than [[package]].
           { cat Cargo.lock; printf '\n[metadata]\n'; } >"$d/metadata.lock"
-          # A CRLF line ending, on the name line of the shared sha2 entry.
-          awk '{ if ($0 == "name = \"sha2\"") printf "%s\r\n", $0; else print }' Cargo.lock >"$d/crlf.lock"
+          # A CRLF line ending, on the checksum line of the shared sha2 entry,
+          # so that the entry keeps its name and reaches rule 3.
+          awk '$0 == "" { p = 0 } $0 == "name = \"sha2\"" { p = 1 }
+            p && /^checksum = "/ { printf "%s\r\n", $0; p = 0; next }
+            { print }' Cargo.lock >"$d/crlf.lock"
           # A crate that is neither in agent/Cargo.lock nor approved for fuzzing.
           { cat Cargo.lock; printf '\n[[package]]\nname = "unapproved-crate"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "%064d"\n' 0; } >"$d/unapproved.lock"
           # A dependency added to the shared sha2 entry.
@@ -277,6 +286,13 @@ jobs:
           for f in "$d"/*.lock; do
             n=$((n + 1))
             m="$(basename "$f" .lock)"
+            case "$m" in
+              crlf | sha2-checksum | sha2-deps) want='differs from every entry of agent/Cargo.lock, which also has sha2' ;;
+              libc-twice) want='more than one entry named libc' ;;
+              metadata) want='unexpected section [metadata]' ;;
+              unapproved) want='unapproved-crate 1.0.0: not in agent/Cargo.lock and not approved for fuzzing' ;;
+              *) echo "red check $m: no expected message for this copy"; exit 1 ;;
+            esac
             if cmp -s Cargo.lock "$f"; then
               echo "red check $m: the copy is identical to Cargo.lock"
               exit 1
@@ -284,10 +300,16 @@ jobs:
             status=0
             awk -f lock-check.awk ../Cargo.lock "$f" >"$d/$m.out" 2>&1 || status=$?
             sed 's/^/  /' "$d/$m.out"
-            if [ "$status" -eq 1 ]; then
-              echo "red check $m: refused (exit status 1)"
-            else
+            if [ "$status" -ne 1 ]; then
               echo "red check $m: exit status $status, expected 1"
+              exit 1
+            fi
+            found=0
+            grep -qF -- "$want" "$d/$m.out" || found=$?
+            if [ "$found" -eq 0 ]; then
+              echo "red check $m: refused (exit status 1): $want"
+            else
+              echo "red check $m: exit status 1, but no line with \"$want\" (grep exit status $found)"
               exit 1
             fi
           done
@@ -319,9 +341,17 @@ jobs:
 
       # Instrumented for libFuzzer and AddressSanitizer, with debug
       # assertions and overflow checks. The explicit --target keeps RUSTFLAGS
-      # off build scripts and proc macros. Refuses to build if a variable is
-      # set that would replace these flags, the compiler or the bundled
-      # libFuzzer (ADR 0003, D7).
+      # off build scripts and proc macros. Refuses to build if a variable or
+      # a Cargo configuration file could replace these flags, the Rust or C++
+      # compiler or the bundled libFuzzer (ADR 0003, D7 and assumption 29):
+      # any CARGO_ variable but CARGO_HOME and CARGO_TERM_COLOR; RUSTC and
+      # RUSTC_ variables; CUSTOM_LIBFUZZER_PATH and CUSTOM_LIBFUZZER_STD_CXX;
+      # the cc crate's variables, in every per-target form; the variables
+      # GCC and Clang read themselves; and .cargo/config or
+      # .cargo/config.toml here, in any directory above, or in CARGO_HOME.
+      # Names are read with env -0, so that a name bash cannot hold is seen
+      # too. After the build, each binary must contain the AddressSanitizer
+      # runtime's __asan_init.
       - name: Build the fuzz targets
         env:
           RUSTFLAGS: >-
@@ -338,14 +368,57 @@ jobs:
             -Coverflow-checks=on
             -Ccodegen-units=1
         run: |
-          for v in CARGO_ENCODED_RUSTFLAGS RUSTC CARGO_BUILD_RUSTC RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER \
-            RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CUSTOM_LIBFUZZER_PATH CUSTOM_LIBFUZZER_STD_CXX; do
-            if [ -n "${!v+set}" ]; then
-              echo "$v is set; refusing to build the fuzz targets."
+          set -u
+          cc_vars='CC|CXX|CFLAGS|CXXFLAGS|CPPFLAGS|AR|ARFLAGS|RANLIB|RANLIBFLAGS|CXXSTDLIB|CXXSTDLIB_STATIC|NVCC'
+          compiler_vars='CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH|OBJC_INCLUDE_PATH|OBJCPLUS_INCLUDE_PATH|COMPILER_PATH|GCC_EXEC_PREFIX|CCC_OVERRIDE_OPTIONS|CLANG_NO_DEFAULT_CONFIG'
+          refused="^(CARGO_.*|RUSTC|RUSTC_.*|CUSTOM_LIBFUZZER_.*|((HOST|TARGET)_)?($cc_vars)([_-].*)?|CROSS_COMPILE|CRATE_CC_.*|$compiler_vars)\$"
+          seen_path=0
+          while IFS= read -r -d '' kv; do
+            v="${kv%%=*}"
+            case "$v" in
+              PATH) seen_path=1 ;;
+              CARGO_HOME | CARGO_TERM_COLOR) ;;
+              *)
+                if [[ "$v" =~ $refused ]]; then
+                  echo "$v is set; refusing to build the fuzz targets."
+                  exit 1
+                fi
+                ;;
+            esac
+          done < <(env -0)
+          if [ "$seen_path" -ne 1 ]; then
+            echo "The environment could not be listed; refusing to build the fuzz targets."
+            exit 1
+          fi
+          dir="$(pwd -P)"
+          while :; do
+            for f in "$dir/.cargo/config" "$dir/.cargo/config.toml"; do
+              if [ -e "$f" ] || [ -L "$f" ]; then
+                echo "$f exists; refusing to build the fuzz targets."
+                exit 1
+              fi
+            done
+            if [ -z "$dir" ]; then
+              break
+            fi
+            dir="${dir%/*}"
+          done
+          home="${CARGO_HOME:-$HOME/.cargo}"
+          for f in "$home/config" "$home/config.toml"; do
+            if [ -e "$f" ] || [ -L "$f" ]; then
+              echo "$f exists; refusing to build the fuzz targets."
               exit 1
             fi
           done
           cargo build --locked --release --target "$FUZZ_TRIPLE" -p surma-fuzz --bins
+          for t in $FUZZ_TARGETS; do
+            found=0
+            grep -aqF __asan_init "target/$FUZZ_TRIPLE/release/$t" || found=$?
+            if [ "$found" -ne 0 ]; then
+              echo "Fuzz target $t: no __asan_init, so it was not built with AddressSanitizer (grep exit status $found)."
+              exit 1
+            fi
+          done
 
       # Seeds generated from testdata/ruleset/vectors.txt and the worked
       # examples of spec §24, and the regression inputs committed under
@@ -392,12 +465,15 @@ jobs:
       # stop on workflow commands as the replay. The step fails on a crash;
       # on fewer than 1,000 executed inputs; on libFuzzer's warning that no
       # input was interesting, which it prints, and then carries on, when it
-      # sees no coverage; and on a target whose INITED coverage (the cov:
-      # figure once the seeds and regression inputs have run) is below its
-      # floor. A floor is 80% of the target's INITED coverage on this runner,
-      # rounded down to a multiple of ten (ADR 0003, D7; docs/development.md,
+      # sees no coverage; on a log without the harness's self-check line,
+      # which says that debug assertions and overflow checks are on (ADR
+      # 0003, D4); and on a target whose INITED coverage (the cov: figure
+      # once the seeds and regression inputs have run) is below its floor. A
+      # floor is 80% of the target's INITED coverage on this runner, rounded
+      # down to a multiple of ten (ADR 0003, D7; docs/development.md,
       # Coverage floors). Counts must be plain decimal integers, or the step
-      # fails.
+      # fails. max_len and cov_floor are unset for each target, so that a
+      # target without them fails instead of taking the previous target's.
       - name: Fuzz
         run: |
           set -u
@@ -417,12 +493,13 @@ jobs:
           w="$RUNNER_TEMP/fuzz"
           mkdir -p "$w/logs"
           for t in $FUZZ_TARGETS; do
+            unset max_len cov_floor
             case "$t" in
-              ruleset_decode) max_len=4096; cov_floor=880 ;;
+              ruleset_decode) max_len=4096; cov_floor=900 ;;
               ruleset_verify) max_len=4161; cov_floor=500 ;;
-              ruleset_validator) max_len=4096; cov_floor=660 ;;
-              ipc_frame) max_len=300; cov_floor=1370 ;;
-              ipc_session) max_len=8192; cov_floor=1550 ;;
+              ruleset_validator) max_len=4096; cov_floor=720 ;;
+              ipc_frame) max_len=300; cov_floor=1430 ;;
+              ipc_session) max_len=8192; cov_floor=1640 ;;
               *) echo "No -max_len or coverage floor for $t"; exit 1 ;;
             esac
             log="$w/logs/$t.log"
@@ -438,9 +515,15 @@ jobs:
               exit 1
             fi
             found=0
-            grep -qF 'no interesting inputs were found' "$log" || found=$?
+            grep -aqF 'no interesting inputs were found' "$log" || found=$?
             if [ "$found" -ne 1 ]; then
               echo "Fuzz target $t: libFuzzer found no interesting input, or its log could not be read (grep exit status $found)."
+              exit 1
+            fi
+            found=0
+            grep -aqF 'surma-fuzz-harness: self-check passed: debug assertions and overflow checks are on' "$log" || found=$?
+            if [ "$found" -ne 0 ]; then
+              echo "Fuzz target $t: its log lacks the harness's self-check line (grep exit status $found)."
               exit 1
             fi
             cov="$(sed -n 's/^#[0-9][0-9]*[[:space:]]INITED cov: \([0-9][0-9]*\) .*$/\1/p' "$log")"

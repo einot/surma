@@ -3,8 +3,11 @@
 Surma is security-critical, so every toolchain, dependency and code
 generator is pinned to an exact version with checksums committed to the
 repository. Nothing is installed globally except the Go and Rust toolchain
-managers themselves, and GnuPG for the one check that proposing a new
-nightly needs (Fuzzing the Rust agent, The nightly toolchain).
+managers themselves; GnuPG, for the one check that proposing a new nightly
+needs (Fuzzing the Rust agent, The nightly toolchain); and a C++17
+compiler, which builds libFuzzer into the fuzz targets (Fuzzing the Rust
+agent). Neither of the last two is pinned (ADR 0003, assumptions 38 and
+39).
 
 ## Pinned toolchains and dependencies
 
@@ -22,8 +25,11 @@ The build tools live in a separate module (`tools/`), so that their
 dependencies never enter Surma's own binaries. For the same reason the fuzz
 targets live in a separate workspace (`agent/fuzz/`, ADR 0003): neither the
 nightly toolchain nor libFuzzer reaches the shipped agent. libFuzzer's C++
-sources are compiled by the system's C++ compiler, which is not pinned, like
-the linker that every Rust build already uses.
+sources are compiled by the system's C++ compiler, which is not pinned. That
+is a recorded exception, the user's decision, on the condition that nothing
+it compiles reaches the shipped agent in any way (ADR 0003, assumption 39):
+the shipped workspace does not use the `cc` crate, and none of its build
+scripts compiles C or C++.
 
 Before adding or upgrading a dependency:
 
@@ -94,6 +100,7 @@ which come from the spec; the input layouts are documented in
 
 Building libFuzzer needs a C++17 compiler: `g++` on Linux (Ubuntu package
 `g++`), the Xcode Command Line Tools on macOS (`xcode-select --install`).
+It is not pinned (Pinned toolchains and dependencies, above).
 
 Run everything below in `agent/fuzz/`. `rustup toolchain install` installs
 the pinned nightly the first time. Set your machine's target triple:
@@ -199,6 +206,7 @@ The fuzzing job fails unless each target, in its 30 seconds:
 
 - ran at least 1,000 inputs;
 - never printed libFuzzer's warning `no interesting inputs were found`;
+- printed the harness's self-check line (below);
 - reached at least its coverage floor.
 
 The coverage is the `cov:` figure of the target's `INITED` line: the number
@@ -224,16 +232,35 @@ floor to 80% of the new figure, with the reason in its description
 (The nightly toolchain). Take the figure from the CI job's output, not
 from a local run: the floor is compared with what CI measures.
 
-Some variables can make a run pass without fuzzing what was meant, so the
-job refuses them:
+Some variables and files can make a run pass without fuzzing what was
+meant, so the job refuses them:
 
-- it refuses to build if `CARGO_ENCODED_RUSTFLAGS`, `RUSTC`,
-  `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, their `CARGO_BUILD_` forms,
-  `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX` is set;
+- it refuses to build if any of these is set:
+  - a `CARGO_` variable other than `CARGO_HOME` and `CARGO_TERM_COLOR`;
+  - `RUSTC` or a `RUSTC_` variable;
+  - `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX`;
+  - a `cc` crate variable for the C++ compiler, the archiver, their flags
+    or the C++ library (`CXX`, `CXXFLAGS`, `AR` and the rest, with their
+    `HOST_`, `TARGET_` and per-triple forms), or one of its `CC_` or
+    `CRATE_CC_` switches or `CROSS_COMPILE`;
+  - a variable that GCC or Clang reads to find headers, subprograms or
+    options (`CPATH`, `GCC_EXEC_PREFIX` and the like);
+- it refuses to build if a `.cargo/config` or `.cargo/config.toml` exists in
+  `agent/fuzz/`, any directory above it, or `CARGO_HOME`;
 - it refuses to run the targets if `RUST_LIBFUZZER_DEBUG_PATH`,
   `ASAN_OPTIONS` or `LSAN_OPTIONS` is set.
 
-ADR 0003, D7 and assumption 20, gives the reasons.
+ADR 0003, D7 and assumptions 20 and 29, gives the reasons and the full
+lists. Two checks then confirm what the refusals protect:
+
+- after the build, each binary must contain `__asan_init`, the
+  AddressSanitizer runtime's initializer;
+- the harness checks, once per process before its first input, that a
+  debug assertion and an integer overflow each panic, and prints
+  `surma-fuzz-harness: self-check passed: debug assertions and overflow checks are on`.
+  If either does not panic, the target, and the corpus tool, panic with
+  `harness: self-check: …` before any input runs. The job fails if a
+  target's log lacks the line.
 
 ### The nightly toolchain
 
@@ -361,15 +388,17 @@ nftables backend's, do not appear.
 The next step of the job runs the same program against six altered copies
 of the file:
 
-- a changed checksum;
+- a changed checksum in the shared `sha2` entry;
 - a second `libc` entry;
 - a `[metadata]` section;
-- a CRLF line ending;
+- a CRLF line ending on the shared `sha2` entry's checksum line;
 - an unapproved crate;
-- a changed dependency list.
+- a changed dependency list in the shared `sha2` entry.
 
-The step fails unless the program refuses each copy with exit status 1, so
-it is tested on every run with the runner's own `awk`.
+The step fails unless the program refuses each copy with exit status 1 and
+prints the `lock check:` message of the rule that copy breaks (ADR 0003,
+assumption 31). So it is tested on every run with the runner's own `awk`,
+and a copy refused for the wrong reason fails the step.
 
 The file is written only by Cargo, in `agent/fuzz/`:
 
@@ -576,18 +605,22 @@ request, in four jobs:
   - the lock check (`lock-check.awk`: every lock-file entry shared with
     `agent/Cargo.lock` is identical to it, and every other entry is
     approved for fuzzing), and a run of it against six altered lock files,
-    each of which it must refuse;
+    each of which it must refuse with the message of the rule it breaks;
   - formatting, clippy with warnings as errors, and `cargo-deny` (policy in
     `agent/fuzz/deny.toml`);
-  - the instrumented build;
+  - the instrumented build, which it refuses to start while a variable or
+    a Cargo configuration file that could change the flags, the compilers
+    or libFuzzer is present, and after which every binary must contain the
+    AddressSanitizer runtime;
   - a check that the job, the corpus tool and the build agree on the list
     of targets;
   - a replay of every seed and committed regression input;
   - 30 seconds of fuzzing per target (ADR 0003).
 
   The job fails on a crash, and also on a target that ran fewer than 1,000
-  inputs, found no interesting input, or stayed below its coverage floor
-  (Fuzzing the Rust agent, Coverage floors). Its last step prints each
+  inputs, found no interesting input, did not print the harness's
+  self-check line, or stayed below its coverage floor (Fuzzing the Rust
+  agent, Coverage floors). Its last step prints each
   crashing input as hex, with the command that saves it as a regression
   input.
 
@@ -607,11 +640,15 @@ Supply-chain rules for the workflow:
   action.
 - `cargo-deny` is the released binary at a fixed version, checked against a
   SHA-256 recorded in the workflow.
-- The one exception to checksum pinning is the `nft` test oracle of the
-  Tier 2 job: three Ubuntu packages (`nftables`, `libnftables1`,
-  `libnftnl11`) at exact versions, verified only by apt's archive
-  signatures, with no committed checksum, and with their own dependencies
-  taken from the runner's archive (the user's decision, ADR 0002 D3).
+- There are two exceptions to pinning in the workflow. The first is the
+  `nft` test oracle of the Tier 2 job: three Ubuntu packages (`nftables`,
+  `libnftables1`, `libnftnl11`) at exact versions, verified only by apt's
+  archive signatures, with no committed checksum, and with their own
+  dependencies taken from the runner's archive (the user's decision, ADR
+  0002 D3). The second is the runner's C++ compiler, which the fuzzing job
+  uses to build libFuzzer's sources into the fuzz targets and for nothing
+  else, and whose version it prints (the user's decision, ADR 0003
+  assumption 39).
 - The Tier 2 job uses `sudo` to install the oracle, to set
   `net.core.rmem_default`, to load the modules and to create the test
   namespace (ADR 0002, D2). Its network namespace and `CAP_NET_ADMIN`

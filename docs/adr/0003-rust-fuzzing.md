@@ -106,7 +106,19 @@ names in `vectors.txt` through §17's table, not through the crate. Where an
 expected result follows from the input bytes and the spec, the harness
 computes it from them instead of taking it from the crate under test. Every
 target also fails on a panic, an AddressSanitizer report, a debug assertion
-or an arithmetic overflow.
+or an arithmetic overflow. So that the last two cannot be lost without
+notice, the harness checks them once per process, before its first input:
+a `debug_assert!` of a false condition and an overflowing `u8` addition
+must each panic. It catches both panics with the panic hook silenced, puts
+the hook back, and then prints this line to standard error:
+
+`surma-fuzz-harness: self-check passed: debug assertions and overflow checks are on`
+
+If either probe does not panic, it panics with
+`harness: self-check: debug assertions are off` or
+`harness: self-check: overflow checks are off` before any input runs. The
+check has no conditional compilation of its own and reads no environment
+variable (assumption 20).
 
 | Target | API | Oracles |
 |---|---|---|
@@ -187,22 +199,31 @@ The `fuzz` job in `.github/workflows/ci.yml`, in `agent/fuzz/`:
    its exact version;
 2. checks the lock file with `agent/fuzz/lock-check.awk` (D8), then runs the
    same program against six altered copies of the lock file and fails
-   unless it refuses each with exit status 1;
+   unless it refuses each with exit status 1 and prints the `lock check:`
+   message of the rule that copy breaks (assumption 31);
 3. runs `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`;
 4. runs `cargo deny --locked check` with `agent/fuzz/deny.toml` (the
    agent's policy plus the NCSA license and arm64 macOS);
-5. builds the targets (D5), and refuses to if `CARGO_ENCODED_RUSTFLAGS`,
-   `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER` (or their
-   `CARGO_BUILD_` forms), `CUSTOM_LIBFUZZER_PATH` or
-   `CUSTOM_LIBFUZZER_STD_CXX` is set: each would replace the flags, the
-   compiler or the bundled libFuzzer;
+5. builds the targets (D5). It refuses to while a variable or a Cargo
+   configuration file is present that could replace the flags, the Rust or
+   C++ compiler or the bundled libFuzzer: any `CARGO_` variable other than
+   `CARGO_HOME` and `CARGO_TERM_COLOR`; `RUSTC` or any `RUSTC_` variable;
+   `CUSTOM_LIBFUZZER_PATH` or `CUSTOM_LIBFUZZER_STD_CXX`; a variable through
+   which the `cc` crate chooses the C++ compiler, the archiver, their flags
+   or the C++ library, in any of its per-target forms, or one of its
+   switches; a variable that GCC or Clang reads to find headers,
+   subprograms or options; or a `.cargo/config` or `.cargo/config.toml` in
+   `agent/fuzz/`, in any directory above it or in `CARGO_HOME`
+   (assumption 29). After the build it fails unless every binary contains
+   `__asan_init`, the AddressSanitizer runtime's initializer;
 6. writes the corpus and checks that the corpus tool's targets, the binaries
    the build produced and the job's list are the same;
 7. replays every regression input and seed (`-runs=0`);
 8. fuzzes each target for 30 seconds, failing on any crash; on a target
    that ran fewer than 1,000 inputs; on libFuzzer's warning that no input
    was interesting, which it prints, and then carries on, when it sees no
-   coverage; and on a target whose coverage once the seeds and regression
+   coverage; on a target whose log lacks the harness's self-check line
+   (D4); and on a target whose coverage once the seeds and regression
    inputs have run (the `cov:` figure of the `INITED` line) is below its
    floor;
 9. after any failure, prints each crashing input as hex with the command
@@ -216,8 +237,10 @@ from libFuzzer's output must be one decimal integer without a sign or a
 leading zero, or the step fails, so a malformed log cannot pass a
 comparison. A target's coverage floor is 80% of its `INITED` figure on the
 runner, rounded down to a multiple of ten, and is written next to its
-`-max_len` in the workflow. `docs/development.md` (Fuzzing the Rust agent,
-Coverage floors) says when and how to change it.
+`-max_len` in the workflow. Both are cleared before each target's are set,
+so that a target written without them fails instead of taking the previous
+target's. `docs/development.md` (Fuzzing the Rust agent, Coverage floors)
+says when and how to change it.
 
 The job has `permissions: contents: read`, `persist-credentials: false`, no
 caches, `timeout-minutes: 30`, and uses only `actions/checkout`.
@@ -258,9 +281,10 @@ crate against its checksum when it downloads it, and cargo-deny checks
 advisories, licenses, duplicate versions and sources (D7).
 
 CI also runs the program against six altered copies of the file and fails
-unless it refuses each with exit status 1 (D7 step 2). So the check is
-tested on every run with the runner's own `awk`, which the job prints, not
-only with the `awk` it was written against.
+unless it refuses each with exit status 1 and the message of the rule that
+copy breaks (D7 step 2; assumption 31). So the check is tested on every run
+with the runner's own `awk`, which the job prints, not only with the `awk`
+it was written against, and a copy refused by the wrong rule fails the job.
 
 ## Assumptions
 
@@ -338,24 +362,54 @@ earlier ADR, except where an item names a decision of the user.
 16. The shipped crates are compiled with the nightly for fuzzing. Any
     difference from 1.98.1 is assumed not to affect the properties checked.
 17. The system C++ compiler (GCC on the runner, Apple clang on macOS) is
-    not pinned. It is in the same position as the system linker every Rust
-    build uses.
+    not pinned. That is a recorded exception to the pinning rule of
+    `CLAUDE.md`, the user's decision, with its condition (assumption 39).
 18. Dependabot does not watch `agent/fuzz/`. An update in `agent/Cargo.lock`
     of a crate the fuzz workspace also uses fails D8's check until the fuzz
     lock gets the same change. An update of a crate it does not use needs no
     change. A fuzzing-crate or nightly update is proposed by hand.
 19. No corpus is kept between CI runs (no caches, by policy). Each run
     starts from the generated seeds and the regression inputs.
-20. Some variables make a run pass without fuzzing what was meant:
+20. Some variables and files make a run pass without fuzzing what was meant:
     - `RUST_LIBFUZZER_DEBUG_PATH` makes a target skip its body;
     - `ASAN_OPTIONS` and `LSAN_OPTIONS` can change the exit status or
       suppress reports;
-    - `CARGO_ENCODED_RUSTFLAGS` replaces `RUSTFLAGS`;
-    - `RUSTC`, the wrappers and `CUSTOM_LIBFUZZER_PATH` replace the compiler
-      or libFuzzer.
-    CI refuses to build or run while any of them is set (D7). The list is
-    not exhaustive (a `.cargo/config.toml` could set a wrapper), and the
-    coverage floor is the backstop for what it misses.
+    - Cargo's variables can replace the flags (`CARGO_ENCODED_RUSTFLAGS`
+      comes before `RUSTFLAGS`), the compiler, a wrapper, the linker or the
+      profile. A Cargo configuration file can set the compiler, a wrapper,
+      the linker or the profile; its `rustflags` are not used while
+      `RUSTFLAGS` is set. Through its `[env]` table it can set variables
+      for build scripts, `CUSTOM_LIBFUZZER_PATH` included, without them
+      being in the step's environment. Through `include` it can pull in
+      further files;
+    - `CUSTOM_LIBFUZZER_PATH` and `CUSTOM_LIBFUZZER_STD_CXX` replace the
+      bundled libFuzzer, and the `cc` crate's variables and those GCC and
+      Clang read replace the C++ compiler, its flags or what it includes.
+    CI refuses to build or run while any of them is set or any such file
+    exists (D7; the lists are in assumption 29). Refusing the file also
+    covers `include`, which only a file can set. `--config` on Cargo's
+    command line would override both variables and files. The workflow's
+    cargo command lines pass none, and they are reviewed code, so nothing
+    checks for it. The lists follow what libfuzzer-sys 0.4.13, cc 1.12.0
+    and Cargo read. They do not cover the runner's own environment, such as
+    `PATH`, `LD_PRELOAD` or which compiler is installed, which is trusted,
+    as in every other job. What such an input could take away is also
+    checked positively:
+    - coverage instrumentation, and a target that skips its body: the
+      coverage floor and the check for libFuzzer's warning;
+    - AddressSanitizer: each binary must contain `__asan_init`. That shows
+      the runtime is linked, which needs `-Zsanitizer=address` at the final
+      link; it does not show that every crate was instrumented;
+    - debug assertions and overflow checks: the harness's self-check (D4).
+      It shows them on in the harness's own code, which is compiled with
+      the same `RUSTFLAGS` and profile as the crates under test; it does
+      not test those crates separately. If the targets were ever built
+      with `panic = "abort"`, the first probe would abort the process
+      before any input, which also fails the job.
+    The coverage floor alone cannot detect a lost sanitizer, debug
+    assertions or overflow checks, which change little coverage. An earlier
+    version of this assumption called it the backstop for what the list
+    missed, which overstated it (senior security audit of 2f957e5).
 21. A mutation cannot produce a valid Ed25519 signature, so an accepted
     signature outside the vectors is a bug, not chance.
 22. Who writes regression inputs to the repository is for the user to
@@ -370,11 +424,20 @@ earlier ADR, except where an item names a decision of the user.
     lock was refreshed after a change to a crate it does not use. Such
     crates do not affect what is fuzzed.
 25. `-runs=0`, given corpus directories, runs every input in them and then
-    stops. The LLVM documentation does not state this. The replays of
-    2026-12-16 and 2026-12-17 are consistent with it but do not prove it:
-    every target exited 0 after at least as many runs as it had seed files,
-    and on 2026-12-16 a regression input reached a temporary assertion
-    (Sources).
+    stops. The LLVM documentation does not state this, but libfuzzer-sys
+    0.4.13's copy of libFuzzer shows it (Sources). When not every input is
+    a file, `FuzzerDriver.cpp` calls `Loop` (922-923). `Loop` first calls
+    `ReadAndExecuteSeedCorpora` (`FuzzerLoop.cpp` 872), which runs the
+    empty input once (810-812) and then every seed file (831-840) without
+    consulting `-runs`. `-runs` (`MaxNumberOfRuns`, `FuzzerDriver.cpp`
+    721-722) is first checked in the fuzzing loop (`FuzzerLoop.cpp` 891),
+    so with `-runs=0` that loop stops before any mutation. The empty input
+    is the one run more than the seed files in the replays of 2026-12-16
+    and 2026-12-17. A seed can also run a second time in
+    `TryDetectingAMemoryLeak` (680-696) when the run allocated more than it
+    freed and the LeakSanitizer interface is present. That may be
+    ipc_session's second extra run on 2026-12-17, which was not
+    established.
 26. The harness does not check the response buffer beyond the response's
     length: §17 and ADR 0001 define only `response[..len]`.
 27. Regression input names are `[a-z0-9_-]+`, which libFuzzer's
@@ -390,6 +453,9 @@ earlier ADR, except where an item names a decision of the user.
     The first floors were set from the CI run on 90397a0, whose `INITED`
     coverage was 1100, 627, 831, 1718 and 1947 for `ruleset_decode`,
     `ruleset_verify`, `ruleset_validator`, `ipc_frame` and `ipc_session`.
+    Under the rule in the next sentence, round 10 of this pull request
+    raised them to 900, 500, 720, 1430 and 1640 from the CI run on 2f957e5,
+    whose figures were 1130, 627, 912, 1799 and 2051.
     The pull request that introduces the floors may raise any of them to
     80% of the figure from its own first CI run; lowering one there needs
     the user's approval, given in that pull request. After that, a floor
@@ -400,12 +466,75 @@ earlier ADR, except where an item names a decision of the user.
     reason in its description (the user's decision of 2026-12-17). The
     floors in force are those in the `Fuzz` step. They are taken from the
     CI runner because the job compares them with the runner's figures.
-29. The variables refused in D7 are:
+29. The variables and files refused in D7 are:
     - those that libfuzzer-sys 0.4.13's sources read (`RUST_LIBFUZZER_DEBUG_PATH`;
       `CUSTOM_LIBFUZZER_PATH` and `CUSTOM_LIBFUZZER_STD_CXX` in `build.rs`);
     - the option variables of the sanitizer the targets use (`ASAN_OPTIONS`,
       `LSAN_OPTIONS`);
-    - Cargo's variables that override `RUSTFLAGS` or replace the compiler.
+    - every `CARGO_` variable except `CARGO_HOME` and `CARGO_TERM_COLOR`,
+      and `RUSTC` and every `RUSTC_` variable. A configuration key that has
+      a variable maps to `CARGO_<KEY>`, uppercased, with dots and dashes
+      as underscores. Examples: `CARGO_BUILD_RUSTC_WRAPPER`
+      (`build.rustc-wrapper`); `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS` and
+      `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS`
+      (`profile.<name>.debug-assertions` and
+      `profile.<name>.overflow-checks`); and `CARGO_TARGET_<tuple>_LINKER`
+      (`target.<tuple>.linker`). Every such variable begins with `CARGO_`,
+      so refusing that prefix covers every such variable except the two
+      exempted above, without listing the keys that matter. Cargo also reads
+      `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
+      `CARGO_ENCODED_RUSTFLAGS` and `RUSTFLAGS` for the compiler and its
+      flags (Sources). The prefixes refuse the first four. `RUSTFLAGS` is
+      not refused, because the step sets it itself. Not every key has a
+      variable: only integer, boolean, string and some array values do.
+      `paths`, `include`, `net.ssh.known-hosts`,
+      `profile.<name>.package.<name>` and every `source.<name>.*` key are
+      marked as not supported, and `target.<cfg>.linker` and
+      `target.<cfg>.runner` have no variable. A key without a variable can
+      come only from a configuration file or `--config` (assumption 20).
+      `CARGO_TARGET_DIR` is refused too, harmlessly. The job sets only
+      `CARGO_TERM_COLOR` (`term.color`). Cargo reads `CARGO_HOME` from the
+      environment, and its configuration file is checked as a file. Cargo
+      takes the flags from the first of four sources it finds, in this
+      order: `CARGO_ENCODED_RUSTFLAGS`; `RUSTFLAGS`; all matching
+      `target.<tuple>.rustflags` and `target.<cfg>.rustflags` entries,
+      joined together; `build.rustflags`. It does not merge the four
+      sources with each other. While the step's
+      `RUSTFLAGS` is set, only `CARGO_ENCODED_RUSTFLAGS`, which is refused,
+      could replace them;
+    - the variables through which `cc` 1.12.0, which libfuzzer-sys's
+      `build.rs` calls (lines 24-38), chooses the compiler, the archiver,
+      their flags and the C++ library: `CC`, `CXX`, `CFLAGS`, `CXXFLAGS`,
+      `CPPFLAGS`, `AR`, `ARFLAGS`, `RANLIB`, `RANLIBFLAGS`, `CXXSTDLIB`,
+      `CXXSTDLIB_STATIC` and `NVCC`, each also with a `HOST_` or `TARGET_`
+      prefix and with any `_` or `-` suffix, which covers cc's per-triple
+      forms such as `CXX_x86_64-unknown-linux-gnu` and
+      `CXX_x86_64_unknown_linux_gnu`; its `CC_` switches
+      (`CC_FORCE_DISABLE`, `CC_SHELL_ESCAPED_FLAGS`,
+      `CC_KNOWN_WRAPPER_CUSTOM` and others); `CRATE_CC_NO_DEFAULTS`; and
+      `CROSS_COMPILE`;
+    - the variables that cc 1.12.0 lists as read by GCC and Clang
+      themselves, to find headers, subprograms or options: `CPATH`,
+      `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`,
+      `OBJCPLUS_INCLUDE_PATH`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`,
+      `CCC_OVERRIDE_OPTIONS` and `CLANG_NO_DEFAULT_CONFIG`.
+      `SOURCE_DATE_EPOCH`, in the same list, only changes timestamps and is
+      not refused. The Apple-only variables are not refused, because CI
+      builds on Linux;
+    - a `.cargo/config` or `.cargo/config.toml` in `agent/fuzz/` or any
+      directory above it, up to `/`, or in `CARGO_HOME` (else
+      `$HOME/.cargo`). Those are the places Cargo reads configuration
+      files from. Where both names exist in one directory, Cargo uses the
+      one without the extension; both are refused. Such a file could set
+      keys that have no variable, and could pull in other files through
+      `include`. Its `[env]` table sets variables for build scripts, rustc
+      and `cargo run`: by default only those not already in the
+      environment, such as `CUSTOM_LIBFUZZER_PATH`, and with
+      `force = true` even over the environment (Sources).
+    The variables are taken from `env -0`, not from the shell's own
+    variables, so that a name the shell cannot hold, such as
+    `CXX_x86_64-unknown-linux-gnu`, is seen too. The step fails if that
+    listing does not include `PATH`.
     Among the files `build.rs` compiles, libFuzzer's own C++ sources read
     only `TMPDIR`. Its `afl/` driver, which reads more, is in a
     subdirectory that is not compiled.
@@ -413,12 +542,18 @@ earlier ADR, except where an item names a decision of the user.
     GitHub's documentation asks ("randomly generated and unique for each
     run").
 31. The six altered lock files (D7 step 2) are chosen to reach the rules of
-    D8:
-    - rule 1 by a `[metadata]` section;
-    - rule 2 by a second `libc` entry;
+    D8, and each must produce the message of its rule:
+    - rule 1 by a `[metadata]` section (`unexpected section [metadata]`);
+    - rule 2 by a second `libc` entry (`more than one entry named libc`);
     - rule 3 by a changed `sha2` checksum, a changed `sha2` dependency list
-      and a CRLF line ending in the `sha2` entry;
-    - rule 4 by an unapproved crate.
+      and a CRLF line ending on the `sha2` entry's checksum line (each
+      `differs from every entry of agent/Cargo.lock, which also has
+      sha2`). The CR is on the checksum line so that the entry keeps its
+      name. Until round 10 it was on the name line. There the name no longer
+      matched `sha2`, and the copy was refused by rule 4's fallthrough
+      instead, which the senior security audit of 2f957e5 found;
+    - rule 4 by an unapproved crate (`unapproved-crate 1.0.0: not in
+      agent/Cargo.lock and not approved for fuzzing`).
     Rule 5 (both Surma fuzz packages present) and rule 4's exact dependency
     lists of the two path packages are not exercised.
 32. The staging order is checked before the §20 checks on the record (§19,
@@ -449,6 +584,37 @@ earlier ADR, except where an item names a decision of the user.
     against Keybase on 2026-12-17 (Sources). An expired or revoked Rust
     key, or a different key, stops the update for the user to decide
     rather than being accepted.
+39. The system C++ compiler is not pinned. It is the compiler that builds
+    libFuzzer's C++ sources for the fuzz targets, which libfuzzer-sys
+    0.4.13's `build.rs` calls through `cc` 1.12.0: `c++` from the runner
+    image in CI, whose version the job prints, and the Xcode Command Line
+    Tools' clang on macOS. Like `nft` in ADR 0002 D3 and `gpg` in
+    assumption 38, it is an exception to the pinning rule of `CLAUDE.md`
+    (the user's decision of 2026-12-17). The user's condition is that the
+    C++ code does not end up in the product binaries in any way. On
+    2026-12-17 the session checked it, and the architect checked the same
+    files at 2f957e5:
+    - `cc` is not in `agent/Cargo.lock`, so no shipped crate's build can
+      call it;
+    - the agent workspace's members are the four crates under
+      `agent/crates/`. `agent/fuzz/` is a separate workspace (D3);
+    - no shipped crate has a build script (`build.rs` or a `build` key);
+    - of the 28 crates the shipped crates depend on, five have build
+      scripts: `curve25519-dalek` 5.1.0, `libc` 0.2.189, `proc-macro2`
+      1.0.107, `quote` 1.0.47 and `rustix` 1.1.6. The other 23 have none:
+      22 declare `build = false`, and `curve25519-dalek-derive` 0.1.1 has
+      no `build` or `links` key and no top-level `build.rs`. The five run
+      `rustc` probes and set `cfg`s. `libc`'s also runs `emcc
+      -dumpversion` if `emcc` is on `PATH`, and `freebsd-version` if
+      `LIBC_CI` is set. That output only sets `cfg`s that select
+      Emscripten, FreeBSD and VxWorks code, which no Linux build compiles.
+      None of the five compiles C or C++ or links a library;
+    - the shipped binaries are linked by the system linker against the
+      system C library. That is C, not C++, and this decision does not
+      change it.
+    The exception lasts only while that stays true. A change that brings
+    `cc`, or any other C or C++ compilation, into `agent/Cargo.lock` or a
+    shipped crate's build needs the user's decision again.
 
 ## Consequences
 
@@ -467,6 +633,10 @@ earlier ADR, except where an item names a decision of the user.
 - Changing the nightly or a fuzzing crate is a dependency change: it needs
   the user's approval and, under `CLAUDE.md`, a senior security audit
   before it merges.
+- The system C++ compiler is unpinned under a recorded exception with a
+  condition (assumption 39). A change that would bring C or C++
+  compilation into the shipped agent's build, such as the `cc` crate in
+  `agent/Cargo.lock`, needs the user's decision again.
 - The nftables codec's decoders of kernel replies (ADR 0002, open item 8)
   can now get targets of their own; this ADR does not add them.
 - The lock check lives in one file, `agent/fuzz/lock-check.awk`. CI and
@@ -556,8 +726,9 @@ earlier ADR, except where an item names a decision of the user.
   ipc_session 17, 19. For ipc_session, libFuzzer printed
   `17 files found in …/seeds/ipc_session`, `seed corpus: files: 17` and
   `INITED … corp: 17/18Kb`. The run counts exceeded the seed counts by
-  one, or by two for ipc_session on 2026-12-17; the reason was not
-  established. Used in D7 and assumption 25.
+  one, or by two for ipc_session on 2026-12-17. The one is the empty input
+  libFuzzer runs before the seeds (`FuzzerLoop.cpp` 810-812, below); the
+  second for ipc_session was not established. Used in D7 and assumption 25.
 - The Rust Unstable Book, "sanitizer",
   https://doc.rust-lang.org/unstable-book/compiler-flags/sanitizer.html —
   AddressSanitizer supports `aarch64-apple-darwin` and
@@ -648,3 +819,80 @@ earlier ADR, except where an item names a decision of the user.
   `EXPSIG`, `EXPKEYSIG` and `REVKEYSIG`, and `VALIDSIG`, whose last field
   is the primary key's fingerprint. Used in `docs/development.md`, The
   nightly toolchain.
+- libfuzzer-sys 0.4.13, the copy of the published crate in the local Cargo
+  registry, read 2026-12-17 for round 10:
+  - `build.rs` 1-40: `CUSTOM_LIBFUZZER_PATH` is read with `std::env::var`
+    (line 3), so a Cargo configuration file's `[env]` table reaches it;
+    otherwise `cc::Build` compiles every `.cpp` in `libfuzzer/` as C++17
+    (24-38). Used in D7 and assumptions 20, 29 and 39.
+  - `src/lib.rs` 59-73 and 82-97: `LLVMFuzzerTestOneInput` runs the target
+    under `catch_unwind` and aborts on a panic, and `initialize` installs a
+    panic hook that calls the previous hook and then aborts. Used in D4.
+  - `libfuzzer/FuzzerDriver.cpp`: `-runs` sets `MaxNumberOfRuns`
+    (721-722); when not every input is a file, the driver reaches `Loop`
+    (756, 862-882, 922-923). `libfuzzer/FuzzerLoop.cpp`: each callback
+    counts one run (594-597); `Loop` calls `ReadAndExecuteSeedCorpora`
+    first (872), which runs the empty input once (810-812) and then every
+    seed file (831-840) without consulting `MaxNumberOfRuns`;
+    `TryDetectingAMemoryLeak` can run an input again (680-696); the warning
+    about no interesting inputs is printed only when `MaxNumberOfRuns` is
+    not zero (853-857); `MaxNumberOfRuns` is first checked in the fuzzing
+    loop (891). Used in assumption 25.
+- cc 1.12.0, `src/lib.rs`, the copy in the local Cargo registry, read
+  2026-12-17: the documented variables (65-183); the per-target forms
+  `<VAR>_<triple>`, `<VAR>_<triple with underscores>`, `HOST_<VAR>` or
+  `TARGET_<VAR>`, and `<VAR>` (5506-5523), used for the compiler
+  (`env_tool`, 4564), `CXXSTDLIB` (4654), `CXXSTDLIB_STATIC` (4731), `AR`
+  (4794), `RANLIB` (4839) and the flag variables (`envflags`, 5543-5565);
+  `CRATE_CC_NO_DEFAULTS` (2856); `CPPFLAGS` and `CXXFLAGS` (2884-2885);
+  the variables GCC and Clang read themselves (5415-5442); `c++` as the
+  default C++ compiler on Linux (4271-4290). Used in D7 and assumption 29.
+- The manifests and build scripts of the shipped crates' dependencies, in
+  the local Cargo registry, read 2026-12-17. Five have a build script:
+  `curve25519-dalek` 5.1.0, `libc` 0.2.189 (78-141, 318-374),
+  `proc-macro2` 1.0.107, `quote` 1.0.47 and `rustix` 1.1.6. Of the other
+  23, 22 declare `build = false`, and `curve25519-dalek-derive` 0.1.1 has
+  no `build` or `links` key and no top-level `build.rs` (found by the
+  supervisor's review of round 10). Used in assumption 39.
+- The Cargo Book, read 2026-12-17 by the session through its fetch tool.
+  https://doc.rust-lang.org/cargo/reference/environment-variables.html
+  was read in full in one fetch.
+  https://doc.rust-lang.org/cargo/reference/config.html was read in two
+  fetches. The first returned the page's first ~39,900 characters
+  verbatim and the rest only as a model-written summary. The second
+  returned the rest of the page as page text, from character 39,938,
+  covering "[install]" to "[term]", including "[profile]" and "[target]".
+  The statements below were not checked character by character against
+  the pages:
+  - "Hierarchical structure": configuration files are read from
+    `<dir>/.cargo/config.toml` in the current directory and every parent
+    up to `/`, then from `$CARGO_HOME/config.toml`; the legacy name
+    `.cargo/config` is also read, and wins if both exist in one directory;
+  - "Command-line overrides": `--config` overrides environment variables,
+    which override configuration files;
+  - "Including extra configuration files": a top-level `include` key;
+  - "Environment variables" (configuration page): keys map to
+    `CARGO_<KEY>`; only integer, boolean, string and some array values are
+    supported;
+  - "Environment: not supported" is marked on `paths`, `include`,
+    `net.ssh.known-hosts`, `profile.<name>.package.<name>` and every
+    `source.<name>.*` key, and `target.<cfg>.linker` and
+    `target.<cfg>.runner` have no "Environment:" line;
+  - "[profile]" and "[target]", and "Configuration environment variables"
+    on the environment variables page: `CARGO_PROFILE_<name>_DEBUG_ASSERTIONS`
+    (`profile.<name>.debug-assertions`),
+    `CARGO_PROFILE_<name>_OVERFLOW_CHECKS`
+    (`profile.<name>.overflow-checks`) and `CARGO_TARGET_<tuple>_LINKER`
+    (`target.<tuple>.linker`);
+  - "[env]": sets variables for build scripts, rustc invocations,
+    `cargo run` and `cargo build`; it does not override variables already
+    set unless `force = true`;
+  - the environment variables page: Cargo reads `CARGO_HOME`,
+    `CARGO_TERM_COLOR` (`term.color`), `RUSTC`, `RUSTC_WRAPPER`,
+    `RUSTC_WORKSPACE_WRAPPER`, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`;
+  - "build.rustflags" (configuration page): the flags come from the first
+    of four sources found, in this order: `CARGO_ENCODED_RUSTFLAGS`;
+    `RUSTFLAGS`; "All matching `target.<tuple>.rustflags` and
+    `target.<cfg>.rustflags` config entries, joined together";
+    `build.rustflags`. The four sources are not merged with each other.
+  Used in D7 and assumptions 20 and 29.
