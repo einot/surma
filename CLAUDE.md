@@ -24,16 +24,19 @@ few well-audited dependencies as possible, especially in the privileged
 Firewall Helper. Never rely on "latest" or floating ranges. CI actions are
 pinned to full commit SHAs, workflows run with least privilege, and
 dependency updates are reviewed changes, never auto-merged.
-Three recorded exceptions: the Tier 2 CI job installs `nft` as a test oracle
+Four recorded exceptions: the Tier 2 CI job installs `nft` as a test oracle
 from three Ubuntu packages at exact versions, verified by apt's archive
 signatures only, without committed checksums and with their dependencies
 from the archive (the user's decision, ADR 0002 D3); `gpg`, used only by a
 developer to check a new nightly's manifest signature, is not pinned and CI
-does not use it (the user's decision, ADR 0003 assumption 38); and the
-system C++ compiler, which builds libFuzzer's C++ sources into the fuzz
-targets only, is not pinned, on the condition that no code it compiles
-reaches the shipped agent in any way (the user's decision, ADR 0003
-assumption 39).
+does not use it (the user's decision, ADR 0003 assumption 38); the system
+C++ compiler, which builds libFuzzer's C++ sources into the fuzz targets
+only, is not pinned, on the condition that no code it compiles reaches the
+shipped agent in any way (the user's decision, ADR 0003 assumption 39);
+and the build host's system linker and C library, with which the Rust
+toolchain links every binary including the shipped agent, are not pinned
+(the user's decision of 2026-12-17; ADR 0003 assumption 39 records that
+the shipped binaries are linked this way).
 
 **Before adding any dependency or tool, state what it is, why it is needed
 and how it will be pinned, and let the user decide.** No agent adds,
