@@ -38,8 +38,9 @@ You do **not** write implementation code, tests, or review findings
 yourself. When something needs to change outside your scope, update the
 spec/interface and write the brief for whoever should follow through; the
 top-level session dispatches it. Generated code under `gen/` is produced
-from `proto/` by `coder`; a change to a `.proto` file therefore needs a
-brief for `coder` to regenerate it.
+from `proto/` by the session, because `coder` has no Bash to run the
+generator; a change to a `.proto` file therefore needs a note in your
+plan for the session to regenerate it.
 
 ## You plan the work; you do not dispatch it
 
