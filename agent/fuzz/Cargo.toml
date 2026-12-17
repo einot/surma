@@ -1,0 +1,78 @@
+# Fuzz targets for the Firewall Helper's input parsers: the IPC parser and
+# state machine (surma-ipc) and the ruleset decoder, validator and signature
+# verification (surma-ruleset). ADR 0003; docs/development.md, "Fuzzing the
+# Rust agent".
+#
+# A workspace of its own, with its own nightly toolchain
+# (rust-toolchain.toml), lock file and cargo-deny policy (deny.toml), so that
+# neither the nightly nor libFuzzer reaches the shipped agent in agent/.
+# Every crate in Cargo.lock that the shipped agent also uses is at exactly
+# its version and checksum in agent/Cargo.lock; CI checks this.
+[workspace]
+resolver = "3"
+members = [".", "harness"]
+
+[workspace.package]
+edition = "2024"
+license = "LicenseRef-Proprietary"
+publish = false
+
+[package]
+name = "surma-fuzz"
+version = "0.1.0"
+description = "libFuzzer targets for surma-ipc and surma-ruleset"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+# Pinned to an exact version, default features off: only link_libfuzzer,
+# which builds the bundled libFuzzer sources with the system C++ compiler.
+[dependencies]
+libfuzzer-sys = { version = "=0.4.13", default-features = false, features = ["link_libfuzzer"] }
+surma-fuzz-harness = { path = "harness", version = "=0.1.0" }
+
+[[bin]]
+name = "ruleset_decode"
+path = "fuzz_targets/ruleset_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ruleset_verify"
+path = "fuzz_targets/ruleset_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ruleset_validator"
+path = "fuzz_targets/ruleset_validator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_session"
+path = "fuzz_targets/ipc_session.rs"
+test = false
+doc = false
+bench = false
+
+# Built with --release and the flags in docs/development.md. Debug
+# assertions and overflow checks stay on, so that an overflow is a crash.
+[profile.release]
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true

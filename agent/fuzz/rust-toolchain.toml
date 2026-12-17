@@ -1,0 +1,10 @@
+# Exact nightly Rust toolchain for the fuzz workspace only (ADR 0003). The
+# fuzz targets need nightly for -Zsanitizer=address. The shipped agent in
+# agent/ builds with the stable toolchain pinned in /rust-toolchain.toml,
+# never with this one. rustup installs this version automatically and
+# verifies each component's SHA-256 against the release manifest. Change it
+# only as a reviewed update, approved like a dependency change.
+[toolchain]
+channel = "nightly-2026-12-01"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

@@ -1,0 +1,42 @@
+# cargo-deny policy for the fuzz workspace (ADR 0003). CI runs
+# `cargo deny --locked check` in agent/fuzz/. It is agent/deny.toml's policy
+# with two differences: NCSA is allowed, the license of the libFuzzer sources
+# that libfuzzer-sys bundles, and arm64 macOS is checked, where developers
+# fuzz. The fuzz targets are never shipped.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# CI fuzzes on x86_64 Linux and developers also on arm64 macOS; the shipped
+# crates' graph is checked on the same Linux targets as agent/deny.toml.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+# Any RustSec advisory, including unmaintained and unsound crates and yanked
+# versions, fails the check. Exceptions need an entry here with a reason.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# agent/deny.toml's list, plus NCSA: libfuzzer-sys is
+# "(MIT OR Apache-2.0) AND NCSA".
+allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "Unicode-3.0", "NCSA"]
+confidence-threshold = 0.93
+
+[licenses.private]
+# Surma's own crates are proprietary and never published.
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+# Only crates.io. No git dependencies and no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
