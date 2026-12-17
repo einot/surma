@@ -58,6 +58,9 @@ pub fn run_target(name: &str, data: &[u8]) -> bool {
 /// it means the file or the crate is wrong, whatever the fuzz targets say.
 pub fn check_vectors() -> Result<(), String> {
     let v = vectors::vectors();
+    if v.limits != spec::SPEC_LIMITS {
+        return Err("vectors.txt: the limits line differs from spec §20".to_string());
+    }
     for x in &v.vectors {
         let got = match surma_ruleset::decode(&x.ruleset, v.limits) {
             Ok(rs) => {

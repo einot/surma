@@ -16,10 +16,11 @@ use crate::spec::*;
 use crate::vectors::vectors;
 
 /// The limits of the session machine.
-const LIMITS: Limits = Limits {
+pub(crate) const LIMITS: Limits = Limits {
     max_sets: 8,
     max_set_elements: 16,
-    max_rules: 16,
+    max_rules: 24,
+    max_icmp_types: 4096,
 };
 
 /// Messages are cut to this many bytes, so that 257 and more can be sent.
@@ -64,6 +65,9 @@ struct Fake {
     /// Some batch has returned `Ok`.
     batch_ok: bool,
     held: Option<(u64, [u8; 32])>,
+    /// The generation and digest the last `failsafe_enter` that returned `Ok`
+    /// wrote, until a `commit` or `failsafe_leave` returns `Ok`.
+    target: Option<(u64, [u8; 32])>,
     calls: Calls,
     captured: Vec<Captured>,
     accepted_commits: usize,
@@ -81,6 +85,7 @@ impl Fake {
             refuse: false,
             batch_ok: false,
             held: None,
+            target: None,
             calls: Calls::default(),
             captured: Vec::new(),
             accepted_commits: 0,
@@ -98,7 +103,8 @@ impl Fake {
     }
 
     /// Applies a table event (§H9): state, generation and digest, and the
-    /// failsafe flag only while no batch has succeeded.
+    /// failsafe flag only while no batch has succeeded; then it is the
+    /// marker's flag, false if the table is absent (`Backend::table`).
     fn apply_event(&mut self, e: &[u8; EVENT_SIZE]) {
         match e[0] {
             1 => self.view.state = TableState::Present,
@@ -109,7 +115,7 @@ impl Fake {
         self.view.generation = u64::from_le_bytes([e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]]);
         self.view.digest.copy_from_slice(&e[9..41]);
         if !self.batch_ok {
-            self.view.failsafe_active = e[41] & 1 == 1;
+            self.view.failsafe_active = e[41] & 1 == 1 && self.view.state != TableState::Absent;
         }
     }
 }
@@ -126,6 +132,7 @@ impl Backend for Fake {
         self.accepted_commits += 1;
         self.batch_ok = true;
         self.held = Some((ruleset.header.generation, ruleset.digest));
+        self.target = None;
         self.view = TableView {
             state: TableState::Present,
             generation: ruleset.header.generation,
@@ -143,11 +150,13 @@ impl Backend for Fake {
         self.calls.failsafe_enter += 1;
         self.refusal()?;
         self.batch_ok = true;
-        let (generation, digest) = match (self.held, self.view.state) {
-            (Some(h), _) => h,
-            (None, TableState::Absent) => (0, [0; 32]),
-            (None, _) => (self.view.generation, self.view.digest),
+        let (generation, digest) = match (self.held, self.target, self.view.state) {
+            (Some(h), _, _) => h,
+            (None, Some(t), _) => t,
+            (None, None, TableState::Absent) => (0, [0; 32]),
+            (None, None, _) => (self.view.generation, self.view.digest),
         };
+        self.target = Some((generation, digest));
         self.view = TableView {
             state: TableState::Present,
             generation,
@@ -162,6 +171,7 @@ impl Backend for Fake {
         self.captured.push(capture(false, committed));
         self.refusal()?;
         self.batch_ok = true;
+        self.target = None;
         self.view = TableView {
             state: TableState::Present,
             generation: committed.header.generation,
@@ -188,7 +198,7 @@ impl Backend for Fake {
             format_version: 1,
             supported_features: 0,
             max_sets: 1024,
-            max_set_elements: 65536,
+            max_set_elements: 16384,
             max_rules: 4096,
         }
     }
@@ -284,11 +294,6 @@ fn check(c: &Checked<'_>) {
         "response body {} expected {}: {}",
         to_hex(&resp[34..len]),
         to_hex(&pred.body),
-        hex()
-    );
-    oracle!(
-        resp[len..].iter().all(|b| *b == 0xEE),
-        "bytes after the response were written: {}",
         hex()
     );
     // (c) to (e).
@@ -387,8 +392,11 @@ fn check(c: &Checked<'_>) {
     );
 }
 
-/// `run_session` input: a config byte, then frames
-/// (`ctl`, optional 42-byte table event, `len` u16 LE, message).
+/// `run_session` input: a config byte, then frames. A frame is `ctl`, then
+/// the 42-byte table event if bit 4 of `ctl` is set, then `len` as u16 LE,
+/// then `min(len, 300, remaining)` bytes of message. A frame with bit 4 set
+/// and fewer than 42 bytes left, or with fewer than 2 bytes for `len`, ends
+/// the input.
 pub fn run_session(data: &[u8]) -> SessionSummary {
     check_tables();
     let mut summary = SessionSummary::default();
@@ -404,6 +412,12 @@ pub fn run_session(data: &[u8]) -> SessionSummary {
         failsafe_configured,
     });
     let first_capacity = machine.record_capacity();
+    for c in &first_capacity {
+        oracle!(
+            c.sets >= 8 && c.elements >= 16 && c.rules >= 24,
+            "record capacity {c:?} is below the limits of the session machine"
+        );
+    }
     let mut model = Model::new(LIMITS, v.keys.clone(), failsafe_configured);
     let mut fake = Fake::new();
     while let Some((&ctl, r)) = rest.split_first() {

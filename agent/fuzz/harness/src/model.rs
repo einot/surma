@@ -127,7 +127,7 @@ pub fn e8_status_bytes() -> Vec<u8> {
     b[57..59].copy_from_slice(&1u16.to_le_bytes());
     b[59..67].copy_from_slice(&0u64.to_le_bytes());
     b[67..69].copy_from_slice(&1024u16.to_le_bytes());
-    b[69..73].copy_from_slice(&65536u32.to_le_bytes());
+    b[69..73].copy_from_slice(&16384u32.to_le_bytes());
     b[73..77].copy_from_slice(&4096u32.to_le_bytes());
     b
 }

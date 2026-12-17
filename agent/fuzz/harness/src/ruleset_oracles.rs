@@ -3,13 +3,13 @@
 
 use surma_ruleset::Code;
 use surma_ruleset::{
-    DEFAULT_LIMITS, Error, Family, Header, Limits, Match, Prefix, Protocol, Record, Rule, Ruleset,
-    SetDecl, SetElement, Validator, decode, digest, verify, verify_digest,
+    Error, Family, Header, Limits, Match, Prefix, Protocol, Record, Rule, Ruleset, SetDecl,
+    SetElement, Validator, decode, digest, verify, verify_digest,
 };
 
 use crate::encode::encode;
 use crate::hex::to_hex;
-use crate::spec::{SZ_ELEMENT, SZ_RULE, SZ_RULESET_HEADER, SZ_SET, check_tables};
+use crate::spec::{SPEC_LIMITS, SZ_ELEMENT, SZ_RULE, SZ_RULESET_HEADER, SZ_SET, check_tables};
 use crate::vectors::{Expect, vectors};
 
 fn le16(b: &[u8], at: usize) -> u16 {
@@ -82,6 +82,13 @@ fn label_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-')
 }
 
+/// The number of types a rule record adds to the ICMP-types sum: the types
+/// set in its bitmap if there are two or more, otherwise 0 (§20, Limits).
+fn counted_types(bitmap: &[u8; 32]) -> u32 {
+    let n: u32 = bitmap.iter().map(|b| b.count_ones()).sum();
+    if n >= 2 { n } else { 0 }
+}
+
 fn fam_eq(a: Family, b: Family) -> bool {
     addr_len(a) == addr_len(b)
 }
@@ -115,8 +122,19 @@ fn check_accepted(data: &[u8], rs: &Ruleset) {
     {
         fail("counts equal lengths");
     }
-    if u32::from(h.n_sets) > 1024 || h.n_elements > 65536 || h.n_rules > 4096 {
+    if u32::from(h.n_sets) > SPEC_LIMITS.max_sets
+        || h.n_elements > SPEC_LIMITS.max_set_elements
+        || h.n_rules > SPEC_LIMITS.max_rules
+    {
         fail("default limits");
+    }
+    let icmp_sum: u64 = rs
+        .rules
+        .iter()
+        .map(|r| u64::from(counted_types(&r.icmp_types)))
+        .sum();
+    if icmp_sum > u64::from(SPEC_LIMITS.max_icmp_types) {
+        fail("ICMP types limit");
     }
     check_sets(&rs.sets, &fail);
     check_elements(&rs.sets, &rs.elements, &fail);
@@ -238,7 +256,7 @@ fn check_rules(sets: &[SetDecl], rules: &[Rule], fail: &dyn Fn(&str) -> !) {
 /// `ruleset_decode`: the input is a ruleset.
 pub fn ruleset_decode(data: &[u8]) {
     check_tables();
-    let r = decode(data, DEFAULT_LIMITS);
+    let r = decode(data, SPEC_LIMITS);
     let hex = || to_hex(data);
     if data.len() < SZ_RULESET_HEADER {
         oracle!(
@@ -262,7 +280,9 @@ pub fn ruleset_decode(data: &[u8]) {
                 | Code::BadMode,
         })
     );
-    let over = u32::from(ns) > 1024 || ne > 65536 || nr > 4096;
+    let over = u32::from(ns) > SPEC_LIMITS.max_sets
+        || ne > SPEC_LIMITS.max_set_elements
+        || nr > SPEC_LIMITS.max_rules;
     if over && !pre {
         oracle!(
             r == err_unit(Code::LimitExceeded, Record::Header),
@@ -274,6 +294,7 @@ pub fn ruleset_decode(data: &[u8]) {
             max_sets: u32::from(ns),
             max_set_elements: ne,
             max_rules: nr,
+            max_icmp_types: SPEC_LIMITS.max_icmp_types,
         };
         let r2 = decode(data, exact);
         oracle!(
@@ -310,6 +331,100 @@ pub fn ruleset_decode(data: &[u8]) {
     }
     if let Ok(rs) = &r {
         check_accepted(data, rs);
+    }
+    if !pre && !over {
+        check_icmp_types(data, &r, ns, ne, nr);
+    }
+}
+
+/// The ICMP-types limit of §20, Limits, checked on the raw bytes of an input
+/// whose length is exactly that of its header's counts.
+fn check_icmp_types(data: &[u8], r: &Result<Ruleset, Error>, ns: u16, ne: u32, nr: u32) {
+    let hex = || to_hex(data);
+    let expected = SZ_RULESET_HEADER as u64
+        + SZ_SET as u64 * u64::from(ns)
+        + SZ_ELEMENT as u64 * u64::from(ne)
+        + SZ_RULE as u64 * u64::from(nr);
+    if data.len() as u64 != expected {
+        return;
+    }
+    let first_rule = SZ_RULESET_HEADER + SZ_SET * usize::from(ns) + SZ_ELEMENT * ne as usize;
+    let limit = u64::from(SPEC_LIMITS.max_icmp_types);
+    let mut sum = 0u64;
+    let mut kstar: Option<u32> = None;
+    let mut last_counted: Option<u32> = None;
+    for i in 0..nr {
+        let at = first_rule + SZ_RULE * i as usize;
+        let Some(bitmap) = data.get(at + 90..at + 122) else {
+            panic!("harness: rule {i} outside the input: {}", hex());
+        };
+        let n: u32 = bitmap.iter().map(|b| b.count_ones()).sum();
+        if n >= 2 {
+            sum += u64::from(n);
+            last_counted = Some(i);
+            if sum > limit && kstar.is_none() {
+                kstar = Some(i);
+            }
+        }
+    }
+    if let Some(k) = kstar {
+        let ok = matches!(
+            r,
+            Err(Error {
+                record: Record::Set(_) | Record::Element(_),
+                ..
+            })
+        ) || matches!(r, Err(Error { record: Record::Rule(j), .. }) if *j <= k);
+        oracle!(
+            ok,
+            "ICMP types exceed the limit at rule {k} but decode gave {r:?}: {}",
+            hex()
+        );
+    }
+    if let Err(Error {
+        code: Code::LimitExceeded,
+        record: Record::Rule(j),
+    }) = r
+    {
+        oracle!(
+            kstar == Some(*j),
+            "limit_exceeded at rule {j} but the ICMP types first exceed the limit at {kstar:?}: {}",
+            hex()
+        );
+    }
+    if r.is_ok() {
+        let with_sum = Limits {
+            max_icmp_types: sum as u32,
+            ..SPEC_LIMITS
+        };
+        let r2 = decode(data, with_sum);
+        oracle!(
+            &r2 == r,
+            "limit equal to the ICMP types sum {sum} gave {r2:?}, not {r:?}: {}",
+            hex()
+        );
+        if sum > 0 {
+            let below = Limits {
+                max_icmp_types: sum as u32 - 1,
+                ..SPEC_LIMITS
+            };
+            let r3 = decode(data, below);
+            let Some(last) = last_counted else {
+                panic!(
+                    "harness: ICMP types sum {sum} without a counted rule: {}",
+                    hex()
+                );
+            };
+            let want = Err(Error {
+                code: Code::LimitExceeded,
+                record: Record::Rule(last),
+            });
+            oracle!(
+                r3 == want,
+                "limit below the ICMP types sum {sum} gave {r3:?}, wanted {want:?}: {}",
+                hex()
+            );
+        }
     }
 }
 
@@ -394,7 +509,7 @@ fn record<const N: usize>(b: &[u8]) -> &[u8; N] {
 pub fn ruleset_validator(data: &[u8]) {
     check_tables();
     let hex = || to_hex(data);
-    let mut v = Validator::new(DEFAULT_LIMITS);
+    let mut v = Validator::new(SPEC_LIMITS);
     let mut header_done = false;
     let mut bytes: Vec<u8> = Vec::new();
     let mut header: Option<Header> = None;
@@ -448,7 +563,7 @@ pub fn ruleset_validator(data: &[u8]) {
         }
     }
     let finished = v.finish();
-    let decoded = decode(&bytes, DEFAULT_LIMITS);
+    let decoded = decode(&bytes, SPEC_LIMITS);
     oracle!(
         finished.is_ok() == decoded.is_ok(),
         "finish gave {finished:?} but decode gave {:?} on the accepted records: {}",

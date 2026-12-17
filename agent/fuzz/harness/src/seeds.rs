@@ -5,6 +5,7 @@ use crate::examples::{
     HOST, SESSION, ZERO_SESSION, e, event, failsafe, frame, hello, message, minimal, raw_message,
     records, staging,
 };
+use crate::session::LIMITS;
 use crate::spec::*;
 use crate::vectors::{Expect, vectors};
 use crate::{SessionSummary, TARGETS};
@@ -263,6 +264,7 @@ fn ipc_session() -> Vec<Seed> {
     out.push(seed_session("spec-e9", s, r, [1, 1, 0, 0, 0]));
 
     // S3: every vector that is accepted and fits the session's limits.
+    let mut s3 = 0usize;
     for vec in &v.vectors {
         if vec.decode != Expect::Ok || vec.verify != Expect::Ok {
             continue;
@@ -271,7 +273,11 @@ fn ipc_session() -> Vec<Seed> {
         let ns = usize::from(u16::from_le_bytes([h[36], h[37]]));
         let ne = u32::from_le_bytes([h[38], h[39], h[40], h[41]]);
         let nr = u32::from_le_bytes([h[42], h[43], h[44], h[45]]);
-        if h[10..26] != HOST || ns > 8 || ne > 16 || nr > 16 {
+        if h[10..26] != HOST
+            || u32::try_from(ns).map_or(true, |n| n > LIMITS.max_sets)
+            || ne > LIMITS.max_set_elements
+            || nr > LIMITS.max_rules
+        {
             continue;
         }
         let Some(stage) = staging(vec, 2) else {
@@ -289,6 +295,10 @@ fn ipc_session() -> Vec<Seed> {
             ok(n),
             [1, 1, 0, 0, 0],
         ));
+        s3 += 1;
+    }
+    if s3 != 8 {
+        panic!("harness: {s3} session seeds from the vectors, expected 8");
     }
 
     // S4: two commits.
@@ -344,6 +354,38 @@ fn ipc_session() -> Vec<Seed> {
     let mut r = ok(5);
     r.push((ST_REJECTED, 5, 0));
     out.push(seed_session("table-changed", s, r, [0, 0, 0, 0, 0]));
+
+    // S9: the ICMP types limit, reached at rule k of `too_many_icmp_types`.
+    let icmp = v.by_name("too_many_icmp_types");
+    let k = match surma_ruleset::decode(&icmp.ruleset, LIMITS) {
+        Err(surma_ruleset::Error {
+            code: surma_ruleset::Code::LimitExceeded,
+            record: surma_ruleset::Record::Rule(k),
+        }) => k as usize,
+        other => panic!("harness: too_many_icmp_types gave {other:?} under the session limits"),
+    };
+    let h = &icmp.ruleset;
+    let ns = usize::from(u16::from_le_bytes([h[36], h[37]]));
+    let ne = u32::from_le_bytes([h[38], h[39], h[40], h[41]]) as usize;
+    let stage = staging(icmp, 2).unwrap_or_default();
+    let cut = 1 + ns + ne + k + 1;
+    let mut s = Session::new(0);
+    s.msg(&hello(1)).msgs(stage.get(..cut).unwrap_or(&[]));
+    let mut r = ok(2 + ns + ne + k);
+    r.push((ST_REJECTED, 7, 0));
+    out.push(seed_session("icmp-limit", s, r, [0, 0, 0, 0, 0]));
+
+    // S10: a second failsafe_enter writes the failsafe target's generation.
+    let mut s = Session::new(1);
+    s.msg(&e(1)).msg(&failsafe(OP_FAILSAFE_ENTER, 2));
+    s.with(
+        0x10,
+        Some(event(1, 50, &digest_of_minimal(), 0)),
+        &crate::examples::ping(3),
+    );
+    s.msg(&failsafe(OP_FAILSAFE_ENTER, 4));
+    s.msgs(&staging(minimal(), 5).unwrap_or_default());
+    out.push(seed_session("failsafe-target", s, ok(9), [1, 1, 2, 0, 0]));
 
     out
 }

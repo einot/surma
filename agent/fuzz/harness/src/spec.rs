@@ -3,7 +3,15 @@
 
 use std::sync::Once;
 
-use surma_ruleset::Code;
+use surma_ruleset::{Code, Limits};
+
+/// The ruleset limits (spec §20, Limits).
+pub const SPEC_LIMITS: Limits = Limits {
+    max_sets: 1024,
+    max_set_elements: 16384,
+    max_rules: 4096,
+    max_icmp_types: 4096,
+};
 
 /// The 30 rejection codes in `surma_ruleset::Code` declaration order.
 pub const ALL_CODES: [Code; 30] = [
@@ -91,6 +99,10 @@ pub fn check_tables() {
                 "surma_ipc::rejection_number({c:?}) disagrees with the spec table"
             );
         }
+        oracle!(
+            surma_ruleset::DEFAULT_LIMITS == SPEC_LIMITS,
+            "surma_ruleset::DEFAULT_LIMITS disagrees with spec §20"
+        );
     });
 }
 

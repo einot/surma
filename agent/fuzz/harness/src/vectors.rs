@@ -100,15 +100,22 @@ fn parse() -> Vectors {
         match (word, arg, more, cur.as_mut()) {
             ("limits", Some(s), Some(e), None) => {
                 let r = w.next();
-                let (Ok(s), Ok(e), Some(Ok(r))) =
-                    (s.parse::<u32>(), e.parse::<u32>(), r.map(str::parse::<u32>))
-                else {
+                let t = w.next();
+                let extra = w.next();
+                let (Ok(s), Ok(e), Some(Ok(r)), Some(Ok(t)), None) = (
+                    s.parse::<u32>(),
+                    e.parse::<u32>(),
+                    r.map(str::parse::<u32>),
+                    t.map(str::parse::<u32>),
+                    extra,
+                ) else {
                     panic!("harness: vectors.txt: bad limits line {line:?}");
                 };
                 limits = Some(Limits {
                     max_sets: s,
                     max_set_elements: e,
                     max_rules: r,
+                    max_icmp_types: t,
                 });
             }
             ("key", Some(id), Some(k), None) => {
