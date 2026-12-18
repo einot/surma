@@ -1385,6 +1385,12 @@ fn a_send_error_enoent_is_not_an_absent_table_although_the_generation_changed() 
     assert_failed_read(&result, &r, "send error 2 on GETTABLE");
 }
 
+#[test]
+fn a_send_error_enoent_is_not_an_absent_table() {
+    let (result, _, r) = read_refusing(unchanged_generation(), (GETTABLE, 2));
+    assert_failed_read(&result, &r, "send error 2 on GETTABLE");
+}
+
 /// The reply type a read expects to its request.
 fn reply_type(request: u16) -> u16 {
     match request {
@@ -1509,6 +1515,9 @@ fn an_object_without_a_required_attribute_fails_the_read_although_the_generation
     }
 }
 
+// A failed GETGEN, an error reply included, is always a failed read, whatever the generation
+// (spec §25; ADR 0002, `read_table`).
+
 /// Reads with the first GETGEN honest and every other request honest; `fail`
 /// answers the second GETGEN.
 fn read_failing_last_getgen(
@@ -1586,14 +1595,8 @@ fn an_error_reply_to_the_first_getgen_fails_the_read() {
     }
 }
 
-// Boundaries of that rule: an error reply (a negative NLMSG_DONE, an error beyond the errno
-// range) and an ENOENT to GETTABLE keep their meaning, and a send error is a failed read.
-
-#[test]
-fn a_send_error_enoent_is_not_an_absent_table() {
-    let (result, _, r) = read_refusing(unchanged_generation(), (GETTABLE, 2));
-    assert_failed_read(&result, &r, "send error 2 on GETTABLE");
-}
+// Error replies to a request between the two GETGENs keep their meaning: a dump ending in a
+// negative NLMSG_DONE, ENOENT to GETTABLE (an absent table), and an error beyond the errno range.
 
 #[test]
 fn a_dump_that_ends_with_an_error_is_an_error_reply() {
