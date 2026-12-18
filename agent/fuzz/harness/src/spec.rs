@@ -146,6 +146,10 @@ pub fn check_tables() {
             surma_ruleset::DEFAULT_LIMITS == SPEC_LIMITS,
             "surma_ruleset::DEFAULT_LIMITS disagrees with spec §20"
         );
+        oracle!(
+            surma_nft::HELPER_SCHEMA == 1,
+            "surma_nft::HELPER_SCHEMA is not the current schema 1 of spec §25"
+        );
     });
 }
 
