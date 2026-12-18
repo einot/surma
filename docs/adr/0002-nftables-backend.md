@@ -1649,7 +1649,14 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     inconsistent read**, not a failed one (spec §25). The first
     implementation already did this; it is now written down, because R3
     makes `ENOENT` the normal reply to a set dump whose table was deleted
-    between the get and the dump.
+    between the get and the dump. An error reply is an `NLMSG_ERROR`, or
+    an `NLMSG_DONE` that ends a dump, with the request's sequence number
+    and a negative error. That definition is this ADR's; the spec does not
+    give one. An `NLMSG_ERROR` with error 0 is not an error reply, and
+    neither is a send or receive error, whatever its errno: these fail the
+    read. Until 2026-12-18 the implementation made any failure during a
+    read whose generation changed an inconsistent read, and took a receive
+    error `ENOENT` on GETTABLE for an absent table.
 38. **The probe's extra record** (R4) is a copy of `sctp-reject` with
     protocol TCP: the smallest change to a record the vector already
     validates that yields `RejectTcpReset`. Its label and `rule_id` are
@@ -2324,8 +2331,11 @@ Semantics the tests rely on, beyond spec §25 and §42:
   contains a NUL is recorded as exactly `"\u{FFFD}"`; no GETSETELEM is
   sent for an anonymous set or for a named set whose recorded name
   contains U+FFFD, and such a set's `elements` is 0; an error reply to any
-  request of the read gives `Ok` with `inconsistent == true` if the two
-  GETGEN replies differ, and `Err(QueryError { errno })` otherwise.
+  request between the two GETGENs gives `Ok` with `inconsistent == true`
+  if the two GETGEN replies differ, and `Err(QueryError { errno })`
+  otherwise, except that `ENOENT` in reply to GETTABLE is an absent table.
+  Every other failure, a failed GETGEN included, is `Err` whether or not
+  the generation changed (assumption 37).
 - `NetlinkKernel::read_table` records at most 64 chains, `max_sets +
   min(max_icmp_types / 2, max_rules) + 68` sets and 4 `meta_comments` (I5,
   U2). A rule counts in
