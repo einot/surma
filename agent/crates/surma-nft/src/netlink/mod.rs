@@ -22,7 +22,7 @@ use crate::config::Host;
 use crate::kernel::{
     ApplyFailure, Batch, Events, Kernel, Observed, ObservedCapacity, QueryError, observed_capacity,
 };
-use dump::Pool;
+use dump::{Pool, ReadError};
 use uapi::*;
 
 /// Holds any dump datagram, and an error reply that echoes the largest request
@@ -173,7 +173,7 @@ impl<C: Socket, E: EventSocket> NetlinkKernel<C, E> {
     /// interrupted. The rule and set dumps name the table, so that the kernel
     /// filters them (ADR 0002 R3); every dumped object is filtered here again
     /// (spec §25 Reading the table).
-    fn read_objects(&mut self, out: &mut Observed) -> Result<bool, QueryError> {
+    fn read_objects(&mut self, out: &mut Observed) -> Result<bool, ReadError> {
         let table = [(NFTA_TABLE, encode::TABLE_NAME)];
         let seq = self.request(NFT_MSG_GETTABLE, 0, NFPROTO_INET, &table)?;
         match dump::get(&mut self.command, &mut self.recv_buf, seq, NFT_MSG_NEWTABLE) {
@@ -184,7 +184,7 @@ impl<C: Socket, E: EventSocket> NetlinkKernel<C, E> {
                     .transpose()?
                     .unwrap_or(0);
             }
-            Err(QueryError { errno: ENOENT }) => return Ok(false),
+            Err(ReadError::Reply(QueryError { errno: ENOENT })) => return Ok(false),
             Err(e) => return Err(e),
         }
 
@@ -303,9 +303,11 @@ impl<C: Socket, E: EventSocket> Kernel for NetlinkKernel<C, E> {
         let changed = self.generation()? != before;
         match read {
             Ok(interrupted) => out.inconsistent = interrupted || changed,
-            // A set that was deleted while the table was read, for example.
-            Err(_) if changed => out.inconsistent = true,
-            Err(e) => return Err(e),
+            // An error reply, for example for a set that was deleted while the
+            // table was read. Any other failure fails the read, whatever the
+            // generation (§25).
+            Err(ReadError::Reply(_)) if changed => out.inconsistent = true,
+            Err(e) => return Err(e.into()),
         }
         Ok(())
     }
