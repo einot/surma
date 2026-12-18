@@ -1656,7 +1656,9 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     neither is a send or receive error, whatever its errno: these fail the
     read. Until 2026-12-18 the implementation made any failure during a
     read whose generation changed an inconsistent read, and took a receive
-    error `ENOENT` on GETTABLE for an absent table.
+    error `ENOENT` on GETTABLE for an absent table. That an error reply's
+    errno is returned for every read request is this ADR's choice too: it
+    is what `InitError::Query` and `Fatal::Query` report.
 38. **The probe's extra record** (R4) is a copy of `sctp-reject` with
     protocol TCP: the smallest change to a record the vector already
     validates that yields `RejectTcpReset`. Its label and `rule_id` are
@@ -2336,7 +2338,9 @@ Semantics the tests rely on, beyond spec §25 and §42:
   if the two GETGEN replies differ, and `Err(QueryError { errno })`
   otherwise, except that `ENOENT` in reply to GETTABLE is an absent table.
   Every other failure, a failed GETGEN included, is `Err` whether or not
-  the generation changed (assumption 37).
+  the generation changed (assumption 37). An error reply to either GETGEN
+  gives `Err(QueryError { errno })` with that reply's errno, whatever
+  happened between the two.
 - `NetlinkKernel::read_table` records at most 64 chains, `max_sets +
   min(max_icmp_types / 2, max_rules) + 68` sets and 4 `meta_comments` (I5,
   U2). A rule counts in
@@ -2354,12 +2358,22 @@ Semantics the tests rely on, beyond spec §25 and §42:
   failed read, `Err`; `NLM_F_DUMP_INTR` (0x10) on any dump message makes
   the read inconsistent.
 - `NetlinkKernel::generation` sends GETGEN and returns `NFTA_GEN_ID`; an
-  error reply is `Err(QueryError { errno })` with its errno.
+  error reply is `Err(QueryError { errno })` with its errno. The errno of
+  an error reply to any read request is the error's absolute value, or 0
+  above 65535.
 - `NetlinkKernel::foreign_base_chains` counts the chains of one
   `UNSPEC` chain dump that have `NFTA_CHAIN_HOOK` with hook 1 or 3, whose
   family is `inet` (1), `ip` (2) or `ip6` (10), and that are not of table
   `surma` in family `inet`; a dump marked interrupted is repeated, three
-  dumps in all, and the last count is used (I6).
+  dumps in all, and the last count is used (I6). An error reply to any of
+  the dumps is `Err(QueryError { errno })` with its errno. Any other
+  failure that would fail a dump of `read_table`, such as a reply of an
+  unexpected type, is `Err`. So is a defect in any chain of a dump,
+  whatever the chain's family, table or hook number: attributes that are
+  malformed, or an `NFTA_CHAIN_HOOK` that is malformed or lacks a 4-byte
+  hook number or a 4-byte priority. Failing on every such chain, also on
+  one that would not be counted, is this ADR's choice: a reply that cannot
+  be read in full is not trusted in part.
 - `Host::new` counts addresses and failsafe prefixes before removing
   duplicates; a failsafe prefix of length 0 is `BadPrefix`;
   `Some(vec![])` is accepted and the failsafe plan's `platform_in` is

@@ -196,14 +196,18 @@ contain U+FFFD; and GETGEN again. After a failed request only the last
 GETGEN follows, and after a failed first GETGEN nothing does.
 
 A get's reply is one datagram holding one message; a dump's reply runs up
-to `NLMSG_DONE`. Every message must carry its request's sequence number.
-An `NLMSG_ERROR` with a negative error, and an `NLMSG_DONE` with one, is
-an error reply. A message of another type than the expected one, a
-truncated or empty datagram, a receive or send error and `WouldBlock` are
-failures (ADR 0002, Public API for tests). `NLM_F_DUMP_INTR` on any dump
-message makes the read inconsistent. An object of another family is
-ignored. An `inet` object is the table's if its table name is `surma`, and
-then its attributes must be well-formed.
+to an `NLMSG_DONE` or an `NLMSG_ERROR`. Every message must carry its
+request's sequence number. An `NLMSG_ERROR` with a negative error, and an
+`NLMSG_DONE` with one, is an error reply, whatever follows the error in
+its body. Any other `NLMSG_ERROR`, one too short to hold an error
+included, a message of another type than the expected one, a truncated or
+empty datagram, a receive or send error and `WouldBlock` are failures
+(ADR 0002, assumption 37 and Public API for tests). `NLM_F_DUMP_INTR` on
+any dump message makes the read inconsistent. An object of another family
+is ignored. An `inet` object is the table's if its table name is `surma`,
+and then its attributes must be well-formed. An `inet` object with a
+malformed attribute before any table name fails the read too, because it
+may be the table's.
 
 The model predicts the recorded table (§25 Reading the table; ADR 0002,
 Public API for tests): the first 64 chains, with hook, priority and
@@ -212,16 +216,29 @@ of the first four rules of `surma_meta`; and the first `max_sets +
 min(max_icmp_types / 2, max_rules) + 68` sets, with their element
 counts. The result is `Ok` with exactly that table, `inconsistent` when a
 dump was interrupted or the two GETGEN replies differ. After an error
-reply, it is `Ok` with `inconsistent` when the two GETGEN replies differ.
-After any other failure, or an error reply with equal GETGEN replies, it
-is `Err`, with the reply's errno for an error reply (assumption 42). An
-error reply `ENOENT` (2) to GETTABLE is an absent table. `generation` and
-`foreign_base_chains` are checked the same way against ADR 0002.
+reply to a request between the two GETGENs, it is `Ok` with
+`inconsistent` when the two GETGEN replies differ, and `Err` with the
+reply's errno when they are equal (assumption 42). An error reply
+`ENOENT` (2) to GETTABLE is an absent table. An error reply to either
+GETGEN is `Err` with that reply's errno, whatever happened between the
+two. After any other failure it is `Err`. `generation` and
+`foreign_base_chains` are checked the same way against ADR 0002: an error
+reply is `Err` with its errno, and any other failure is `Err`.
+
+In `foreign_base_chains`, a defect in any chain fails the count, whatever
+the chain's family, table or hook number (ADR 0002). A defect is a
+malformed attribute stream of the chain, or, in a well-formed stream, a
+hook that is malformed or lacks a 4-byte number or a 4-byte priority. The
+order of the attributes does not matter. A chain without a defect is
+counted unless one fact excludes it: a family other than `inet`, `ip` and
+`ip6`; no hook, or a hook number other than 1 and 3; or, in family
+`inet`, the table name `surma`.
 
 Assumption 41 lists the inputs whose outcome neither the spec nor ADR
-0002 gives. For them a target checks only what holds for every input: no
-crash, a result of a documented form, the request checks above, and the
-bounds of §25 and §34 on what is recorded.
+0002 gives, and says what stays checked for some of them. Beyond that, a
+target checks for them only what holds for every input: no crash, a
+result of a documented form, the request checks above, and the bounds of
+§25 and §34 on what is recorded.
 
 ### D5. Build
 
@@ -255,8 +272,9 @@ writer, from the UAPI layouts (Sources) and ADR 0002 ("Netlink encoding",
 "Read requests") written as literals in the harness. The marker seeds are
 built by the harness's own formatter of §25's grammar. Neither uses
 `surma-nft`'s encoder, so a change to the crate cannot change them. Each
-carries its expected result as a literal, which the tool checks against
-the crate before it runs the seed through its oracles. So the corpus
+carries its expected result as a literal. The tool runs the seed through
+the target function and checks the literal against what that function
+returns, which is what the crate gave it (assumption 28). So the corpus
 provably reaches an acknowledged batch, refusals and ambiguous outcomes;
 each event class, a generation, lost events and a receive error; a
 readable marker of each mode and of a later schema; and a read that
@@ -403,9 +421,10 @@ Entries of `agent/Cargo.lock` that the fuzz workspace does not use do not
 appear. Cargo removes them when it resolves, and `--locked` refuses a lock
 file that would change, so requiring them would fail as soon as the agent
 workspace has a crate the targets do not depend on, such as the socket
-layer `surma-nlsock` and `rustix` with its dependencies. The check is textual and fetches nothing. Cargo verifies each
-crate against its checksum when it downloads it, and cargo-deny checks
-advisories, licenses, duplicate versions and sources (D7).
+layer `surma-nlsock` and `rustix` with its dependencies. The check is
+textual and fetches nothing. Cargo verifies each crate against its
+checksum when it downloads it, and cargo-deny checks advisories,
+licenses, duplicate versions and sources (D7).
 
 CI also runs the program against six altered copies of the file and fails
 unless it refuses each with exit status 1 and the message of the rule that
@@ -739,15 +758,28 @@ earlier ADR, except where an item names a decision of the user.
     first run. Each is half of the target's `INITED` figure in a local
     replay on aarch64-apple-darwin, rounded down to a multiple of ten. It
     is half, not 80%, because that figure comes from another architecture.
+    A provisional floor is never merged: while one is left, the `Fuzz`
+    step runs every target with every check and then fails, naming the
+    targets. The first run is therefore red by design, and its log has the
+    figures.
     A later commit of the same pull request sets each floor to 80% of the
-    figure from that pull request's first CI run, rounded down to a
-    multiple of ten, and records the
-    figures here. A provisional floor is never merged.
+    target's figure, rounded down to a multiple of ten. The figure comes
+    from the CI run of the last commit that changes what it depends on:
+    `agent/`, `testdata/`, or the fuzzing job other than its floors. The
+    commit that sets the floors changes only the four numbers, the
+    provisional marks with their check, and the record here: the measured
+    commit and, for each target, the local and the CI figure. A final
+    floor below its provisional value needs the user's approval, given in
+    that pull request; with provisional values of half the local figure,
+    that should be rare. If a later commit of the pull request changes any
+    of those inputs, the figures are taken again from its run, and the
+    floors and the record follow, under the rule below.
     This procedure covers only these four targets in that pull request and
     is no precedent. The user was asked whether it should be general and
     gave no specific answer, so the session chose the narrow form.
     The pull request that introduces the floors may raise any of them to
-    80% of the figure from its own first CI run; lowering one there needs
+    80% of the figure from its own CI run, chosen as above (until
+    2026-12-18: its first CI run); lowering one there needs
     the user's approval, given in that pull request. After that, a floor
     is raised or lowered only as `docs/development.md` (Fuzzing the Rust
     agent, Coverage floors) says: after finding out why the figure
@@ -756,6 +788,18 @@ earlier ADR, except where an item names a decision of the user.
     reason in its description (the user's decision of 2026-12-17). The
     floors in force are those in the `Fuzz` step. They are taken from the
     CI runner because the job compares them with the runner's figures.
+    A floor does not show that a target still calls the crate. The session
+    cut the call out of two targets and replayed the seeds on
+    aarch64-apple-darwin (2026-12-18). `nft_acks`, whose model still ran,
+    fell from 133 to 99; `nft_marker`, whose model was cut too, fell from
+    196 to 19. Floors of 80% would be 100 and 150, so `nft_acks` would
+    have been noticed by a margin of one. The corpus tool therefore checks
+    each nftables seed's expected result against the value the target
+    function returns, which is what the crate gave it (D6). That does not
+    depend on the architecture. A tighter floor for `nft_acks` would, and
+    would leave less room for differences between runners. The remaining
+    risk is accepted: a target that returns its model's result as the
+    crate's, or does not compare the two, is left to review.
 29. The variables and files refused in D7 are:
     - those that libfuzzer-sys 0.4.13's sources read (`RUST_LIBFUZZER_DEBUG_PATH`;
       `CUSTOM_LIBFUZZER_PATH` and `CUSTOM_LIBFUZZER_STD_CXX` in `build.rs`);
@@ -1078,17 +1122,37 @@ earlier ADR, except where an item names a decision of the user.
     datagram of exactly one message. Neither the spec nor ADR 0002 writes
     these rules out.
 41. Inputs with no outcome in the spec or ADR 0002 are checked only as D4
-    says for them:
-    - an attribute that a decoder consults, appearing twice in one stream
-      (the kernel never sends one);
-    - in a read, bytes after the message that ends a dump, in the same
-      datagram;
+    and this list say for them:
+    - an attribute that the outcome depends on, appearing twice in one
+      stream (the kernel never sends one);
+    - in `foreign_base_chains`, a chain whose hook, hook number or
+      priority, or in family `inet` table name, appears twice. It stays
+      checked in two cases. It fails the count if its attribute stream is
+      malformed, or if its only hook is malformed, lacks a number or a
+      priority, or holds a single one that is not 4 bytes long. It is not
+      counted if another fact excludes it (D4) and no copy of the hook,
+      its number or its priority is defective;
+    - in `nft_events`, a message with such a duplicate leaves open only
+      what it could set. `NFTA_GEN_ID` twice: `generation` may stay as it
+      was or take any of the message's 4-byte values, and `overrun` may be
+      set; if none of the values has 4 bytes, the message is lost events.
+      The table name twice: `overrun` may be set; `surma_touched` may be
+      set if the family is `inet` and one of the names is `surma`; and
+      `foreign_chains_touched` may be set if the message type sets it and
+      the family is not `inet` or one of the names is not `surma`. Every
+      other field stays checked. A flag that another message sets must be
+      set, and a later `NEWGEN` with one 4-byte `NFTA_GEN_ID` fixes
+      `generation` again;
+    - in `read_table`, an `inet` object with a malformed attribute after a
+      table name other than `surma`;
+    - in a read, bytes after the `NLMSG_DONE` or `NLMSG_ERROR` that ends a
+      dump, in the same datagram;
     - an `NLMSG_DONE` with a body under 4 bytes or a positive error;
-    - an `NLMSG_ERROR` in a read with a body under 20 bytes;
     - a name of 256 bytes or more (§25 does not bound names, and
       `NFT_NAME_MAXLEN` is 256 with the NUL);
-    - two recorded chains with the same name, or two sets with the same
-      name that both get an element dump;
+    - the `rules` of recorded chains that share a name, if a rule names
+      that name; the rest of the table stays checked;
+    - two sets with the same name that both get an element dump;
     - an element of `NFTA_SET_ELEM_LIST_ELEMENTS` whose type is not
       `NFTA_LIST_ELEM` (1);
     - the errno of a failed read that is not an error reply;
@@ -1099,9 +1163,10 @@ earlier ADR, except where an item names a decision of the user.
     kernel answers only for them.
 42. Error replies and other failures (D4) follow spec §25 and ADR 0002
     (Public API for tests; assumption 37). Only an error reply, an
-    `NLMSG_ERROR` or `NLMSG_DONE` with a negative error, during a read
-    whose two GETGEN replies differ makes the read inconsistent. Every
-    other failure fails the read, whatever the generation. An
+    `NLMSG_ERROR` or `NLMSG_DONE` with a negative error, to a request
+    between the two GETGENs of a read whose two GETGEN replies differ
+    makes the read inconsistent. An error reply to a GETGEN, and every
+    other failure, fails the read, whatever the generation. An
     `NLMSG_ERROR` with error 0 in reply to a read request is such a
     failure. An error reply's errno is its absolute value, or 0 above
     65535, as for a batch. At 713c96d `surma-nft` disagreed in two
