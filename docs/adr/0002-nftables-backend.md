@@ -2369,11 +2369,14 @@ Semantics the tests rely on, beyond spec §25 and §42:
   the dumps is `Err(QueryError { errno })` with its errno. Any other
   failure that would fail a dump of `read_table`, such as a reply of an
   unexpected type, is `Err`. So is a defect in any chain of a dump,
-  whatever the chain's family, table or hook number: attributes that are
-  malformed, or an `NFTA_CHAIN_HOOK` that is malformed or lacks a 4-byte
-  hook number or a 4-byte priority. Failing on every such chain, also on
-  one that would not be counted, is this ADR's choice: a reply that cannot
-  be read in full is not trusted in part.
+  whatever the chain's family, table or hook number: a malformed attribute
+  stream; or, in a chain with one `NFTA_CHAIN_HOOK`, a hook that is
+  malformed, lacks a hook number or a priority, or holds a single one that
+  is not 4 bytes long. Failing on every such chain, also on one that would
+  not be counted, is this ADR's choice: a reply that cannot be read in
+  full is not trusted in part. Whether a defect in one copy of a hook,
+  hook number or priority that appears twice fails the count is left open
+  (ADR 0003, assumption 41).
 - `Host::new` counts addresses and failsafe prefixes before removing
   duplicates; a failsafe prefix of length 0 is `BadPrefix`;
   `Some(vec![])` is accepted and the failsafe plan's `platform_in` is
