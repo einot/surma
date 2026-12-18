@@ -1,5 +1,6 @@
-//! Seeds of the `nft_*` targets, and what each must make the crate return.
-//! The seeds are built with the harness's own netlink writer
+//! Seeds of the `nft_*` targets, and what each must make the crate return,
+//! which the corpus tool checks against the value the target function
+//! returns. The seeds are built with the harness's own netlink writer
 //! (`netlink.rs`), never with surma-nft (docs/linux-agent-security-spec.md
 //! §25, §27, §42; ADR 0002).
 
@@ -13,9 +14,9 @@ use crate::hex::to_hex;
 use crate::netlink as nl;
 use crate::nft_read::CallResult;
 use crate::seeds::Seed;
-use crate::{nft_acks, nft_events, nft_marker, nft_read};
 
-/// What the crate returned on a seed, as `nft_observe` runs it.
+/// What the crate returned on an input, as the target function gives it
+/// back after its oracle compared it with the model.
 #[derive(Debug)]
 pub enum NftObserved {
     Acks(Result<(), ApplyFailure>),
@@ -163,21 +164,6 @@ impl NftExpected {
             _ => differs(name, "the crate ran another kind of target".to_string()),
         }
     }
-}
-
-/// Runs the crate on `data` exactly as the named target does, with no
-/// oracle. `None` if the target is not an `nft_*` target.
-pub fn nft_observe(target: &str, data: &[u8]) -> Option<NftObserved> {
-    Some(match target {
-        "nft_acks" => NftObserved::Acks(nft_acks::observe(data)),
-        "nft_events" => {
-            let (direct, drained) = nft_events::observe(data);
-            NftObserved::Events { direct, drained }
-        }
-        "nft_marker" => NftObserved::Marker(nft_marker::observe(data)),
-        "nft_read" => NftObserved::Read(nft_read::observe(data)),
-        _ => return None,
-    })
 }
 
 fn nft_seed(name: &str, bytes: Vec<u8>, expected: NftExpected) -> Seed {
@@ -533,7 +519,7 @@ pub(crate) fn marker() -> Vec<Seed> {
     let mut seeds = Vec::new();
 
     let want = enforce(42, 1);
-    seeds.push(marker_case("current", current.clone().into_bytes(), want));
+    seeds.push(marker_case("current", current.into_bytes(), want));
     let text = format!("surma1 g=7 s=1 m=a f=1 d={}", "ff".repeat(32));
     let want = Some(marker_value(7, 1, Mode::Audit, true, [0xff; 32]));
     seeds.push(marker_case("audit-failsafe", text.into_bytes(), want));
@@ -557,9 +543,14 @@ pub(crate) fn marker() -> Vec<Seed> {
     seeds.push(marker_case("uppercase-hex", text.into_bytes(), None));
     let text = format!("{longest} x");
     seeds.push(marker_case("too-long", text.into_bytes(), None));
-    let mut text = current.into_bytes();
-    text.push(0x7f);
-    seeds.push(marker_case("nonprintable", text, None));
+    // A schema-2 marker with ` x` appended is readable (the printable twin);
+    // with the byte 0x7f after it, only the printable rule makes it unreadable.
+    let text = format!("surma1 g=42 s=2 m=e f=0 d={h} x");
+    let want = enforce(42, 2);
+    let mut bytes = text.into_bytes();
+    seeds.push(marker_case("printable-twin", bytes.clone(), want));
+    bytes.push(0x7f);
+    seeds.push(marker_case("nonprintable", bytes, None));
     let text = format!("surma1 g=42 s=0 m=e f=0 d={h}");
     seeds.push(marker_case("schema-zero", text.into_bytes(), None));
     let text = format!("surma1 g=18446744073709551616 s=1 m=e f=0 d={h}");
@@ -585,6 +576,8 @@ enum Script {
     StampedTruncated(Vec<u8>),
     RecvErr(u16),
     SendErr(u16),
+    /// A receive that times out.
+    WouldBlock,
 }
 
 fn read_input(op: u8, script: &[Script]) -> Vec<u8> {
@@ -596,6 +589,7 @@ fn read_input(op: u8, script: &[Script]) -> Vec<u8> {
             Script::StampedTruncated(d) => push_datagram(&mut b, 2, d),
             Script::RecvErr(e) => push_errno(&mut b, 4, *e),
             Script::SendErr(e) => push_errno(&mut b, 6, *e),
+            Script::WouldBlock => b.push(5),
         }
     }
     b
@@ -891,6 +885,29 @@ fn foreign_dump(n: usize, interrupted: bool) -> Vec<Script> {
     vec![Script::Stamped(chains.concat()), Script::Stamped(done())]
 }
 
+/// A chain of `table` whose hook has a number and no priority.
+fn chain_without_priority(family: u8, table: &str) -> Vec<u8> {
+    let hook = nl::nested(nl::CHAIN_HOOK, &[nl::be32_attr(nl::HOOK_NUM, 1)]);
+    let attributes = [
+        table_attr(table.as_bytes()),
+        nl::str_attr(nl::CHAIN_NAME, b"c"),
+        hook,
+    ];
+    nl::nf_msg(nl::NEWCHAIN, nl::MULTI, family, &attributes)
+}
+
+/// A chain of `table inet surma` whose hook is malformed (an attribute of
+/// length 3) and comes before the table name.
+fn chain_with_bad_hook_first() -> Vec<u8> {
+    let short_attribute = [3u16.to_ne_bytes(), 1u16.to_ne_bytes()].concat();
+    let attributes = [
+        nl::str_attr(nl::CHAIN_NAME, b"c"),
+        nl::nested(nl::CHAIN_HOOK, &[short_attribute]),
+        table_attr(nl::SURMA),
+    ];
+    nl::nf_msg(nl::NEWCHAIN, nl::MULTI, nl::FAMILY_INET, &attributes)
+}
+
 /// A chain of another table or family, in a foreign dump.
 fn foreign_chain_of(family: u8, table: &str, hook: Option<HookSpec>) -> Vec<u8> {
     chain_msg(family, table, "c", hook, nl::MULTI)
@@ -993,12 +1010,26 @@ pub(crate) fn read() -> Vec<Seed> {
     let raw = vec![Script::Raw(plain_chain("input"))];
     let script = [head(), raw, gen_reply(42)].concat();
     seeds.push(read_case("seq-mismatch", 0, script, fails(None)));
-    seeds.push(read_case("timeout", 0, head(), fails(None)));
+    // The receive of the chain dump's first reply times out (`WouldBlock`).
+    // The last GETGEN is answered, so only that request can fail the read.
+    let script = [head(), vec![Script::WouldBlock], gen_reply(42)].concat();
+    seeds.push(read_case("timeout", 0, script, fails(None)));
     let want = vec![CallExpected::Generation(Ok(0x0102_0304))];
     seeds.push(read_case("generation-op", 1, gen_reply(0x0102_0304), want));
     let script = vec![Script::Stamped(error_reply(-1))];
     let want = vec![CallExpected::Generation(Err(Some(1)))];
     seeds.push(read_case("generation-error", 1, script, want));
+
+    // An error reply to either GETGEN of a read is `Err` with its errno,
+    // whatever happened between the two (spec §25, ADR 0002).
+    let script = vec![Script::Stamped(error_reply(-13))];
+    let want = fails(Some(13));
+    seeds.push(read_case("first-generation-error", 0, script, want));
+    let mut script = t_script(false, 42);
+    script.pop();
+    script.push(Script::Stamped(error_reply(-11)));
+    let want = fails(Some(11));
+    seeds.push(read_case("last-generation-error", 0, script, want));
 
     // foreign_base_chains.
     let inet = nl::FAMILY_INET;
@@ -1028,12 +1059,39 @@ pub(crate) fn read() -> Vec<Seed> {
     let want = vec![CallExpected::Foreign(Ok(1))];
     seeds.push(read_case("foreign-three-interrupted", 2, script, want));
 
+    // An error reply to a dump is `Err` with its errno.
+    let script = vec![Script::Stamped(error_reply(-22))];
+    let want = vec![CallExpected::Foreign(Err(Some(22)))];
+    seeds.push(read_case("foreign-error-reply", 2, script, want));
+    let script = vec![Script::Stamped(done_with(-5))];
+    let want = vec![CallExpected::Foreign(Err(Some(5)))];
+    seeds.push(read_case("foreign-done-error", 2, script, want));
+    // A defect in any chain fails the count, whatever its family or table:
+    // a hook without a priority in an `arp` chain, and a malformed hook that
+    // comes before the table name `surma`.
+    let dump = chain_without_priority(nl::FAMILY_ARP, "filter");
+    let script = vec![Script::Stamped(dump), Script::Stamped(done())];
+    let want = vec![CallExpected::Foreign(Err(None))];
+    seeds.push(read_case("foreign-arp-no-priority", 2, script, want));
+    let dump = chain_with_bad_hook_first();
+    let script = vec![Script::Stamped(dump), Script::Stamped(done())];
+    let want = vec![CallExpected::Foreign(Err(None))];
+    seeds.push(read_case("foreign-surma-bad-hook", 2, script, want));
+
     let script = [absent_script(), t_script(false, 42)].concat();
     let want = vec![
         CallExpected::Table(TableExpected::Exact(Observed::new())),
         CallExpected::Table(TableExpected::Exact(t_observed(false))),
     ];
     seeds.push(read_case("twice", 3, script, want));
+    // The other way round: a read of an absent table clears what the read
+    // before it recorded.
+    let script = [t_script(false, 42), absent_script()].concat();
+    let want = vec![
+        CallExpected::Table(TableExpected::Exact(t_observed(false))),
+        CallExpected::Table(TableExpected::Exact(Observed::new())),
+    ];
+    seeds.push(read_case("twice-full-first", 3, script, want));
 
     // The caps.
     let names: Vec<String> = (0..66).map(|i| format!("c{i:02}")).collect();
@@ -1089,9 +1147,9 @@ pub(crate) fn read() -> Vec<Seed> {
     let want = exact(table_obs(chains, Vec::new(), comments, false));
     seeds.push(read_case("comment-forms", 0, meta_script(rules), want));
 
-    // Failures. The next two fail against the current crate by design: a
-    // failed read while the generation changed is an error, and a receive
-    // error of ENOENT is not an absent table.
+    // Failures. The next two failed on the crate before its fix (ADR 0003,
+    // assumption 42): a failed read while the generation changed is an error,
+    // and a receive error of ENOENT is not an absent table.
     let script = [
         head(),
         t_chains(false),

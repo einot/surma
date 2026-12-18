@@ -44,7 +44,7 @@ pub use nft_acks::nft_acks;
 pub use nft_events::nft_events;
 pub use nft_marker::nft_marker;
 pub use nft_read::{CallResult, nft_read};
-pub use nft_seeds::{CallExpected, NftExpected, NftObserved, TableExpected, nft_observe};
+pub use nft_seeds::{CallExpected, NftExpected, NftObserved, TableExpected};
 
 /// Each fuzz target and its `-max_len`.
 pub const TARGETS: [(&str, usize); 9] = [
@@ -59,22 +59,45 @@ pub const TARGETS: [(&str, usize); 9] = [
     ("nft_read", 8192),
 ];
 
-/// Runs the harness function of the named target. Returns false if there is
-/// no such target.
-pub fn run_target(name: &str, data: &[u8]) -> bool {
-    match name {
-        "ruleset_decode" => ruleset_decode(data),
-        "ruleset_verify" => ruleset_verify(data),
-        "ruleset_validator" => ruleset_validator(data),
-        "ipc_frame" => ipc_frame(data),
-        "ipc_session" => ipc_session(data),
-        "nft_acks" => nft_acks(data),
-        "nft_events" => nft_events(data),
-        "nft_marker" => nft_marker(data),
-        "nft_read" => nft_read(data),
-        _ => return false,
-    }
-    true
+/// What a harness function gave back, after its oracles held.
+pub enum Ran {
+    /// A target whose seeds are checked by other means: nothing is returned.
+    Other,
+    /// An `nft_*` target: what the crate returned, the value its oracle
+    /// compared with the model.
+    Nft(NftObserved),
+}
+
+/// Runs the harness function of the named target. Returns `None` if there
+/// is no such target.
+pub fn run_target(name: &str, data: &[u8]) -> Option<Ran> {
+    Some(match name {
+        "ruleset_decode" => {
+            ruleset_decode(data);
+            Ran::Other
+        }
+        "ruleset_verify" => {
+            ruleset_verify(data);
+            Ran::Other
+        }
+        "ruleset_validator" => {
+            ruleset_validator(data);
+            Ran::Other
+        }
+        "ipc_frame" => {
+            ipc_frame(data);
+            Ran::Other
+        }
+        "ipc_session" => {
+            ipc_session(data);
+            Ran::Other
+        }
+        "nft_acks" => Ran::Nft(nft_acks(data)),
+        "nft_events" => Ran::Nft(nft_events(data)),
+        "nft_marker" => Ran::Nft(nft_marker(data)),
+        "nft_read" => Ran::Nft(nft_read(data)),
+        _ => return None,
+    })
 }
 
 /// Checks `vectors.txt` against the crate's `decode` and `verify`, with the

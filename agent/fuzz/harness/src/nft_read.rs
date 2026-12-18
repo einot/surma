@@ -23,6 +23,7 @@ use surma_nft::{
 use crate::hex::to_hex;
 use crate::netlink as nl;
 use crate::nft_events::Forbidden;
+use crate::nft_seeds::NftObserved;
 use crate::spec::check_tables;
 
 /// The limits of the kernel under test.
@@ -273,11 +274,6 @@ fn execute(data: &[u8]) -> Run {
     }
 }
 
-/// What the crate returns, for the seed check.
-pub(crate) fn observe(data: &[u8]) -> Vec<CallResult> {
-    execute(data).results
-}
-
 /// What the model says a call returns.
 enum Expect<T> {
     Reads(T),
@@ -311,6 +307,16 @@ type Res<T> = Result<T, Stop>;
 /// The call has an unspecified point; its order and result are not checked.
 struct Unspecified;
 
+/// What an `NLMSG_ERROR` in reply to a read request is, by its body: an
+/// error reply if it has a readable (4-byte) negative error, whatever its
+/// length; any other is a failure.
+fn error_stop(body: &[u8]) -> Stop {
+    match nl::ne_i32(body, 0) {
+        Some(error) if error < 0 => Stop::ErrReply(nl::errno(error)),
+        _ => Stop::Failure,
+    }
+}
+
 /// A request that was sent.
 struct Req<'a> {
     msg: u16,
@@ -339,6 +345,40 @@ struct TableModel {
     /// The chain named by each rule, in kernel order.
     rule_chains: Vec<Vec<u8>>,
     interrupted: bool,
+}
+
+/// What the model says `read_table` does, and the chains whose `rules` it
+/// does not settle.
+struct TableVerdict {
+    want: Expect<Observed>,
+    /// Indices into the recorded chains, to leave out of the comparison of
+    /// `rules`.
+    loose: Vec<usize>,
+}
+
+impl TableVerdict {
+    fn of(want: Expect<Observed>) -> TableVerdict {
+        TableVerdict {
+            want,
+            loose: Vec::new(),
+        }
+    }
+}
+
+/// The recorded chains whose `rules` are not settled: those that share a name
+/// with another recorded chain, when a rule names that name. If no rule names
+/// it, their `rules` are 0 and stay compared.
+fn loose_chains(chains: &[ObservedChain], rule_chains: &[Vec<u8>]) -> Vec<usize> {
+    let mut loose = Vec::new();
+    for (i, c) in chains.iter().enumerate() {
+        let name = c.name.as_bytes();
+        let shared = chains.iter().filter(|d| d.name.as_bytes() == name).count() > 1;
+        let named = rule_chains.iter().any(|r| r.as_slice() == name);
+        if shared && named {
+            loose.push(i);
+        }
+    }
+    loose
 }
 
 /// Whether the attributes of a request are those of a set element dump: the
@@ -499,15 +539,7 @@ impl<'a> Walk<'a, '_> {
             return Err(Stop::Failure);
         }
         if m.ty == nl::ERROR {
-            let negative = nl::ne_i32(m.body, 0).filter(|e| *e < 0);
-            if let Some(error) = negative {
-                return Err(Stop::ErrReply(nl::errno(error)));
-            }
-            return Err(if m.body.len() < 20 {
-                Stop::Unspec
-            } else {
-                Stop::Failure
-            });
+            return Err(error_stop(m.body));
         }
         if m.ty != nl::nft(expected) {
             return Err(Stop::Failure);
@@ -569,21 +601,16 @@ impl<'a> Walk<'a, '_> {
                 }
                 match m.ty {
                     nl::ERROR => {
-                        let error = nl::ne_i32(m.body, 0);
-                        let Some(error) = error.filter(|_| m.body.len() >= 20) else {
+                        if !tail.is_empty() {
                             return Err(Stop::Unspec);
-                        };
-                        return Err(if error < 0 {
-                            Stop::ErrReply(nl::errno(error))
-                        } else {
-                            Stop::Failure
-                        });
+                        }
+                        return Err(error_stop(m.body));
                     }
                     nl::DONE => {
                         let Some(error) = nl::ne_i32(m.body, 0) else {
                             return Err(Stop::Unspec);
                         };
-                        if error > 0 || (error == 0 && !tail.is_empty()) {
+                        if error > 0 || !tail.is_empty() {
                             return Err(Stop::Unspec);
                         }
                         if error < 0 {
@@ -617,7 +644,7 @@ impl<'a> Walk<'a, '_> {
         self.dump(sent.req.seq, expected, visit)
     }
 
-    fn walk_table(&mut self) -> Option<Expect<Observed>> {
+    fn walk_table(&mut self) -> Option<TableVerdict> {
         match self.table_inner() {
             Ok(v) => Some(v),
             Err(Unspecified) => {
@@ -629,7 +656,7 @@ impl<'a> Walk<'a, '_> {
 
     /// `read_table`: GETGEN, GETTABLE, the three dumps and the element dumps,
     /// and GETGEN again.
-    fn table_inner(&mut self) -> Result<Expect<Observed>, Unspecified> {
+    fn table_inner(&mut self) -> Result<TableVerdict, Unspecified> {
         let first = self.send();
         if first.req.msg != nl::GETGEN {
             self.fail("the first request of read_table is not GETGEN");
@@ -637,9 +664,13 @@ impl<'a> Walk<'a, '_> {
         let g1 = match self.generation_after(&first) {
             Ok(g) => g,
             Err(Stop::Unspec) => return Err(Unspecified),
-            Err(_) => {
+            Err(Stop::ErrReply(e)) => {
                 self.end();
-                return Ok(Expect::Fails);
+                return Ok(TableVerdict::of(Expect::FailsWith(e)));
+            }
+            Err(Stop::Failure) => {
+                self.end();
+                return Ok(TableVerdict::of(Expect::Fails));
             }
         };
         let second = self.send();
@@ -672,20 +703,24 @@ impl<'a> Walk<'a, '_> {
             self.fail("the last request of read_table is not GETGEN");
         }
         let g2 = match self.generation_after(&last) {
-            Ok(g) => Some(g),
+            Ok(g) => g,
             Err(Stop::Unspec) => return Err(Unspecified),
-            Err(_) => None,
+            Err(Stop::ErrReply(e)) => {
+                self.end();
+                return Ok(TableVerdict::of(Expect::FailsWith(e)));
+            }
+            Err(Stop::Failure) => {
+                self.end();
+                return Ok(TableVerdict::of(Expect::Fails));
+            }
         };
         self.end();
-        let Some(g2) = g2 else {
-            return Ok(Expect::Fails);
-        };
         let changed = g2 != g1;
         Ok(match outcome {
             Outcome::Absent => {
                 let mut o = Observed::new();
                 o.inconsistent = changed;
-                Expect::Reads(o)
+                TableVerdict::of(Expect::Reads(o))
             }
             Outcome::Done => {
                 for name in &model.rule_chains {
@@ -698,12 +733,16 @@ impl<'a> Walk<'a, '_> {
                         c.rules = c.rules.saturating_add(1);
                     }
                 }
+                let loose = loose_chains(&model.obs.chains, &model.rule_chains);
                 model.obs.inconsistent = model.interrupted || changed;
-                Expect::Reads(model.obs)
+                TableVerdict {
+                    want: Expect::Reads(model.obs),
+                    loose,
+                }
             }
-            Outcome::Reply(_) if changed => Expect::Inconsistent,
-            Outcome::Reply(e) => Expect::FailsWith(e),
-            Outcome::Failure => Expect::Fails,
+            Outcome::Reply(_) if changed => TableVerdict::of(Expect::Inconsistent),
+            Outcome::Reply(e) => TableVerdict::of(Expect::FailsWith(e)),
+            Outcome::Failure => TableVerdict::of(Expect::Fails),
         })
     }
 
@@ -798,8 +837,9 @@ impl<'a> Walk<'a, '_> {
     }
 
     /// `foreign_base_chains`: up to three dumps of the chains of all
-    /// families. `None` if unspecified; `Some(None)` if it fails.
-    fn walk_foreign(&mut self) -> Option<Option<u16>> {
+    /// families. `None` if unspecified. An error reply to a dump fails the
+    /// count with its errno, any other failure fails it.
+    fn walk_foreign(&mut self) -> Option<Expect<u16>> {
         let mut sent_count = 0u8;
         loop {
             let sent = self.send();
@@ -809,21 +849,18 @@ impl<'a> Walk<'a, '_> {
             }
             let mut count = 0u16;
             let mut visit = |f: u8, s: &[u8]| visit_foreign(&mut count, f, s);
-            match self.run_dump(&sent, nl::NEWCHAIN, &mut visit) {
-                Ok(true) if sent_count < 3 => {}
-                Ok(_) => {
-                    self.end();
-                    return Some(Some(count));
-                }
+            let verdict = match self.run_dump(&sent, nl::NEWCHAIN, &mut visit) {
+                Ok(true) if sent_count < 3 => continue,
+                Ok(_) => Expect::Reads(count),
                 Err(Stop::Unspec) => {
                     self.scan_rest();
                     return None;
                 }
-                Err(_) => {
-                    self.end();
-                    return Some(None);
-                }
-            }
+                Err(Stop::ErrReply(e)) => Expect::FailsWith(e),
+                Err(Stop::Failure) => Expect::Fails,
+            };
+            self.end();
+            return Some(verdict);
         }
     }
 }
@@ -837,12 +874,23 @@ enum Outcome {
 }
 
 /// The attributes of an object of `table inet surma`; `None` if it is another
-/// table's. Family first, then the attributes, then the table name.
+/// table's. Family first, then the attributes, then the table name. A
+/// malformed stream of an `inet` object fails the read if no table name or
+/// only `surma` comes before the defect, because the object may be the
+/// table's; if another name comes before it, the outcome is unspecified.
 fn table_object(family: u8, stream: &[u8]) -> Res<Option<nl::Attrs<'_>>> {
     if family != nl::FAMILY_INET {
         return Ok(None);
     }
-    let attrs = nl::attrs(stream).ok_or(Stop::Failure)?;
+    let (attrs, defect) = nl::attrs_prefix(stream);
+    if defect {
+        let names = nl::values(&attrs, nl::TABLE_NAME);
+        return Err(if names.iter().all(|n| nl::string(n) == nl::SURMA) {
+            Stop::Failure
+        } else {
+            Stop::Unspec
+        });
+    }
     if nl::count(&attrs, nl::TABLE_NAME) > 1 {
         return Err(Stop::Unspec);
     }
@@ -1005,22 +1053,98 @@ fn is_foreign_base_chain(family: u8, hook: Option<u32>, table: Option<&[u8]>) ->
     on_our_hooks && family_ok && !ours
 }
 
-/// Counts the base chains of other tables on the helper's hooks. Every
-/// chain of any family has its HOOK parsed.
+/// The numbers and the priorities of one HOOK attribute.
+struct HookParts<'a> {
+    numbers: Vec<&'a [u8]>,
+    priorities: Vec<&'a [u8]>,
+}
+
+/// The parts of a HOOK attribute; `None` if its stream is malformed.
+fn hook_parts(hook: &[u8]) -> Option<HookParts<'_>> {
+    let nested = nl::attrs(hook)?;
+    Some(HookParts {
+        numbers: nl::values(&nested, nl::HOOK_NUM),
+        priorities: nl::values(&nested, nl::HOOK_PRIORITY),
+    })
+}
+
+/// A lone value that is not 4 bytes long.
+fn lone_bad(values: &[&[u8]]) -> bool {
+    matches!(values, [v] if nl::be32(v).is_none())
+}
+
+/// Two or more values, one of which is not 4 bytes long.
+fn copy_bad(values: &[&[u8]]) -> bool {
+    values.len() >= 2 && values.iter().any(|v| nl::be32(v).is_none())
+}
+
+/// A HOOK is defective if its stream is malformed, if the number or the
+/// priority is missing, or if one that appears once is not 4 bytes long.
+fn defective(hook: Option<&HookParts<'_>>) -> bool {
+    let Some(parts) = hook else {
+        return true;
+    };
+    parts.numbers.is_empty()
+        || parts.priorities.is_empty()
+        || lone_bad(&parts.numbers)
+        || lone_bad(&parts.priorities)
+}
+
+/// A HOOK whose number or priority appears twice, with a copy that is not 4
+/// bytes long.
+fn bad_copy(hook: Option<&HookParts<'_>>) -> bool {
+    hook.is_some_and(|p| copy_bad(&p.numbers) || copy_bad(&p.priorities))
+}
+
+/// Counts the base chains of other tables on the helper's hooks, by the
+/// first step that applies (ADR 0003, D4 and assumption 41). Every step
+/// looks at the whole stream, so the order of the attributes never matters.
 fn visit_foreign(count: &mut u16, family: u8, stream: &[u8]) -> Res<()> {
+    // 1. A malformed stream fails the count.
     let attrs = nl::attrs(stream).ok_or(Stop::Failure)?;
-    let hook = match only(&attrs, nl::CHAIN_HOOK)? {
-        None => None,
-        Some(h) => Some(hook_of(h)?.0),
-    };
-    let table = if family == nl::FAMILY_INET {
-        only(&attrs, nl::TABLE_NAME)?
-    } else {
-        nl::first(&attrs, nl::TABLE_NAME)
-    };
-    if is_foreign_base_chain(family, hook, table) {
-        *count = count.saturating_add(1);
+    let hooks: Vec<Option<HookParts<'_>>> = nl::values(&attrs, nl::CHAIN_HOOK)
+        .into_iter()
+        .map(hook_parts)
+        .collect();
+    // 2. So does a lone HOOK that is defective.
+    if hooks.len() == 1 && hooks.iter().any(|h| defective(h.as_ref())) {
+        return Err(Stop::Failure);
     }
+    // 3. Several HOOKs of which one is defective, or a copy of a number or a
+    // priority that is not 4 bytes long, is unspecified.
+    let several_defective = hooks.len() >= 2 && hooks.iter().any(|h| defective(h.as_ref()));
+    if several_defective || hooks.iter().any(|h| bad_copy(h.as_ref())) {
+        return Err(Stop::Unspec);
+    }
+    // 4. A chain that the facts it surely has exclude is not counted. A
+    // hook number that is not sure is taken to be on the helper's hooks, and
+    // a table name that is not sure to be a single one is taken to be absent.
+    let names = nl::values(&attrs, nl::TABLE_NAME);
+    let number = match hooks.as_slice() {
+        [] => None,
+        [Some(p)] if p.numbers.len() == 1 => p.numbers.first().copied().and_then(nl::be32),
+        _ => Some(1),
+    };
+    let table = match names.as_slice() {
+        [name] if family == nl::FAMILY_INET => Some(*name),
+        _ => None,
+    };
+    if !is_foreign_base_chain(family, number, table) {
+        return Ok(());
+    }
+    // 5. A HOOK, a number, a priority or (in family inet) a table name that
+    // appears twice is unspecified.
+    let twice = hooks.len() >= 2
+        || hooks
+            .iter()
+            .flatten()
+            .any(|p| p.numbers.len() >= 2 || p.priorities.len() >= 2)
+        || (family == nl::FAMILY_INET && names.len() >= 2);
+    if twice {
+        return Err(Stop::Unspec);
+    }
+    // 6. Otherwise it is counted.
+    *count = count.saturating_add(1);
     Ok(())
 }
 
@@ -1126,6 +1250,16 @@ fn check_caps(data: &[u8], o: &Observed) {
     );
 }
 
+/// Takes the `rules` of the chains at the indices `loose` from `got`, so that
+/// they are not compared with the model's.
+fn mask_rules(want: &mut Observed, got: &Observed, loose: &[usize]) {
+    for &i in loose {
+        if let (Some(w), Some(g)) = (want.chains.get_mut(i), got.chains.get(i)) {
+            w.rules = g.rules;
+        }
+    }
+}
+
 fn verify(data: &[u8], run: &Run) {
     for o in &run.snapshots {
         check_caps(data, o);
@@ -1142,7 +1276,11 @@ fn verify(data: &[u8], run: &Run) {
         };
         match result {
             CallResult::Table(got) => {
-                if let Some(want) = w.walk_table() {
+                if let Some(TableVerdict { mut want, loose }) = w.walk_table() {
+                    // The `rules` of chains that share a name are not compared.
+                    if let (Expect::Reads(table), Ok(read)) = (&mut want, got) {
+                        mask_rules(table, read, &loose);
+                    }
                     check(data, "read_table", want, got, observed_diff, |o| {
                         o.inconsistent
                     });
@@ -1155,10 +1293,6 @@ fn verify(data: &[u8], run: &Run) {
             }
             CallResult::Foreign(got) => {
                 if let Some(want) = w.walk_foreign() {
-                    let want = match want {
-                        Some(n) => Expect::Reads(n),
-                        None => Expect::Fails,
-                    };
                     check(data, "foreign_base_chains", want, got, number_diff, |_| {
                         false
                     });
@@ -1169,9 +1303,11 @@ fn verify(data: &[u8], run: &Run) {
 }
 
 /// `nft_read`: `read_table`, `generation` or `foreign_base_chains` over a
-/// fake command socket, against the model of the transcript.
-pub fn nft_read(data: &[u8]) {
+/// fake command socket, against the model of the transcript. Returns the
+/// calls' results, for the corpus tool's check of a seed.
+pub fn nft_read(data: &[u8]) -> NftObserved {
     check_tables();
     let run = execute(data);
     verify(data, &run);
+    NftObserved::Read(run.results)
 }

@@ -165,21 +165,45 @@ pub(crate) fn split(b: &[u8]) -> Result<(Msg<'_>, &[u8]), Defect> {
 /// Attribute types (without the flag bits) and values.
 pub(crate) type Attrs<'a> = Vec<(u16, &'a [u8])>;
 
-/// The attributes of a stream: a header of 4 bytes, `4 <= len <= remaining`,
-/// the next one at `len` rounded up to 4. `None` if any is malformed.
-pub(crate) fn attrs(stream: &[u8]) -> Option<Attrs<'_>> {
+/// The attributes of a stream before its first defect, and whether there was
+/// one. An attribute has a header of 4 bytes and `4 <= len <= remaining`; the
+/// next one is at `len` rounded up to 4.
+pub(crate) fn attrs_prefix(stream: &[u8]) -> (Attrs<'_>, bool) {
     let mut out = Vec::new();
     let mut rest = stream;
     while !rest.is_empty() {
-        let len = usize::from(ne_u16(rest, 0)?);
-        let ty = ne_u16(rest, 2)?;
+        let (Some(len), Some(ty)) = (ne_u16(rest, 0), ne_u16(rest, 2)) else {
+            return (out, true);
+        };
+        let len = usize::from(len);
         if !(4..=rest.len()).contains(&len) {
-            return None;
+            return (out, true);
         }
-        out.push((ty & TYPE_MASK, rest.get(4..len)?));
+        let Some(value) = rest.get(4..len) else {
+            return (out, true);
+        };
+        out.push((ty & TYPE_MASK, value));
         rest = rest.get((len + 3) & !3..).unwrap_or(&[]);
     }
-    Some(out)
+    (out, false)
+}
+
+/// The attributes of a stream: a header of 4 bytes, `4 <= len <= remaining`,
+/// the next one at `len` rounded up to 4. `None` if any is malformed.
+pub(crate) fn attrs(stream: &[u8]) -> Option<Attrs<'_>> {
+    match attrs_prefix(stream) {
+        (out, false) => Some(out),
+        (_, true) => None,
+    }
+}
+
+/// The values of every attribute of a type, in order.
+pub(crate) fn values<'a>(attrs: &[(u16, &'a [u8])], ty: u16) -> Vec<&'a [u8]> {
+    attrs
+        .iter()
+        .filter(|(t, _)| *t == ty)
+        .map(|(_, v)| *v)
+        .collect()
 }
 
 /// The first attribute of a type.

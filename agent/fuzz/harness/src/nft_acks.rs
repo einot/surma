@@ -6,6 +6,7 @@ use surma_nft::{AckCollector, ApplyFailure};
 
 use crate::hex::to_hex;
 use crate::netlink as nl;
+use crate::nft_seeds::NftObserved;
 use crate::spec::check_tables;
 
 /// One thing the collector is fed.
@@ -112,13 +113,9 @@ fn model(input: &Input<'_>) -> Result<(), ApplyFailure> {
     }
 }
 
-/// What the collector returns, for the seed check.
-pub(crate) fn observe(data: &[u8]) -> Result<(), ApplyFailure> {
-    run(&parse(data))
-}
-
 /// `nft_acks`: feeds `AckCollector` and compares `finish` with the model.
-pub fn nft_acks(data: &[u8]) {
+/// Returns what `finish` gave, for the corpus tool's check of a seed.
+pub fn nft_acks(data: &[u8]) -> NftObserved {
     check_tables();
     let input = parse(data);
     let got = run(&input);
@@ -128,4 +125,5 @@ pub fn nft_acks(data: &[u8]) {
         "AckCollector::finish gave {got:?}, the model says {want:?}: {}",
         to_hex(data)
     );
+    NftObserved::Acks(got)
 }
