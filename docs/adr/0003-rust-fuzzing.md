@@ -205,7 +205,9 @@ empty datagram, a receive or send error and `WouldBlock` are failures
 (ADR 0002, assumption 37 and Public API for tests). `NLM_F_DUMP_INTR` on
 any dump message makes the read inconsistent. An object of another family
 is ignored. An `inet` object is the table's if its table name is `surma`,
-and then its attributes must be well-formed. An `inet` object with a
+and then its attributes must be well-formed, and present and of the length
+that ADR 0002 requires (Public API for tests, "What `read_table` needs
+from the replies"), or the read fails. An `inet` object with a
 malformed attribute before any table name fails the read too, because it
 may be the table's.
 
@@ -237,8 +239,10 @@ counted unless one fact excludes it: a family other than `inet`, `ip` and
 Assumption 41 lists the inputs whose outcome neither the spec nor ADR
 0002 gives, and says what stays checked for some of them. Beyond that, a
 target checks for them only what holds for every input: no crash, a
-result of a documented form, the request checks above, and the bounds of
-§25 and §34 on what is recorded.
+result of a documented form, the bounds of §25 and §34 on what is
+recorded, and, in `nft_read`, the checks above of each single request and
+receive and of the event socket, but not of the order and number of the
+requests.
 
 ### D5. Build
 
@@ -765,15 +769,29 @@ earlier ADR, except where an item names a decision of the user.
     A later commit of the same pull request sets each floor to 80% of the
     target's figure, rounded down to a multiple of ten. The figure comes
     from the CI run of the last commit that changes what it depends on:
-    `agent/`, `testdata/`, or the fuzzing job other than its floors. The
-    commit that sets the floors changes only the four numbers, the
-    provisional marks with their check, and the record here: the measured
-    commit and, for each target, the local and the CI figure. A final
+    `agent/`, `testdata/`, or the fuzzing job other than its floors. That
+    run measures the merge of the commit with `main`. The commit that sets
+    the floors changes only the four numbers, the provisional marks with
+    their check, and the record here: the measured commit, the commit of
+    `main` it was merged with, the run's URL and attempt and, for each
+    target, the local and the CI figure.
+    Whoever reviews that commit checks two logs. The recorded run must
+    show the recorded figures. The commit's own run, whose `Fuzz` step
+    prints `INITED coverage X, floor Y` for every target, must show for
+    each of the four a Y that is 80% of X, rounded down to a multiple of
+    ten. If one does not fit and `main` changed those inputs between the
+    two runs, the commit's own run counts, and the floors and the record
+    are set again from it. If only the runner's CPU can explain it, the
+    recorded run counts, the floor stays, and the pull request's
+    description gives both figures. Any other difference is explained
+    before the merge. A final
     floor below its provisional value needs the user's approval, given in
     that pull request; with provisional values of half the local figure,
     that should be rare. If a later commit of the pull request changes any
-    of those inputs, the figures are taken again from its run, and the
-    floors and the record follow, under the rule below.
+    of those inputs, a merge of `main` into the branch included, the
+    figures are taken again from its run, and the floors and the record
+    follow, under the rule below. After the review of the floor commit, a
+    change on `main` that the branch does not merge obliges nobody.
     This procedure covers only these four targets in that pull request and
     is no precedent. The user was asked whether it should be general and
     gave no specific answer, so the session chose the narrow form.
@@ -1123,8 +1141,8 @@ earlier ADR, except where an item names a decision of the user.
     these rules out.
 41. Inputs with no outcome in the spec or ADR 0002 are checked only as D4
     and this list say for them:
-    - an attribute that the outcome depends on, appearing twice in one
-      stream (the kernel never sends one);
+    - an attribute that the read or the classification uses, appearing
+      twice in one stream (the kernel never sends one);
     - in `foreign_base_chains`, a chain whose hook, hook number or
       priority, or in family `inet` table name, appears twice. It stays
       checked in two cases. It fails the count if its attribute stream is
@@ -1158,6 +1176,15 @@ earlier ADR, except where an item names a decision of the user.
     - the errno of a failed read that is not an error reply;
     - the recorded table, other than `inconsistent`, after a failure that
       makes a read inconsistent.
+    The `nft_read` model stops at an open point: from there on it checks
+    neither the call's result nor the order and number of its requests,
+    only what D4 keeps for every input. So a base chain with two names
+    and a policy of 2 bytes must fail the read, but the target does not
+    check it. An error reply or other failure met first keeps its outcome
+    (D4), unless the reply to the last GETGEN is open. Only the entries on
+    `rules`, on the errno and on the recorded table leave open no more
+    than they name. This limits the target, not `surma-nft`: ADR 0002
+    holds for the crate.
     The GETTABLE reply's own family and table name, and the GETSETELEM
     reply's set name, are not consulted: the request names them, and the
     kernel answers only for them.
