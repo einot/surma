@@ -200,6 +200,7 @@ impl Backend for Fake {
             max_sets: 1024,
             max_set_elements: 16384,
             max_rules: 4096,
+            max_icmp_types: 4096,
         }
     }
 }

@@ -185,6 +185,7 @@ impl Answer {
         w.put_u16(s.max_sets);
         w.put_u32(s.max_set_elements);
         w.put_u32(s.max_rules);
+        w.put_u32(s.max_icmp_types);
         a.body_len = STATUS_SIZE;
         a
     }

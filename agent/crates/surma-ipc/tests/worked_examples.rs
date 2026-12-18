@@ -68,7 +68,7 @@ fn minimal_slices_equal_the_field_by_field_hex_of_the_spec() {
 fn e1_to_e8_in_sequence() {
     let mut rig = Rig::new();
     let req_lens = [48, 30, 76, 65, 50, 152, 94, 30];
-    let resp_lens = [34, 34, 34, 34, 34, 34, 74, 111];
+    let resp_lens = [34, 34, 34, 34, 34, 34, 74, 115];
     let states = [
         State::Idle,
         State::Idle,
