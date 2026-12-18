@@ -1,5 +1,7 @@
 //! Deterministic seed corpora, generated from `testdata/ruleset/vectors.txt`
-//! and the worked examples of §24.
+//! and the worked examples of §24. The `nft_*` seeds come from neither: they
+//! are built by the harness's own netlink writer (`netlink.rs`) and marker
+//! formatter (`nft_seeds.rs`), from the spec and ADR 0002 (§25, §27, §42).
 
 use crate::examples::{
     HOST, SESSION, ZERO_SESSION, e, event, failsafe, frame, hello, message, minimal, raw_message,

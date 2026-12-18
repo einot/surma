@@ -11,6 +11,7 @@ use surma_nft::{
 use crate::hex::to_hex;
 use crate::netlink as nl;
 use crate::nft_read::{LIMITS, host};
+use crate::nft_seeds::NftObserved;
 use crate::spec::check_tables;
 
 /// A socket the target never touches: any call is an oracle violation.
@@ -178,67 +179,163 @@ fn run_drain(input: &Input<'_>) -> Result<Events, QueryError> {
     kernel.drain_events()
 }
 
-/// What the crate gives, for the seed check: `Events` after the last
-/// datagram of the direct path, and what `drain_events` returns.
-pub(crate) fn observe(data: &[u8]) -> (Events, Result<Events, QueryError>) {
-    let input = parse(data);
-    let direct = run_direct(&input).last().copied().unwrap_or(input.initial);
-    (direct, run_drain(&input))
+/// What one field of `Events` may be, after the messages so far. A message
+/// with an attribute twice (which the kernel never sends, and which neither
+/// the spec nor ADR 0002 settles) leaves a field open if it could set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flag {
+    /// Nothing set it: it must be false.
+    Clear,
+    /// Something may have set it: it may be either.
+    Open,
+    /// Something set it: it must be true.
+    Set,
 }
 
-/// Applies one message to `ev`, by the model. Returns whether an attribute
-/// the model consulted appears twice in the message's stream.
-fn model_message(m: &nl::Msg<'_>, ev: &mut Events) -> bool {
+impl Flag {
+    fn of(value: bool) -> Flag {
+        if value { Flag::Set } else { Flag::Clear }
+    }
+
+    /// A message without a duplicate sets the field, whatever it was.
+    fn set(&mut self) {
+        *self = Flag::Set;
+    }
+
+    /// A message with a duplicate may set the field; a set field stays set
+    /// and an open one never goes back to clear.
+    fn open(&mut self) {
+        if *self == Flag::Clear {
+            *self = Flag::Open;
+        }
+    }
+
+    fn allows(self, value: bool) -> bool {
+        match self {
+            Flag::Clear => !value,
+            Flag::Open => true,
+            Flag::Set => value,
+        }
+    }
+}
+
+/// What `Events` may be, by the model.
+#[derive(Clone, Debug)]
+struct Model {
+    surma_touched: Flag,
+    foreign_chains_touched: Flag,
+    overrun: Flag,
+    /// The values `generation` may have.
+    generation: Vec<Option<u32>>,
+}
+
+impl Model {
+    /// The model of the direct path, which starts from the given events.
+    fn from_events(ev: &Events) -> Model {
+        Model {
+            surma_touched: Flag::of(ev.surma_touched),
+            foreign_chains_touched: Flag::of(ev.foreign_chains_touched),
+            overrun: Flag::of(ev.overrun),
+            generation: vec![ev.generation],
+        }
+    }
+
+    /// The model of the drain path, which starts from nothing.
+    fn fresh() -> Model {
+        Model::from_events(&Events {
+            surma_touched: false,
+            foreign_chains_touched: false,
+            overrun: false,
+            generation: None,
+        })
+    }
+
+    fn allows(&self, got: &Events) -> bool {
+        self.surma_touched.allows(got.surma_touched)
+            && self
+                .foreign_chains_touched
+                .allows(got.foreign_chains_touched)
+            && self.overrun.allows(got.overrun)
+            && self.generation.contains(&got.generation)
+    }
+}
+
+/// Whether a table name of a message is `inet surma`.
+fn is_surma(family: u8, name: &[u8]) -> bool {
+    family == nl::FAMILY_INET && nl::string(name) == nl::SURMA
+}
+
+/// Applies one message to the model.
+fn model_message(m: &nl::Msg<'_>, st: &mut Model) {
     let (subsystem, msg) = (m.ty >> 8, m.ty & 0xff);
     let family = m.body.first().copied();
     let attributes = m.body.get(4..).and_then(nl::attrs);
     let (Some(family), Some(attributes)) = (family, attributes) else {
-        ev.overrun = true;
-        return false;
+        st.overrun.set();
+        return;
     };
     if subsystem != nl::SUBSYS {
-        ev.overrun = true;
-        return false;
+        st.overrun.set();
+        return;
     }
     if msg == nl::NEWGEN {
-        let twice = nl::count(&attributes, nl::GEN_ID) > 1;
-        match nl::first(&attributes, nl::GEN_ID).and_then(nl::be32) {
-            Some(g) => ev.generation = Some(g),
-            None => ev.overrun = true,
+        let ids = nl::values(&attributes, nl::GEN_ID);
+        match ids.as_slice() {
+            [] => st.overrun.set(),
+            [id] => match nl::be32(id) {
+                Some(g) => st.generation = vec![Some(g)],
+                None => st.overrun.set(),
+            },
+            _ => {
+                let good: Vec<u32> = ids.iter().copied().filter_map(nl::be32).collect();
+                if good.is_empty() {
+                    st.overrun.set();
+                } else {
+                    st.overrun.open();
+                    st.generation.extend(good.into_iter().map(Some));
+                }
+            }
         }
-        return twice;
+        return;
     }
-    let twice = nl::count(&attributes, nl::TABLE_NAME) > 1;
-    match nl::first(&attributes, nl::TABLE_NAME) {
-        None => ev.overrun = true,
-        Some(table) => {
-            if family == nl::FAMILY_INET && nl::string(table) == nl::SURMA {
-                ev.surma_touched = true;
-            } else if [nl::NEWTABLE, nl::DELTABLE, nl::NEWCHAIN, nl::DELCHAIN].contains(&msg) {
-                ev.foreign_chains_touched = true;
+    let sets_foreign = [nl::NEWTABLE, nl::DELTABLE, nl::NEWCHAIN, nl::DELCHAIN].contains(&msg);
+    let names = nl::values(&attributes, nl::TABLE_NAME);
+    match names.as_slice() {
+        [] => st.overrun.set(),
+        [name] => {
+            if is_surma(family, name) {
+                st.surma_touched.set();
+            } else if sets_foreign {
+                st.foreign_chains_touched.set();
+            }
+        }
+        _ => {
+            st.overrun.open();
+            if names.iter().any(|n| is_surma(family, n)) {
+                st.surma_touched.open();
+            }
+            let other = names.iter().any(|n| !is_surma(family, n));
+            if sets_foreign && (family != nl::FAMILY_INET || other) {
+                st.foreign_chains_touched.open();
             }
         }
     }
-    twice
 }
 
-/// Applies a datagram to `ev`, by the model. Returns whether a stream had a
-/// consulted attribute twice.
-fn model_datagram(d: &[u8], ev: &mut Events) -> bool {
-    let mut twice = false;
+/// Applies a datagram to the model.
+fn model_datagram(d: &[u8], st: &mut Model) {
     if d.is_empty() {
-        ev.overrun = true;
+        st.overrun.set();
     }
     let mut rest = d;
     while !rest.is_empty() {
         let Ok((m, tail)) = nl::split(rest) else {
-            ev.overrun = true;
+            st.overrun.set();
             break;
         };
         rest = tail;
-        twice |= model_message(&m, ev);
+        model_message(&m, st);
     }
-    twice
 }
 
 /// What a change that only sets fields may not undo.
@@ -249,44 +346,39 @@ fn monotonic(before: &Events, after: &Events) -> bool {
         && (before.generation.is_none() || after.generation.is_some())
 }
 
-/// The drain model: the events and whether a stream had a consulted
-/// attribute twice. The error is the errno.
-fn model_drain(input: &Input<'_>) -> (Result<Events, u16>, bool) {
-    let mut ev = Events {
-        surma_touched: false,
-        foreign_chains_touched: false,
-        overrun: false,
-        generation: None,
-    };
-    let mut twice = false;
+/// The drain model: what `Events` may be, or the errno of the receive error.
+/// It starts from nothing; a truncated datagram and `ENOBUFS` are lost
+/// events, and `WouldBlock` ends the drain.
+fn model_drain(input: &Input<'_>) -> Result<Model, u16> {
+    let mut st = Model::fresh();
     for item in &input.items {
         match item {
-            Item::Datagram(d) => twice |= model_datagram(d, &mut ev),
-            Item::Truncated(_) => ev.overrun = true,
-            Item::Errno(nl::ENOBUFS) => ev.overrun = true,
-            Item::Errno(e) => return (Err(*e), twice),
-            Item::WouldBlock => return (Ok(ev), twice),
+            Item::Datagram(d) => model_datagram(d, &mut st),
+            Item::Truncated(_) | Item::Errno(nl::ENOBUFS) => st.overrun.set(),
+            Item::Errno(e) => return Err(*e),
+            Item::WouldBlock => return Ok(st),
         }
     }
-    (Ok(ev), twice)
+    Ok(st)
 }
 
 /// `nft_events`: the direct path (`classify_events`) and the drain path
-/// (`NetlinkKernel::drain_events`) against the model.
-pub fn nft_events(data: &[u8]) {
+/// (`NetlinkKernel::drain_events`) against the model. Returns what the crate
+/// gave, for the corpus tool's check of a seed: `Events` after the last
+/// datagram of the direct path, and what `drain_events` returned.
+pub fn nft_events(data: &[u8]) -> NftObserved {
     check_tables();
     let input = parse(data);
 
     // The direct path.
     let steps = run_direct(&input);
-    let mut model = input.initial;
+    let mut model = Model::from_events(&input.initial);
     let mut before = input.initial;
-    let mut twice = false;
     let mut states = Vec::new();
     for item in &input.items {
         if let Item::Datagram(d) | Item::Truncated(d) = item {
-            twice |= model_datagram(d, &mut model);
-            states.push(model);
+            model_datagram(d, &mut model);
+            states.push(model.clone());
         }
     }
     oracle!(
@@ -304,19 +396,19 @@ pub fn nft_events(data: &[u8]) {
         );
         before = *got;
         oracle!(
-            twice || got == want,
-            "classify_events gave {got:?} at datagram {i}, the model says {want:?}: {}",
+            want.allows(got),
+            "classify_events gave {got:?} at datagram {i}, the model allows {want:?}: {}",
             to_hex(data)
         );
     }
 
     // The drain path.
     let got = run_drain(&input);
-    let (want, twice) = model_drain(&input);
+    let want = model_drain(&input);
     match (&got, &want) {
         (Ok(g), Ok(w)) => oracle!(
-            twice || g == w,
-            "drain_events gave {g:?}, the model says {w:?}: {}",
+            w.allows(g),
+            "drain_events gave {g:?}, the model allows {w:?}: {}",
             to_hex(data)
         ),
         (Err(g), Err(w)) => oracle!(
@@ -329,5 +421,9 @@ pub fn nft_events(data: &[u8]) {
             "oracle: drain_events gave {got:?}, the model says {want:?}: {}",
             to_hex(data)
         ),
+    }
+    NftObserved::Events {
+        direct: steps.last().copied().unwrap_or(input.initial),
+        drained: got,
     }
 }

@@ -7,6 +7,7 @@ use surma_ipc::ruleset::Mode;
 use surma_nft::Marker;
 
 use crate::hex::to_hex;
+use crate::nft_seeds::NftObserved;
 use crate::spec::check_tables;
 
 /// The longest marker.
@@ -102,25 +103,8 @@ fn describe(m: &Option<Marker>) -> String {
     )
 }
 
-/// What `Marker::parse` gives, for the seed check.
-pub(crate) fn observe(data: &[u8]) -> Option<Marker> {
-    Marker::parse(data)
-}
-
-/// `nft_marker`: `parse` returns `Some` exactly when the rules match, with
-/// equal fields; `encode` writes the marker's text.
-pub fn nft_marker(data: &[u8]) {
-    check_tables();
-    let got = Marker::parse(data);
-    let want = recognise(data);
-    oracle!(
-        got == want,
-        "Marker::parse gave {}, the rules say {}: {}",
-        describe(&got),
-        describe(&want),
-        to_hex(data)
-    );
-    let Some(m) = got else { return };
+/// The encode checks, for a marker that was read.
+fn check_encode(data: &[u8], m: &Marker) {
     let text = m.encode();
     let text = text.as_str();
     oracle!(
@@ -147,4 +131,24 @@ pub fn nft_marker(data: &[u8]) {
         to_hex(expected.as_bytes()),
         to_hex(data)
     );
+}
+
+/// `nft_marker`: `parse` returns `Some` exactly when the rules match, with
+/// equal fields; `encode` writes the marker's text. Returns what `parse`
+/// gave, for the corpus tool's check of a seed.
+pub fn nft_marker(data: &[u8]) -> NftObserved {
+    check_tables();
+    let got = Marker::parse(data);
+    let want = recognise(data);
+    oracle!(
+        got == want,
+        "Marker::parse gave {}, the rules say {}: {}",
+        describe(&got),
+        describe(&want),
+        to_hex(data)
+    );
+    if let Some(m) = &got {
+        check_encode(data, m);
+    }
+    NftObserved::Marker(got)
 }
