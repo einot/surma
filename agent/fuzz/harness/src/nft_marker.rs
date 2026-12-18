@@ -103,8 +103,9 @@ fn describe(m: &Option<Marker>) -> String {
     )
 }
 
-/// The encode checks, for a marker that was read.
-fn check_encode(data: &[u8], m: &Marker) {
+/// The encode checks, for a marker that was read. Returns the text that
+/// `Marker::encode` wrote.
+fn check_encode(data: &[u8], m: &Marker) -> String {
     let text = m.encode();
     let text = text.as_str();
     oracle!(
@@ -131,11 +132,13 @@ fn check_encode(data: &[u8], m: &Marker) {
         to_hex(expected.as_bytes()),
         to_hex(data)
     );
+    text.to_owned()
 }
 
 /// `nft_marker`: `parse` returns `Some` exactly when the rules match, with
 /// equal fields; `encode` writes the marker's text. Returns what `parse`
-/// gave, for the corpus tool's check of a seed.
+/// gave and, for a marker that was read, the text `encode` wrote, for the
+/// corpus tool's check of a seed.
 pub fn nft_marker(data: &[u8]) -> NftObserved {
     check_tables();
     let got = Marker::parse(data);
@@ -147,8 +150,8 @@ pub fn nft_marker(data: &[u8]) -> NftObserved {
         describe(&want),
         to_hex(data)
     );
-    if let Some(m) = &got {
-        check_encode(data, m);
-    }
-    NftObserved::Marker(got)
+    NftObserved::Marker(got.map(|m| {
+        let text = check_encode(data, &m);
+        (m, text)
+    }))
 }
