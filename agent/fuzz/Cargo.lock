@@ -231,6 +231,7 @@ name = "surma-fuzz-harness"
 version = "0.1.0"
 dependencies = [
  "surma-ipc",
+ "surma-nft",
  "surma-ruleset",
 ]
 
@@ -239,6 +240,13 @@ name = "surma-ipc"
 version = "0.1.0"
 dependencies = [
  "surma-ruleset",
+]
+
+[[package]]
+name = "surma-nft"
+version = "0.1.0"
+dependencies = [
+ "surma-ipc",
 ]
 
 [[package]]

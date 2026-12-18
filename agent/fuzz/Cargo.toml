@@ -1,7 +1,7 @@
 # Fuzz targets for the Firewall Helper's input parsers: the IPC parser and
-# state machine (surma-ipc) and the ruleset decoder, validator and signature
-# verification (surma-ruleset). ADR 0003; docs/development.md, "Fuzzing the
-# Rust agent".
+# state machine (surma-ipc), the ruleset decoder, validator and signature
+# verification (surma-ruleset) and the nftables decoders of kernel replies
+# (surma-nft). ADR 0003; docs/development.md, "Fuzzing the Rust agent".
 #
 # A workspace of its own, with its own nightly toolchain
 # (rust-toolchain.toml), lock file and cargo-deny policy (deny.toml), so that
@@ -20,7 +20,7 @@ publish = false
 [package]
 name = "surma-fuzz"
 version = "0.1.0"
-description = "libFuzzer targets for surma-ipc and surma-ruleset"
+description = "libFuzzer targets for surma-ipc, surma-nft and surma-ruleset"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -66,6 +66,34 @@ bench = false
 [[bin]]
 name = "ipc_session"
 path = "fuzz_targets/ipc_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nft_acks"
+path = "fuzz_targets/nft_acks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nft_events"
+path = "fuzz_targets/nft_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nft_marker"
+path = "fuzz_targets/nft_marker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nft_read"
+path = "fuzz_targets/nft_read.rs"
 test = false
 doc = false
 bench = false

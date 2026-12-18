@@ -1,12 +1,16 @@
 //! `surma-fuzz-corpus <out>`: writes the seed corpora and the regression
 //! inputs of every fuzz target under `<out>` (ADR 0003), after running every
-//! seed through its harness function.
+//! seed through its harness function. A session seed must make `run_session`
+//! report what it expects, and an `nft_*` seed must make the crate return
+//! what it expects (`nft_observe`), before the harness function runs.
 
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use surma_fuzz_harness::{TARGETS, check_vectors, regress, run_session, run_target, seeds};
+use surma_fuzz_harness::{
+    TARGETS, check_vectors, nft_observe, regress, run_session, run_target, seeds,
+};
 
 fn name_ok(s: &str) -> bool {
     !s.is_empty()
@@ -50,6 +54,12 @@ fn run(out: &Path) -> Result<(), String> {
             }
             if let Some(exp) = &s.expected {
                 exp.check(&s.name, &run_session(&s.bytes))?;
+            }
+            if let Some(exp) = &s.nft {
+                let Some(got) = nft_observe(target, &s.bytes) else {
+                    return Err(format!("no nft observer for {target}"));
+                };
+                exp.check(&s.name, &got)?;
             }
             if !run_target(target, &s.bytes) {
                 return Err(format!("no harness function for {target}"));
