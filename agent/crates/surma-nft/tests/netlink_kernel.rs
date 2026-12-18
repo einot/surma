@@ -928,6 +928,21 @@ fn an_error_reply_to_getgen_is_that_errno() {
     assert_eq!(r.kernel.generation(), Err(QueryError { errno: 1 }));
 }
 
+#[test]
+fn an_error_reply_to_getgen_beyond_the_errno_range_is_errno_0() {
+    for (sent, reported) in [(65_535, 65_535), (65_536, 0), (70_000, 0)] {
+        let mut r = rig();
+        serve(&mut r, model(), move |q, _| {
+            vec![In::Data(errno_reply(q, sent))]
+        });
+        assert_eq!(
+            r.kernel.generation(),
+            Err(QueryError { errno: reported }),
+            "{sent}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // read_table
 // ---------------------------------------------------------------------------
@@ -1260,7 +1275,8 @@ fn faulted(fault: Fault, replies: Vec<Vec<u8>>) -> Vec<In> {
 }
 
 /// The read failed, and the last GETGEN was asked and answered by its own
-/// reply. The errno is not checked: the spec does not fix it.
+/// reply. The errno is not checked here: the rules fix it only for an error
+/// reply, and a test of one asserts it itself.
 fn assert_failed_read(result: &Result<(), QueryError>, rig: &Rig, what: &str) {
     assert!(
         result.is_err(),
@@ -1536,12 +1552,50 @@ fn read_failing_last_getgen(
     (result, r)
 }
 
+/// An error reply to a GETGEN as the kernel sends it, and the errno the read
+/// reports: the error's absolute value, or 0 above 65535.
+const REPORTED_ERRNOS: [(i32, u16); 6] = [
+    (1, 1),
+    (13, 13),
+    (2, 2),
+    (65_535, 65_535),
+    (65_536, 0),
+    (70_000, 0),
+];
+
 #[test]
-fn an_error_reply_to_the_last_getgen_fails_the_read() {
-    for model in [changed_generation(), unchanged_generation()] {
-        let (result, r) =
-            read_failing_last_getgen(model, |q, _| vec![In::Data(errno_reply(q, 13))]);
-        assert_failed_read(&result, &r, "an error reply to the last GETGEN");
+fn an_error_reply_to_the_last_getgen_fails_the_read_with_its_errno() {
+    for (sent, reported) in REPORTED_ERRNOS {
+        for model in [changed_generation(), unchanged_generation()] {
+            let (result, r) =
+                read_failing_last_getgen(model, move |q, _| vec![In::Data(errno_reply(q, sent))]);
+            let what = format!("an error reply with errno {sent} to the last GETGEN");
+            assert_failed_read(&result, &r, &what);
+            assert_eq!(result, Err(QueryError { errno: reported }), "{what}");
+        }
+    }
+}
+
+#[test]
+fn the_errno_of_the_last_getgen_is_reported_whatever_happened_between() {
+    for target in ALL_FIVE {
+        for model in [changed_generation(), unchanged_generation()] {
+            let mut asked = 0u32;
+            let (result, _, r) = read_with(model, move |q, replies| {
+                if q.msg == GETGEN {
+                    asked += 1;
+                    if asked == 2 {
+                        return vec![In::Data(errno_reply(q, 13))];
+                    }
+                } else if q.msg == target {
+                    return vec![In::Data(errno_reply(q, 1))];
+                }
+                honest(q, replies)
+            });
+            let what = format!("error 1 on request {target}, then error 13 on the last GETGEN");
+            assert_failed_read(&result, &r, &what);
+            assert_eq!(result, Err(QueryError { errno: 13 }), "{what}");
+        }
     }
 }
 
@@ -1575,21 +1629,22 @@ fn a_receive_error_on_the_last_getgen_fails_the_read() {
 }
 
 #[test]
-fn an_error_reply_to_the_first_getgen_fails_the_read() {
-    for errno in [13, 2] {
+fn an_error_reply_to_the_first_getgen_fails_the_read_with_its_errno() {
+    for (sent, reported) in REPORTED_ERRNOS {
         for model in [changed_generation(), unchanged_generation()] {
             let mut asked = 0u32;
             let (result, _, _) = read_target(model, GETGEN, move |q, replies| {
                 asked += 1;
                 if asked == 1 {
-                    vec![In::Data(errno_reply(q, errno))]
+                    vec![In::Data(errno_reply(q, sent))]
                 } else {
                     honest(q, replies)
                 }
             });
-            assert!(
-                result.is_err(),
-                "an error reply with errno {errno} to the first GETGEN is a failed read, got {result:?}"
+            assert_eq!(
+                result,
+                Err(QueryError { errno: reported }),
+                "an error reply with errno {sent} to the first GETGEN"
             );
         }
     }
@@ -1671,7 +1726,7 @@ fn an_error_reply_beyond_the_errno_range_is_still_an_error_reply() {
             assert_eq!(result, Ok(()), "{what}");
             assert!(out.inconsistent, "{what}");
         } else {
-            assert!(result.is_err(), "{what}");
+            assert_eq!(result, Err(QueryError { errno: 0 }), "{what}");
         }
     }
 }
@@ -1952,6 +2007,193 @@ fn an_interrupted_chain_count_is_repeated_up_to_three_dumps() {
         });
         assert_eq!(r.kernel.foreign_base_chains(), Ok(count), "{interrupted}");
         assert_eq!(requests(&r).len(), dumps, "{interrupted}");
+    }
+}
+
+// Failures of the count (ADR 0002, `foreign_base_chains`): an error reply is that errno, and any
+// other failure, or a defect in any chain of a dump, is an `Err`.
+
+const ARP: u8 = 3;
+
+/// What `foreign_base_chains` returns when the kernel answers its dumps with `tamper`.
+fn foreign_chains(
+    all_chains: Vec<Obj>,
+    tamper: impl FnMut(&Req, Vec<Vec<u8>>) -> Vec<In> + 'static,
+) -> Result<u16, QueryError> {
+    let mut r = rig();
+    let m = Model {
+        all_chains,
+        ..model()
+    };
+    serve(&mut r, m, tamper);
+    r.kernel.foreign_base_chains()
+}
+
+/// A chain that is counted: a base chain of `ip` table `filter` on the input hook.
+fn counted_chain() -> Obj {
+    chain_obj(IP, "filter", b"good", Some((1, 0, 1)))
+}
+
+fn negative_done(q: &Req, errno: i32) -> Vec<u8> {
+    nlmsg(
+        NLMSG_DONE,
+        NLM_F_MULTI,
+        q.seq,
+        PORT_ID,
+        &(-errno).to_le_bytes(),
+    )
+}
+
+/// Writes an error reply with this errno to the request.
+type ErrorForm = fn(&Req, i32) -> Vec<u8>;
+
+/// The two forms of an error reply to a dump: an `NLMSG_ERROR` and a negative `NLMSG_DONE`.
+const ERROR_FORMS: [(&str, ErrorForm); 2] = [
+    ("NLMSG_ERROR", errno_reply),
+    ("negative NLMSG_DONE", negative_done),
+];
+
+#[test]
+fn an_error_reply_to_a_chain_dump_is_that_errno() {
+    for (form, error) in ERROR_FORMS {
+        for (sent, reported) in [(13, 13), (70_000, 0)] {
+            let result = foreign_chains(vec![counted_chain()], move |q, _| {
+                vec![In::Data(error(q, sent))]
+            });
+            assert_eq!(
+                result,
+                Err(QueryError { errno: reported }),
+                "{form} with errno {sent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_error_reply_to_the_second_chain_dump_is_that_errno() {
+    for (form, error) in ERROR_FORMS {
+        let mut asked = 0u32;
+        let result = foreign_chains(vec![counted_chain()], move |q, mut replies| {
+            asked += 1;
+            if asked == 1 {
+                replies[0][6] |= NLM_F_DUMP_INTR;
+                honest(q, replies)
+            } else {
+                vec![In::Data(error(q, 13))]
+            }
+        });
+        assert_eq!(
+            result,
+            Err(QueryError { errno: 13 }),
+            "{form} to the second dump"
+        );
+    }
+}
+
+#[test]
+fn a_chain_dump_that_is_not_the_answer_fails_the_count() {
+    for fault in [
+        Fault::Silence,
+        Fault::WrongSeq,
+        Fault::WrongSeqAtTheEnd,
+        Fault::WrongType,
+        Fault::Truncated,
+    ] {
+        let result = foreign_chains(vec![counted_chain()], move |_, replies| {
+            faulty(fault, replies)
+        });
+        assert!(
+            result.is_err(),
+            "{fault:?}: the count must fail, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_receive_error_on_the_chain_dump_fails_the_count() {
+    let result = foreign_chains(vec![counted_chain()], |_, _| vec![In::Fail(5)]);
+    assert!(
+        result.is_err(),
+        "a receive error on the dump, got {result:?}"
+    );
+}
+
+/// A chain of this family and table whose `NFTA_CHAIN_HOOK` holds `hook`.
+fn chain_with_hook(family: u8, table: &str, hook: Vec<u8>) -> Obj {
+    Obj {
+        family,
+        attrs: vec![
+            str_attr(1, table),
+            attr(3, &nul(b"bad")),
+            attr(4, &hook),
+            attr(5, &1u32.to_be_bytes()),
+            str_attr(7, "filter"),
+        ],
+    }
+}
+
+/// Chains with a defect, each with a message: in a chain that would be counted, in one that would
+/// not (`arp`, or hook number 2), in `inet` table `surma`, and in a chain with no hook.
+fn defective_chains() -> Vec<(String, Obj)> {
+    let number = || attr(1, &1u32.to_be_bytes());
+    let priority = || attr(2, &0u32.to_be_bytes());
+    let malformed = || vec![2u8, 0, 1, 0];
+    // A hook holding these two attributes one after the other, as `chain_obj` writes them.
+    let hook_of = |first: Vec<u8>, second: Vec<u8>| [first, second].concat();
+    let mut cases = Vec::new();
+    for (family, place) in [(IP, "an ip chain that is counted"), (ARP, "an arp chain")] {
+        // Each has one attribute that is good and one whose value is not 4 bytes long. A reader
+        // that takes the first 4 bytes, or pads a short value on the left, sees hook number 1
+        // or priority 0.
+        let number_2 = hook_of(attr(1, &[0, 1]), priority());
+        let number_8 = hook_of(attr(1, &[0, 0, 0, 1, 0, 0, 0, 0]), priority());
+        let priority_2 = hook_of(number(), attr(2, &[0, 0]));
+        let priority_8 = hook_of(number(), attr(2, &[0; 8]));
+        let hooks = [
+            ("a hook without a priority", number()),
+            ("a hook without a number", priority()),
+            ("a hook with malformed attributes", malformed()),
+            ("a hook number of 2 bytes", number_2),
+            ("a hook number of 8 bytes", number_8),
+            ("a hook priority of 2 bytes", priority_2),
+            ("a hook priority of 8 bytes", priority_8),
+        ];
+        for (what, hook) in hooks {
+            let chain = chain_with_hook(family, "filter", hook);
+            cases.push((format!("{what} in {place}"), chain));
+        }
+        let mut chain = chain_obj(family, "filter", b"bad", Some((1, 0, 1)));
+        chain.attrs.push(malformed());
+        cases.push((format!("a malformed attribute stream in {place}"), chain));
+    }
+    let chain = chain_with_hook(INET, "surma", number());
+    cases.push((
+        "a hook without a priority in an inet chain of table surma".to_string(),
+        chain,
+    ));
+    let chain = chain_with_hook(IP, "filter", attr(1, &2u32.to_be_bytes()));
+    cases.push((
+        "a hook without a priority on hook number 2 in an ip chain".to_string(),
+        chain,
+    ));
+    let mut chain = chain_obj(IP, "filter", b"bad", None);
+    chain.attrs.push(malformed());
+    cases.push((
+        "a malformed attribute stream in an ip chain without a hook".to_string(),
+        chain,
+    ));
+    cases
+}
+
+#[test]
+fn a_defect_in_any_chain_of_the_dump_fails_the_count() {
+    for (case, bad) in defective_chains() {
+        // The good chain comes first: a kernel interface that skips the bad one returns Ok(1).
+        let result = foreign_chains(vec![counted_chain(), bad], honest);
+        assert!(
+            result.is_err(),
+            "{case}: the count must fail, got {result:?}"
+        );
     }
 }
 
