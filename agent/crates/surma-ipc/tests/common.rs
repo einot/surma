@@ -464,6 +464,7 @@ pub fn e8_status() -> Status {
         max_sets: 1024,
         max_set_elements: 16384,
         max_rules: 4096,
+        max_icmp_types: 4096,
     }
 }
 
@@ -485,6 +486,7 @@ pub fn clone_status(s: &Status) -> Status {
         max_sets: s.max_sets,
         max_set_elements: s.max_set_elements,
         max_rules: s.max_rules,
+        max_icmp_types: s.max_icmp_types,
     }
 }
 
@@ -816,9 +818,9 @@ pub fn e_response(n: usize) -> Vec<u8> {
             "01 94 0000 S 0700000000000000 2c00 00 00 0000 2a00000000000000 {E7_DIGEST_HEX}"
         )),
         8 => sp(&format!(
-            "01 83 0000 S 0800000000000000 5100 00 00 0000 \
+            "01 83 0000 S 0800000000000000 5500 00 00 0000 \
              2a00000000000000 01 01 01 00 03000000 01 0200 34120000 {E7_DIGEST_HEX} \
-             0100 0100 0000000000000000 0004 00400000 00100000"
+             0100 0100 0000000000000000 0004 00400000 00100000 00100000"
         )),
         _ => panic!("no example E{n}"),
     }

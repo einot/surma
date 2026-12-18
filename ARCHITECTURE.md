@@ -1360,7 +1360,7 @@ added later if measurements justify it.
         foreign_base_chains uint32
         format_version      uint32
         supported_features  uint64
-        limits              max sets, set elements, rules
+        limits              max sets, set elements, rules, ICMP types in lists
         errors              []Error (bounded)
         conntrack_usage     entries, maximum
         agent_version       string

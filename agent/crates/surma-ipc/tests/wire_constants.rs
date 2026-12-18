@@ -30,7 +30,11 @@ fn constants_have_the_spec_values() {
     assert_eq!(HEADER_SIZE, 30);
     assert_eq!(MAX_IPC_MESSAGE, 256);
     assert_eq!(RESPONSE_STATUS_SIZE, 4);
-    assert_eq!(STATUS_SIZE, 77);
+    assert_eq!(STATUS_SIZE, 81);
+    assert_eq!(HEADER_SIZE + RESPONSE_STATUS_SIZE + STATUS_SIZE, 115);
+    const {
+        assert!(HEADER_SIZE + RESPONSE_STATUS_SIZE + STATUS_SIZE <= MAX_IPC_MESSAGE);
+    };
     assert_eq!(COMMIT_RESULT_SIZE, 40);
     assert_eq!(RESPONSE_BIT, 0x80);
     assert_eq!(ERROR_OPERATION, 0xFF);

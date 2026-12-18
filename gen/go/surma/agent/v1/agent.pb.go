@@ -657,13 +657,17 @@ func (x *Drift) GetSummary() string {
 	return ""
 }
 
+// The Firewall Helper's limits for one ruleset, as it reports them in its
+// Status (spec §19 Status, §20 Limits).
 type Limits struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	MaxSets        uint32                 `protobuf:"varint,1,opt,name=max_sets,json=maxSets,proto3" json:"max_sets,omitempty"`
 	MaxSetElements uint32                 `protobuf:"varint,2,opt,name=max_set_elements,json=maxSetElements,proto3" json:"max_set_elements,omitempty"`
 	MaxRules       uint32                 `protobuf:"varint,3,opt,name=max_rules,json=maxRules,proto3" json:"max_rules,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// ICMP types in lists, counted as in spec §20 Limits (MAX_ICMP_TYPES).
+	MaxIcmpTypes  uint32 `protobuf:"varint,4,opt,name=max_icmp_types,json=maxIcmpTypes,proto3" json:"max_icmp_types,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Limits) Reset() {
@@ -713,6 +717,13 @@ func (x *Limits) GetMaxSetElements() uint32 {
 func (x *Limits) GetMaxRules() uint32 {
 	if x != nil {
 		return x.MaxRules
+	}
+	return 0
+}
+
+func (x *Limits) GetMaxIcmpTypes() uint32 {
+	if x != nil {
+		return x.MaxIcmpTypes
 	}
 	return 0
 }
@@ -1122,11 +1133,12 @@ const file_surma_agent_v1_agent_proto_rawDesc = "" +
 	"\x0euptime_seconds\x18\x11 \x01(\x04R\ruptimeSeconds\"=\n" +
 	"\x05Drift\x12\x1a\n" +
 	"\bdetected\x18\x01 \x01(\bR\bdetected\x12\x18\n" +
-	"\asummary\x18\x02 \x01(\tR\asummary\"j\n" +
+	"\asummary\x18\x02 \x01(\tR\asummary\"\x90\x01\n" +
 	"\x06Limits\x12\x19\n" +
 	"\bmax_sets\x18\x01 \x01(\rR\amaxSets\x12(\n" +
 	"\x10max_set_elements\x18\x02 \x01(\rR\x0emaxSetElements\x12\x1b\n" +
-	"\tmax_rules\x18\x03 \x01(\rR\bmaxRules\"q\n" +
+	"\tmax_rules\x18\x03 \x01(\rR\bmaxRules\x12$\n" +
+	"\x0emax_icmp_types\x18\x04 \x01(\rR\fmaxIcmpTypes\"q\n" +
 	"\n" +
 	"AgentError\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
