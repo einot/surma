@@ -315,7 +315,7 @@ fn model_message(m: &nl::Msg<'_>, st: &mut Model) {
                 st.surma_touched.open();
             }
             let other = names.iter().any(|n| !is_surma(family, n));
-            if sets_foreign && (family != nl::FAMILY_INET || other) {
+            if sets_foreign && other {
                 st.foreign_chains_touched.open();
             }
         }

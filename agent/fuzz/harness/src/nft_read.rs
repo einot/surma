@@ -294,11 +294,15 @@ impl<T> Expect<T> {
     }
 }
 
-/// A reply the rules do not settle.
+/// Why the model stops reading a reply: the kernel answered with an error,
+/// the read failed, or the rules do not settle what the reply means.
 enum Stop {
     /// The kernel answered with an error: its errno.
     ErrReply(u16),
+    /// The read fails, with no error reply.
     Failure,
+    /// The rules do not settle the reply; the call's order and result are
+    /// not checked.
     Unspec,
 }
 

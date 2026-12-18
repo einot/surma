@@ -24,7 +24,9 @@ pub enum NftObserved {
         direct: Events,
         drained: Result<Events, QueryError>,
     },
-    Marker(Option<Marker>),
+    /// The marker `Marker::parse` read and the text `Marker::encode` wrote
+    /// for it; `None` if the input is unreadable.
+    Marker(Option<(Marker, String)>),
     Read(Vec<CallResult>),
 }
 
@@ -55,7 +57,9 @@ pub enum NftExpected {
         direct: Events,
         drained: Result<Events, u16>,
     },
-    Marker(Option<Marker>),
+    /// The marker that must be read and the text `encode` must write for
+    /// it; `None` for an unreadable input.
+    Marker(Option<(Marker, String)>),
     Read(Vec<CallExpected>),
 }
 
@@ -121,6 +125,32 @@ fn check_events(
     }
 }
 
+fn check_marker(
+    name: &str,
+    want: Option<&(Marker, String)>,
+    got: Option<&(Marker, String)>,
+) -> Result<(), String> {
+    match (want, got) {
+        (None, None) => Ok(()),
+        (Some((want_marker, want_text)), Some((got_marker, got_text))) => {
+            if want_marker != got_marker {
+                differs(
+                    name,
+                    format!("parse gave {got_marker:?}, expected {want_marker:?}"),
+                )
+            } else if want_text != got_text {
+                differs(
+                    name,
+                    format!("encode wrote {got_text:?}, expected {want_text:?}"),
+                )
+            } else {
+                Ok(())
+            }
+        }
+        _ => differs(name, format!("got {got:?}, expected {want:?}")),
+    }
+}
+
 fn check_read(name: &str, want: &[CallExpected], got: &[CallResult]) -> Result<(), String> {
     if want.len() != got.len() {
         let what = format!("{} calls were made, expected {}", got.len(), want.len());
@@ -154,11 +184,7 @@ impl NftExpected {
                 },
             ) => check_events(name, (direct, drained), (got_direct, got_drained)),
             (NftExpected::Marker(want), NftObserved::Marker(got)) => {
-                if want == got {
-                    Ok(())
-                } else {
-                    differs(name, format!("got {got:?}, expected {want:?}"))
-                }
+                check_marker(name, want.as_ref(), got.as_ref())
             }
             (NftExpected::Read(want), NftObserved::Read(got)) => check_read(name, want, got),
             _ => differs(name, "the crate ran another kind of target".to_string()),
@@ -499,37 +525,38 @@ fn marker_value(
     }
 }
 
-fn marker_case(name: &str, text: Vec<u8>, want: Option<Marker>) -> Seed {
+/// A seed. `want` is the marker that must be read and the text `encode` must
+/// write for it, which is the marker alone, without what a later schema may
+/// append.
+fn marker_case(name: &str, text: Vec<u8>, want: Option<(Marker, String)>) -> Seed {
     nft_seed(name, text, NftExpected::Marker(want))
 }
 
 pub(crate) fn marker() -> Vec<Seed> {
     let h = to_hex(&digest0());
-    let enforce = |generation: u64, schema: u16| {
-        Some(marker_value(
-            generation,
-            schema,
-            Mode::Enforce,
-            false,
-            digest0(),
-        ))
+    let enforce = |generation: u64, schema: u16, encoded: String| {
+        let marker = marker_value(generation, schema, Mode::Enforce, false, digest0());
+        Some((marker, encoded))
     };
     let current = format!("surma1 g=42 s=1 m=e f=0 d={h}");
     let longest = format!("surma1 g=18446744073709551615 s=65535 m=e f=0 d={h}");
     let mut seeds = Vec::new();
 
-    let want = enforce(42, 1);
+    let want = enforce(42, 1, format!("surma1 g=42 s=1 m=e f=0 d={h}"));
     seeds.push(marker_case("current", current.into_bytes(), want));
     let text = format!("surma1 g=7 s=1 m=a f=1 d={}", "ff".repeat(32));
-    let want = Some(marker_value(7, 1, Mode::Audit, true, [0xff; 32]));
+    let marker = marker_value(7, 1, Mode::Audit, true, [0xff; 32]);
+    let encoded = format!("surma1 g=7 s=1 m=a f=1 d={}", "ff".repeat(32));
+    let want = Some((marker, encoded));
     seeds.push(marker_case("audit-failsafe", text.into_bytes(), want));
     let text = format!("surma1 g=0 s=1 m=e f=0 d={h}");
-    let want = enforce(0, 1);
+    let want = enforce(0, 1, format!("surma1 g=0 s=1 m=e f=0 d={h}"));
     seeds.push(marker_case("generation-zero", text.into_bytes(), want));
-    let want = enforce(u64::MAX, 65535);
+    let encoded = format!("surma1 g=18446744073709551615 s=65535 m=e f=0 d={h}");
+    let want = enforce(u64::MAX, 65535, encoded);
     seeds.push(marker_case("longest", longest.clone().into_bytes(), want));
     let text = format!("surma1 g=1 s=2 m=e f=0 d={h} x=1");
-    let want = enforce(1, 2);
+    let want = enforce(1, 2, format!("surma1 g=1 s=2 m=e f=0 d={h}"));
     seeds.push(marker_case(
         "later-schema-appended",
         text.into_bytes(),
@@ -546,7 +573,7 @@ pub(crate) fn marker() -> Vec<Seed> {
     // A schema-2 marker with ` x` appended is readable (the printable twin);
     // with the byte 0x7f after it, only the printable rule makes it unreadable.
     let text = format!("surma1 g=42 s=2 m=e f=0 d={h} x");
-    let want = enforce(42, 2);
+    let want = enforce(42, 2, format!("surma1 g=42 s=2 m=e f=0 d={h}"));
     let mut bytes = text.into_bytes();
     seeds.push(marker_case("printable-twin", bytes.clone(), want));
     bytes.push(0x7f);
