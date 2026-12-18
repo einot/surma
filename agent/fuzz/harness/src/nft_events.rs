@@ -252,7 +252,9 @@ impl Model {
 
     fn allows(&self, got: &Events) -> bool {
         self.surma_touched.allows(got.surma_touched)
-            && self.foreign_chains_touched.allows(got.foreign_chains_touched)
+            && self
+                .foreign_chains_touched
+                .allows(got.foreign_chains_touched)
             && self.overrun.allows(got.overrun)
             && self.generation.contains(&got.generation)
     }

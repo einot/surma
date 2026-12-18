@@ -18,6 +18,19 @@ fn name_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
 }
 
+/// Names the target and the seed if the harness function panics while this
+/// is alive. The panic is not caught: it still ends the tool. Both names
+/// have been checked against `[a-z0-9_-]+`.
+struct PanicNames<'a>(&'a str, &'a str);
+
+impl Drop for PanicNames<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("seed {}/{}: the harness function panicked", self.0, self.1);
+        }
+    }
+}
+
 fn run(out: &Path) -> Result<(), String> {
     check_vectors()?;
     let seeds_dir = out.join("seeds");
@@ -55,7 +68,11 @@ fn run(out: &Path) -> Result<(), String> {
             if let Some(exp) = &s.expected {
                 exp.check(&s.name, &run_session(&s.bytes))?;
             }
-            let Some(ran) = run_target(target, &s.bytes) else {
+            let ran = {
+                let _guard = PanicNames(target, &s.name);
+                run_target(target, &s.bytes)
+            };
+            let Some(ran) = ran else {
                 return Err(format!("no harness function for {target}"));
             };
             match (&s.nft, ran) {
