@@ -4,6 +4,7 @@
 //! Every reply message must carry the request's sequence number; `nlmsg_pid`
 //! is not checked. A truncated, malformed or unexpected reply, a timeout and a
 //! receive error are all a failed read.
+//! An error reply is kept apart from them ([`ReadError`]).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -25,6 +26,40 @@ const NAME_MAX: usize = 256;
 const COMMENT_MAX: usize = 256;
 /// No dump of a table is this long.
 const MAX_DUMP_DATAGRAMS: u32 = 1 << 20;
+
+/// Why a request of a read failed. Only an error reply can make a read
+/// inconsistent or a table absent (spec §25 Reading the table; ADR 0002
+/// assumption 37).
+#[derive(Clone, Copy)]
+pub(super) enum ReadError {
+    /// The kernel answered with a negative error. Only [`reply_error`] makes
+    /// this.
+    Reply(QueryError),
+    /// Anything else: a reply that is not an answer, none at all, or a failed
+    /// send or receive.
+    Other(QueryError),
+}
+
+/// Never an error reply: losing the distinction fails the read.
+impl From<QueryError> for ReadError {
+    fn from(error: QueryError) -> ReadError {
+        ReadError::Other(error)
+    }
+}
+
+impl From<Malformed> for ReadError {
+    fn from(_: Malformed) -> ReadError {
+        ReadError::Other(FAILED)
+    }
+}
+
+impl From<ReadError> for QueryError {
+    fn from(error: ReadError) -> QueryError {
+        match error {
+            ReadError::Reply(e) | ReadError::Other(e) => e,
+        }
+    }
+}
 
 impl From<Malformed> for QueryError {
     fn from(_: Malformed) -> QueryError {
@@ -118,14 +153,15 @@ fn comment_text(userdata: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// The error a reply carries, as a failed read.
-fn reply_error(body: &[u8]) -> QueryError {
-    let errno = array(body, 0)
-        .map(i32::from_ne_bytes)
-        .filter(|&error| error < 0)
-        .and_then(|error| u16::try_from(error.unsigned_abs()).ok())
-        .unwrap_or(0);
-    QueryError { errno }
+/// The error a reply carries: an error reply if it is negative, any other
+/// failure if it is not. The errno is 0 above 65535.
+fn reply_error(body: &[u8]) -> ReadError {
+    match array(body, 0).map(i32::from_ne_bytes) {
+        Some(error) if error < 0 => ReadError::Reply(QueryError {
+            errno: u16::try_from(error.unsigned_abs()).unwrap_or(0),
+        }),
+        _ => ReadError::Other(FAILED),
+    }
 }
 
 /// A get or a dump request; its attributes are strings.
@@ -184,19 +220,19 @@ pub(super) fn get<'a, C: Socket>(
     buf: &'a mut [u8],
     seq: u32,
     expected: u16,
-) -> Result<&'a [u8], QueryError> {
+) -> Result<&'a [u8], ReadError> {
     let datagram = receive(socket, buf)?;
     let (message, rest) = split_message(datagram)?;
     if message.seq != seq || !rest.is_empty() {
-        return Err(FAILED);
+        return Err(FAILED.into());
     }
     if message.ty == NLMSG_ERROR {
         return Err(reply_error(message.body));
     }
     if message.ty != nft_type(expected) {
-        return Err(FAILED);
+        return Err(FAILED.into());
     }
-    message.body.get(NFGENMSG_LEN..).ok_or(FAILED)
+    Ok(message.body.get(NFGENMSG_LEN..).ok_or(FAILED)?)
 }
 
 /// Reads a dump up to `NLMSG_DONE`, giving `visit` the family and attributes
@@ -207,7 +243,7 @@ pub(super) fn dump<C: Socket>(
     seq: u32,
     expected: u16,
     mut visit: impl FnMut(u8, &[u8]) -> Result<(), QueryError>,
-) -> Result<bool, QueryError> {
+) -> Result<bool, ReadError> {
     let mut interrupted = false;
     for _ in 0..MAX_DUMP_DATAGRAMS {
         let mut rest = receive(socket, buf)?;
@@ -215,7 +251,7 @@ pub(super) fn dump<C: Socket>(
             let (message, tail): (Message<'_>, _) = split_message(rest)?;
             rest = tail;
             if message.seq != seq {
-                return Err(FAILED);
+                return Err(FAILED.into());
             }
             interrupted |= message.flags & NLM_F_DUMP_INTR != 0;
             match message.ty {
@@ -232,11 +268,11 @@ pub(super) fn dump<C: Socket>(
                     let attributes = message.body.get(NFGENMSG_LEN..).ok_or(FAILED)?;
                     visit(family, attributes)?;
                 }
-                _ => return Err(FAILED),
+                _ => return Err(FAILED.into()),
             }
         }
     }
-    Err(FAILED)
+    Err(FAILED.into())
 }
 
 /// Whether an object's family and table attribute name `inet surma`.

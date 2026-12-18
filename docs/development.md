@@ -108,6 +108,10 @@ shipped agent. There is no cargo-fuzz: the targets are built with plain
 | `ruleset_validator` | `surma_ruleset::Validator`, records in any order | 4096 |
 | `ipc_frame` | `surma_ipc::Machine::handle`, one message in a prepared state | 300 |
 | `ipc_session` | `surma_ipc::Machine::handle`, a sequence of messages | 8192 |
+| `nft_acks` | `surma_nft::AckCollector`, the replies to a batch | 1024 |
+| `nft_events` | `surma_nft::classify_events` and `NetlinkKernel::drain_events` | 4096 |
+| `nft_marker` | `surma_nft::Marker::parse` and `encode` | 128 |
+| `nft_read` | `NetlinkKernel::read_table`, `generation` and `foreign_base_chains`, over a scripted socket | 8192 |
 
 Each target checks more than "does not crash". ADR 0003 lists the checks,
 which come from the spec; the input layouts are documented in
@@ -134,10 +138,12 @@ RUSTFLAGS='-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm
 ```
 
 Write the seed corpora and the committed regression inputs into a working
-directory. The seeds are generated from `testdata/ruleset/vectors.txt` and
-the worked examples of spec §24, so they never drift from them; the tool
-also checks that the session seeds produce the responses the spec gives.
-It refuses to overwrite `seeds/` or `regressions/`:
+directory. The seeds are generated from `testdata/ruleset/vectors.txt`, the
+worked examples of spec §24 and, for the `nft_` targets, the netlink
+layouts of ADR 0002 and the marker grammar of spec §25, so they never
+drift from them. The tool also checks that the session seeds produce the
+responses the spec gives, and that each `nft_` seed gives its expected
+result. It refuses to overwrite `seeds/` or `regressions/`:
 
 ```bash
 w="$PWD/target/fuzz-work"
@@ -453,7 +459,7 @@ of `.github/workflows/ci.yml`, enforces that:
   `[[package]]` entries.
 
 Crates in `agent/Cargo.lock` that the targets do not use, such as the
-nftables backend's, do not appear.
+socket layer `surma-nlsock` and `rustix`, do not appear.
 
 The next step of the job runs the same program against six altered copies
 of the file:

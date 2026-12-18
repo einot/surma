@@ -208,7 +208,7 @@ jobs:
         working-directory: agent/fuzz
     env:
       FUZZ_TRIPLE: x86_64-unknown-linux-gnu
-      FUZZ_TARGETS: ruleset_decode ruleset_verify ruleset_validator ipc_frame ipc_session
+      FUZZ_TARGETS: ruleset_decode ruleset_verify ruleset_validator ipc_frame ipc_session nft_acks nft_events nft_marker nft_read
       FUZZ_SECONDS: "30"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -472,11 +472,12 @@ jobs:
             fi
           done
 
-      # Seeds generated from testdata/ruleset/vectors.txt and the worked
-      # examples of spec §24, and the regression inputs committed under
-      # agent/fuzz/regressions/, written out as files. The corpus tool's
-      # targets, the binaries the build produced and this job's list must be
-      # the same.
+      # Seeds generated from testdata/ruleset/vectors.txt, from the worked
+      # examples of spec §24 and, for the nft_ targets, by the harness's own
+      # netlink writer and marker formatter (ADR 0003, D6), and the
+      # regression inputs committed under agent/fuzz/regressions/, written
+      # out as files. The corpus tool's targets, the binaries the build
+      # produced and this job's list must be the same.
       - name: Seed corpora and regression inputs
         run: |
           set -u
@@ -547,6 +548,7 @@ jobs:
           trap 'echo "::$token::"' EXIT
           w="$RUNNER_TEMP/fuzz"
           mkdir -p "$w/logs"
+          provisional=""
           for t in $FUZZ_TARGETS; do
             unset max_len cov_floor
             case "$t" in
@@ -555,6 +557,15 @@ jobs:
               ruleset_validator) max_len=4096; cov_floor=720 ;;
               ipc_frame) max_len=300; cov_floor=1430 ;;
               ipc_session) max_len=8192; cov_floor=1640 ;;
+              # PROVISIONAL floors for the nft_ targets: half of a local
+              # INITED figure. Each adds its target to $provisional, and the
+              # step fails after the loop while that is not empty. The
+              # commit that sets the final floors removes the variable, the
+              # check and this comment (ADR 0003, assumption 28).
+              nft_acks) max_len=1024; cov_floor=60; provisional="$provisional $t" ;;
+              nft_events) max_len=4096; cov_floor=180; provisional="$provisional $t" ;;
+              nft_marker) max_len=128; cov_floor=90; provisional="$provisional $t" ;;
+              nft_read) max_len=8192; cov_floor=670; provisional="$provisional $t" ;;
               *) echo "No -max_len or coverage floor for $t"; exit 1 ;;
             esac
             log="$w/logs/$t.log"
@@ -604,6 +615,11 @@ jobs:
               exit 1
             fi
           done
+          if [ -n "$provisional" ]; then
+            echo "Every target passed, but these coverage floors are provisional:$provisional."
+            echo "Set them from the INITED figures above, as ADR 0003, assumption 28 says. The job fails until then."
+            exit 1
+          fi
 
       # After a failure, prints each crashing input as hex with the command
       # that saves it as a regression input (docs/development.md). Workflow
