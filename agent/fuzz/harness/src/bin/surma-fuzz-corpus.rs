@@ -18,9 +18,10 @@ fn name_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
 }
 
-/// Names the target and the seed if the harness function panics while this
-/// is alive. The panic is not caught: it still ends the tool. Both names
-/// have been checked against `[a-z0-9_-]+`.
+/// Names the target and the seed if a panic unwinds while this is alive, as
+/// in `run_session` or a harness function. The panic is not caught: it still
+/// ends the tool. The seed name has been checked against `[a-z0-9_-]+`, and
+/// the target name is one of `TARGETS`.
 struct PanicNames<'a>(&'a str, &'a str);
 
 impl Drop for PanicNames<'_> {
@@ -65,14 +66,11 @@ fn run(out: &Path) -> Result<(), String> {
                     s.bytes.len()
                 ));
             }
+            let _guard = PanicNames(target, &s.name);
             if let Some(exp) = &s.expected {
                 exp.check(&s.name, &run_session(&s.bytes))?;
             }
-            let ran = {
-                let _guard = PanicNames(target, &s.name);
-                run_target(target, &s.bytes)
-            };
-            let Some(ran) = ran else {
+            let Some(ran) = run_target(target, &s.bytes) else {
                 return Err(format!("no harness function for {target}"));
             };
             match (&s.nft, ran) {
