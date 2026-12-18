@@ -56,6 +56,9 @@ struct Wire {
     inbox: VecDeque<In>,
     waits: Vec<bool>,
     send_error: Option<u16>,
+    /// Fails the send of one kind of request: its `NFT_MSG_*` number and an
+    /// errno. The datagram is recorded in `sent`, nothing is served.
+    refuse: Option<(u16, u16)>,
     /// Builds the replies to a batch from the seq of its last NEWRULE.
     reply: Option<fn(u32) -> Vec<In>>,
     /// Builds the replies to any datagram (the read requests).
@@ -106,6 +109,10 @@ impl Socket for Sock {
         w.record_io(Op::Send);
         w.sent.push(datagram.to_vec());
         if let Some(errno) = w.send_error {
+            return Err(errno);
+        }
+        let refused = w.refuse.filter(|(msg, _)| request(datagram).msg == *msg);
+        if let Some((_, errno)) = refused {
             return Err(errno);
         }
         if let Some(reply) = w.reply {
@@ -1190,6 +1197,276 @@ fn an_error_reply_fails_the_read_unless_the_generation_changed() {
                 let errno = u16::try_from(errno).unwrap();
                 assert_eq!(result, Err(QueryError { errno }), "request {target}");
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Failures that are not error replies (spec §25 Reading the table; ADR 0002
+// assumption 37 and "Public API for tests")
+// ---------------------------------------------------------------------------
+
+const ALL_FIVE: [u16; 5] = [GETTABLE, GETCHAIN, GETRULE, GETSET, GETSETELEM];
+const THE_FOUR_DUMPS: [u16; 4] = [GETCHAIN, GETRULE, GETSET, GETSETELEM];
+
+fn changed_generation() -> Model {
+    Model {
+        generations: vec![7, 8],
+        ..surma_model()
+    }
+}
+
+fn unchanged_generation() -> Model {
+    Model {
+        generations: vec![7],
+        ..surma_model()
+    }
+}
+
+/// Answers `target` with `answer` and every other request honestly.
+fn read_target(
+    model: Model,
+    target: u16,
+    mut answer: impl FnMut(&Req, Vec<Vec<u8>>) -> Vec<In> + 'static,
+) -> (Result<(), QueryError>, Observed, Rig) {
+    read_with(model, move |q, replies| {
+        if q.msg == target {
+            answer(q, replies)
+        } else {
+            honest(q, replies)
+        }
+    })
+}
+
+/// Like `read_with` with every request honestly answered, except that the send
+/// of the requests with this message number fails with this errno.
+fn read_refusing(model: Model, refuse: (u16, u16)) -> (Result<(), QueryError>, Observed, Rig) {
+    let mut r = rig();
+    r.command.borrow_mut().refuse = Some(refuse);
+    serve(&mut r, model, honest);
+    let mut out = Observed::new();
+    let result = r.kernel.read_table(&mut out);
+    (result, out, r)
+}
+
+/// A fault with nothing queued after it, so that the last GETGEN is not given
+/// a stale datagram instead of its own answer.
+fn faulted(fault: Fault, replies: Vec<Vec<u8>>) -> Vec<In> {
+    let mut out = faulty(fault, replies);
+    if matches!(fault, Fault::WrongSeq | Fault::WrongType | Fault::Truncated) {
+        out.truncate(1);
+    }
+    out
+}
+
+/// The read failed, and the last GETGEN was asked and answered by its own
+/// reply. The errno is not checked: the spec does not fix it.
+fn assert_failed_read(result: &Result<(), QueryError>, rig: &Rig, what: &str) {
+    assert!(
+        result.is_err(),
+        "{what}: the read must fail, got {result:?}"
+    );
+    let queued = rig.command.borrow().inbox.len();
+    assert_eq!(queued, 0, "{what}: datagrams left in the inbox");
+    let kinds: Vec<u16> = requests(rig).iter().map(|q| q.msg).collect();
+    let gens = kinds.iter().filter(|msg| **msg == GETGEN).count();
+    assert_eq!(gens, 2, "{what}: two GETGENs expected, requests {kinds:?}");
+    assert_eq!(
+        kinds.last(),
+        Some(&GETGEN),
+        "{what}: the last request must be GETGEN, requests {kinds:?}"
+    );
+}
+
+// Must fail before the fix.
+
+#[test]
+fn a_wrong_sequence_number_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        for fault in [Fault::WrongSeq, Fault::WrongSeqAtTheEnd] {
+            let (result, _, r) = read_target(changed_generation(), target, move |_, replies| {
+                faulted(fault, replies)
+            });
+            let what = format!("{fault:?} on request {target}");
+            assert_failed_read(&result, &r, &what);
+        }
+    }
+}
+
+#[test]
+fn an_unexpected_type_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_target(changed_generation(), target, |_, replies| {
+            faulted(Fault::WrongType, replies)
+        });
+        let what = format!("WrongType on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn a_truncated_datagram_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_target(changed_generation(), target, |_, replies| {
+            faulted(Fault::Truncated, replies)
+        });
+        let what = format!("Truncated on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn a_missing_reply_or_end_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_target(changed_generation(), target, |_, replies| {
+            faulted(Fault::Silence, replies)
+        });
+        let what = format!("Silence on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+    for target in THE_FOUR_DUMPS {
+        let (result, _, r) = read_target(changed_generation(), target, |q, mut replies| {
+            replies.pop();
+            honest(q, replies)
+        });
+        let what = format!("a dump without its last datagram on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn a_receive_error_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        for errno in [5u16, 105] {
+            let (result, _, r) = read_target(changed_generation(), target, move |_, _| {
+                vec![In::Fail(errno)]
+            });
+            let what = format!("receive error {errno} on request {target}");
+            assert_failed_read(&result, &r, &what);
+        }
+    }
+}
+
+#[test]
+fn a_send_error_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_refusing(changed_generation(), (target, 5));
+        let what = format!("send error 5 on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn an_error_message_with_error_0_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_target(changed_generation(), target, |q, _| {
+            vec![In::Data(errno_reply(q, 0))]
+        });
+        let what = format!("NLMSG_ERROR with error 0 on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn a_receive_error_enoent_is_not_an_absent_table() {
+    let (result, _, r) = read_target(unchanged_generation(), GETTABLE, |_, _| vec![In::Fail(2)]);
+    assert_failed_read(&result, &r, "receive error 2 on GETTABLE");
+}
+
+#[test]
+fn a_receive_error_enoent_is_not_an_absent_table_although_the_generation_changed() {
+    let (result, _, r) = read_target(changed_generation(), GETTABLE, |_, _| vec![In::Fail(2)]);
+    assert_failed_read(&result, &r, "receive error 2 on GETTABLE");
+}
+
+#[test]
+fn a_send_error_enoent_is_not_an_absent_table_although_the_generation_changed() {
+    let (result, _, r) = read_refusing(changed_generation(), (GETTABLE, 2));
+    assert_failed_read(&result, &r, "send error 2 on GETTABLE");
+}
+
+// Must already pass before the fix: they stop the fix from going too far.
+
+#[test]
+fn a_send_error_enoent_is_not_an_absent_table() {
+    let (result, _, r) = read_refusing(unchanged_generation(), (GETTABLE, 2));
+    assert_failed_read(&result, &r, "send error 2 on GETTABLE");
+}
+
+#[test]
+fn a_dump_that_ends_with_an_error_is_an_error_reply() {
+    for target in THE_FOUR_DUMPS {
+        for changed in [false, true] {
+            let model = if changed {
+                changed_generation()
+            } else {
+                unchanged_generation()
+            };
+            let (result, out, _) = read_target(model, target, |q, _| {
+                let done = nlmsg(
+                    NLMSG_DONE,
+                    NLM_F_MULTI,
+                    q.seq,
+                    PORT_ID,
+                    &(-16i32).to_le_bytes(),
+                );
+                vec![In::Data(done)]
+            });
+            let what = format!("NLMSG_DONE with error -16 on request {target}, changed {changed}");
+            if changed {
+                assert_eq!(result, Ok(()), "{what}");
+                assert!(out.inconsistent, "{what}");
+            } else {
+                assert_eq!(result, Err(QueryError { errno: 16 }), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_error_reply_enoent_to_gettable_is_an_absent_table() {
+    for changed in [false, true] {
+        let base = if changed {
+            changed_generation()
+        } else {
+            unchanged_generation()
+        };
+        let model = Model {
+            table_flags: None,
+            ..base
+        };
+        let (result, out, r) = read_with(model, honest);
+        let what = format!("ENOENT to GETTABLE, changed {changed}");
+        assert_eq!(result, Ok(()), "{what}");
+        if changed {
+            assert!(!out.present, "{what}");
+            assert!(out.inconsistent, "{what}");
+            assert!(out.chains.is_empty(), "{what}");
+            assert!(out.sets.is_empty(), "{what}");
+        } else {
+            assert_eq!(out, Observed::new(), "{what}");
+        }
+        let kinds: Vec<u16> = requests(&r).iter().map(|q| q.msg).collect();
+        assert_eq!(kinds, [GETGEN, GETTABLE, GETGEN], "{what}");
+    }
+}
+
+#[test]
+fn an_error_reply_beyond_the_errno_range_is_still_an_error_reply() {
+    for changed in [false, true] {
+        let model = if changed {
+            changed_generation()
+        } else {
+            unchanged_generation()
+        };
+        let (result, out, _) =
+            read_target(model, GETSET, |q, _| vec![In::Data(errno_reply(q, 70_000))]);
+        let what = format!("error 70000 on GETSET, changed {changed}");
+        if changed {
+            assert_eq!(result, Ok(()), "{what}");
+            assert!(out.inconsistent, "{what}");
+        } else {
+            assert!(result.is_err(), "{what}");
         }
     }
 }
