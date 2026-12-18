@@ -273,7 +273,7 @@ fn check_step(ctx: &str, msg: &[u8], r: &Reply, rig: &Rig, before: &Before) {
     // OK bodies have the §19 sizes.
     if r.status == Ok {
         let want = match r.op() {
-            0x83 => 77,
+            0x83 => 81,
             0x94 => 40,
             _ => 0,
         };

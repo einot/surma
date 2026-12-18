@@ -379,6 +379,7 @@ fn fresh_status() -> Status {
         max_sets: 1024,
         max_set_elements: 16384,
         max_rules: 4096,
+        max_icmp_types: 4096,
     }
 }
 
@@ -1277,7 +1278,15 @@ fn status_reports_the_configured_limits() {
     };
     let mut b = NftBackend::new(host(), limits, Fake::new(absent())).unwrap();
     let s = b.status();
-    assert_eq!((s.max_sets, s.max_set_elements, s.max_rules), (16, 32, 48));
+    assert_eq!(
+        (
+            s.max_sets,
+            s.max_set_elements,
+            s.max_rules,
+            s.max_icmp_types
+        ),
+        (16, 32, 48, 64)
+    );
 }
 
 // ---------------------------------------------------------------------------
