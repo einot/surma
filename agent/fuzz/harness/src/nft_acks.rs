@@ -60,46 +60,55 @@ fn run(input: &Input<'_>) -> Result<(), ApplyFailure> {
     c.finish()
 }
 
-/// What `finish` returns, by the model.
+/// Oracle for the outcome of a batch: spec §25 (Outcome of a batch); ADR 0002 section 5 and
+/// the `AckCollector::finish` rule.
 fn model(input: &Input<'_>) -> Result<(), ApplyFailure> {
     let mut refusal: Option<u16> = None;
-    let mut acks = 0u32;
+    let mut acks: u32 = 0;
     let mut other = false;
     for item in &input.items {
-        let Item::Datagram(d) = item else {
+        let datagram = match item {
+            Item::Errno(_) => {
+                other = true;
+                continue;
+            }
+            Item::Datagram(d) => *d,
+        };
+        if datagram.is_empty() {
             other = true;
             continue;
-        };
-        if d.is_empty() {
-            other = true;
         }
-        let mut rest = *d;
+        let mut rest = datagram;
         while !rest.is_empty() {
-            let Ok((m, tail)) = nl::split(rest) else {
+            let Ok((msg, after)) = nl::split(rest) else {
                 other = true;
                 break;
             };
-            rest = tail;
-            let error = nl::ne_i32(m.body, 0);
-            match error {
-                Some(error) if m.ty == nl::ERROR && m.body.len() >= 20 => {
-                    let echo = nl::ne_u32(m.body, 12);
-                    if error < 0 {
-                        refusal.get_or_insert(nl::errno(error));
-                    } else if error == 0 && m.seq == input.ack_seq && echo == Some(input.ack_seq) {
-                        acks += 1;
-                    } else {
-                        other = true;
+            rest = after;
+            let reply = if msg.ty == nl::ERROR && msg.body.len() >= 20 {
+                nl::ne_i32(msg.body, 0).zip(nl::ne_u32(msg.body, 12))
+            } else {
+                None
+            };
+            match reply {
+                Some((err, _)) if err < 0 => {
+                    if refusal.is_none() {
+                        refusal = Some(u16::try_from(err.unsigned_abs()).unwrap_or(0));
                     }
+                }
+                Some((0, echoed)) if msg.seq == input.ack_seq && echoed == input.ack_seq => {
+                    acks += 1;
                 }
                 _ => other = true,
             }
         }
     }
-    match refusal {
-        Some(errno) => Err(ApplyFailure::Refused { errno }),
-        None if acks == 1 && !other => Ok(()),
-        None => Err(ApplyFailure::Ambiguous),
+    if let Some(errno) = refusal {
+        Err(ApplyFailure::Refused { errno })
+    } else if acks == 1 && !other {
+        Ok(())
+    } else {
+        Err(ApplyFailure::Ambiguous)
     }
 }
 

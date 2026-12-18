@@ -12,70 +12,43 @@ use crate::spec::check_tables;
 /// The longest marker.
 const MAX_LEN: usize = 112;
 
-/// A decimal number: non-empty, no leading `0` unless exactly `0`, and a
-/// value that fits in a u64, checked without overflow.
-fn number(t: &[u8]) -> Option<(u64, &[u8])> {
-    let n = t.iter().take_while(|b| b.is_ascii_digit()).count();
-    let (digits, rest) = t.split_at(n);
-    if digits.is_empty() || (digits.len() > 1 && digits.first() == Some(&b'0')) {
-        return None;
-    }
-    let mut value = 0u64;
-    for d in digits {
-        value = value
-            .checked_mul(10)?
-            .checked_add(u64::from(d.checked_sub(b'0')?))?;
-    }
-    Some((value, rest))
-}
-
-fn lower_hex(d: u8) -> Option<u8> {
-    match d {
-        b'0'..=b'9' => d.checked_sub(b'0'),
-        b'a'..=b'f' => d.checked_sub(b'a')?.checked_add(10),
-        _ => None,
-    }
-}
-
-/// The marker the rules describe, if `t` is one.
+/// Oracle for the marker grammar: spec §25 (Comments, log prefixes and the marker),
+/// §42 (Table marker); ADR 0002 section 4 and revision R5 (112-byte limit binds reading).
 fn recognise(t: &[u8]) -> Option<Marker> {
-    if t.len() > MAX_LEN || !t.iter().all(|b| (0x20..=0x7e).contains(b)) {
+    if t.len() > 112 || t.iter().any(|b| !(0x20..=0x7E).contains(b)) {
         return None;
     }
     let rest = t.strip_prefix(b"surma1 g=")?;
-    let (generation, rest) = number(rest)?;
+    let (generation, rest) = decimal(rest)?;
     let rest = rest.strip_prefix(b" s=")?;
-    let (schema, rest) = number(rest)?;
-    let schema = u16::try_from(schema).ok().filter(|s| *s >= 1)?;
+    let (schema, rest) = decimal(rest)?;
+    let schema = u16::try_from(schema).ok().filter(|s| *s != 0)?;
     let rest = rest.strip_prefix(b" m=")?;
-    let (mode, rest) = match rest.split_first()? {
-        (b'e', r) => (Mode::Enforce, r),
-        (b'a', r) => (Mode::Audit, r),
+    let (m, rest) = rest.split_first()?;
+    let mode = match m {
+        b'e' => Mode::Enforce,
+        b'a' => Mode::Audit,
         _ => return None,
     };
     let rest = rest.strip_prefix(b" f=")?;
-    let (failsafe, rest) = match rest.split_first()? {
-        (b'0', r) => (false, r),
-        (b'1', r) => (true, r),
+    let (f, rest) = rest.split_first()?;
+    let failsafe = match f {
+        b'0' => false,
+        b'1' => true,
         _ => return None,
     };
     let rest = rest.strip_prefix(b" d=")?;
-    if rest.len() < 64 {
-        return None;
-    }
-    let (hex, tail) = rest.split_at(64);
+    let (hex, tail) = rest.split_at_checked(64)?;
     let mut digest = [0u8; 32];
-    for (out, pair) in digest.iter_mut().zip(hex.chunks_exact(2)) {
-        let (Some(&high), Some(&low)) = (pair.first(), pair.get(1)) else {
-            return None;
-        };
-        let high = lower_hex(high)?;
-        let low = lower_hex(low)?;
-        *out = high.checked_mul(16)?.checked_add(low)?;
+    for (out, pair) in digest.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
-    // The current schema takes nothing after the digest; another schema may
-    // append fields, each after a space.
-    if !tail.is_empty() && (schema == 1 || !tail.starts_with(b" ")) {
+    let tail_ok = if schema == 1 {
+        tail.is_empty()
+    } else {
+        tail.is_empty() || tail.first() == Some(&b' ')
+    };
+    if !tail_ok {
         return None;
     }
     Some(Marker {
@@ -85,6 +58,48 @@ fn recognise(t: &[u8]) -> Option<Marker> {
         failsafe,
         digest,
     })
+}
+
+/// A non-empty run of decimal digits without a leading zero (`0` alone is fine), at most
+/// 2^64-1; returns the value and what follows the run.
+fn decimal(t: &[u8]) -> Option<(u64, &[u8])> {
+    let n = t.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (digits, rest) = t.split_at(n);
+    if digits.is_empty() || (digits.len() > 1 && digits.first() == Some(&b'0')) {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for d in digits {
+        v = v.checked_mul(10)?.checked_add(u64::from(*d - b'0'))?;
+    }
+    Some((v, rest))
+}
+
+/// One lowercase hex digit.
+fn nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// A marker (or none) for an oracle message: the digest is printed as hex.
+fn describe(m: &Option<Marker>) -> String {
+    let Some(m) = m else {
+        return "none".to_owned();
+    };
+    let mode = match m.mode {
+        Mode::Enforce => "enforce",
+        Mode::Audit => "audit",
+    };
+    format!(
+        "generation {} schema {} mode {mode} failsafe {} digest {}",
+        m.generation,
+        m.schema,
+        m.failsafe,
+        to_hex(&m.digest)
+    )
 }
 
 /// What `Marker::parse` gives, for the seed check.
@@ -100,7 +115,9 @@ pub fn nft_marker(data: &[u8]) {
     let want = recognise(data);
     oracle!(
         got == want,
-        "Marker::parse gave {got:?}, the rules say {want:?}: {}",
+        "Marker::parse gave {}, the rules say {}: {}",
+        describe(&got),
+        describe(&want),
         to_hex(data)
     );
     let Some(m) = got else { return };

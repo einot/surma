@@ -192,11 +192,6 @@ pub(crate) fn count(attrs: &[(u16, &[u8])], ty: u16) -> usize {
     attrs.iter().filter(|(t, _)| *t == ty).count()
 }
 
-/// Whether any of the types appears twice.
-pub(crate) fn dup(attrs: &[(u16, &[u8])], tys: &[u16]) -> bool {
-    tys.iter().any(|t| count(attrs, *t) > 1)
-}
-
 /// Overwrites `nlmsg_seq` of every framed message of a datagram, stopping at
 /// a defect.
 pub(crate) fn stamp(datagram: &mut [u8], seq: u32) {

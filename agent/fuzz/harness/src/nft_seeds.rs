@@ -520,7 +520,13 @@ fn marker_case(name: &str, text: Vec<u8>, want: Option<Marker>) -> Seed {
 pub(crate) fn marker() -> Vec<Seed> {
     let h = to_hex(&digest0());
     let enforce = |generation: u64, schema: u16| {
-        Some(marker_value(generation, schema, Mode::Enforce, false, digest0()))
+        Some(marker_value(
+            generation,
+            schema,
+            Mode::Enforce,
+            false,
+            digest0(),
+        ))
     };
     let current = format!("surma1 g=42 s=1 m=e f=0 d={h}");
     let longest = format!("surma1 g=18446744073709551615 s=65535 m=e f=0 d={h}");
@@ -538,7 +544,11 @@ pub(crate) fn marker() -> Vec<Seed> {
     seeds.push(marker_case("longest", longest.clone().into_bytes(), want));
     let text = format!("surma1 g=1 s=2 m=e f=0 d={h} x=1");
     let want = enforce(1, 2);
-    seeds.push(marker_case("later-schema-appended", text.into_bytes(), want));
+    seeds.push(marker_case(
+        "later-schema-appended",
+        text.into_bytes(),
+        want,
+    ));
     let text = format!("surma1 g=1 s=1 m=e f=0 d={h} x=1");
     seeds.push(marker_case("current-appended", text.into_bytes(), None));
     let text = format!("surma1 g=042 s=1 m=e f=0 d={h}");
@@ -566,6 +576,7 @@ pub(crate) fn marker() -> Vec<Seed> {
 // nft_read
 
 /// One item of the fake command socket's script.
+#[derive(Clone)]
 enum Script {
     /// A datagram whose messages get the last request's sequence number.
     Stamped(Vec<u8>),
@@ -607,10 +618,7 @@ fn error_reply(error: i32) -> Vec<u8> {
 }
 
 fn newtable(flags: u32) -> Vec<u8> {
-    let attributes = [
-        table_attr(nl::SURMA),
-        nl::be32_attr(nl::TABLE_FLAGS, flags),
-    ];
+    let attributes = [table_attr(nl::SURMA), nl::be32_attr(nl::TABLE_FLAGS, flags)];
     nl::nf_msg(nl::NEWTABLE, 0, nl::FAMILY_INET, &attributes)
 }
 
@@ -723,10 +731,7 @@ fn empty_dump() -> Vec<Script> {
 
 /// GETGEN and GETTABLE answered: generation 42, the table present.
 fn head() -> Vec<Script> {
-    vec![
-        Script::Stamped(gen_note(42)),
-        Script::Stamped(newtable(0)),
-    ]
+    vec![Script::Stamped(gen_note(42)), Script::Stamped(newtable(0))]
 }
 
 fn t_chains(interrupted: bool) -> Vec<Script> {
@@ -948,7 +953,12 @@ pub(crate) fn read() -> Vec<Seed> {
     let want = exact(t_observed(true));
     seeds.push(read_case("interrupted", 0, t_script(true, 42), want));
     let want = exact(t_observed(true));
-    seeds.push(read_case("generation-changed", 0, t_script(false, 43), want));
+    seeds.push(read_case(
+        "generation-changed",
+        0,
+        t_script(false, 43),
+        want,
+    ));
 
     // A set dump that fails with ENOENT, the generation changed or not.
     let set_enoent = |last: u32| {

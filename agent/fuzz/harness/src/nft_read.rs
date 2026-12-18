@@ -751,7 +751,11 @@ impl<'a> Walk<'a, '_> {
                     }
                 }
                 nl::GETSETELEM if sets => {
-                    let value = sent.req.attrs.get(1).and_then(|(_, v)| v.strip_suffix(&[0]));
+                    let value = sent
+                        .req
+                        .attrs
+                        .get(1)
+                        .and_then(|(_, v)| v.strip_suffix(&[0]));
                     let index = value.and_then(|v| pending.iter().position(|p| p.as_bytes() == v));
                     let Some(index) = index else {
                         self.fail("a set element request for a set not asked for");
@@ -860,16 +864,22 @@ fn model_name(value: &[u8]) -> Res<String> {
     })
 }
 
+/// The only attribute of a type: `None` if absent, unspecified if it appears twice. Called
+/// where the attribute is consulted, so a duplicate elsewhere does not matter.
+fn only<'a>(attrs: &[(u16, &'a [u8])], ty: u16) -> Res<Option<&'a [u8]>> {
+    if nl::count(attrs, ty) > 1 {
+        return Err(Stop::Unspec);
+    }
+    Ok(nl::first(attrs, ty))
+}
+
 /// The hook number and priority of a nested HOOK attribute.
 fn hook_of(hook: &[u8]) -> Res<(u32, u32)> {
     let nested = nl::attrs(hook).ok_or(Stop::Failure)?;
-    if nl::dup(&nested, &[nl::HOOK_NUM, nl::HOOK_PRIORITY]) {
-        return Err(Stop::Unspec);
-    }
-    let number = nl::first(&nested, nl::HOOK_NUM)
+    let number = only(&nested, nl::HOOK_NUM)?
         .and_then(nl::be32)
         .ok_or(Stop::Failure)?;
-    let priority = nl::first(&nested, nl::HOOK_PRIORITY)
+    let priority = only(&nested, nl::HOOK_PRIORITY)?
         .and_then(nl::be32)
         .ok_or(Stop::Failure)?;
     Ok((number, priority))
@@ -879,15 +889,12 @@ fn visit_chain(obs: &mut Observed, family: u8, stream: &[u8]) -> Res<()> {
     let Some(attrs) = table_object(family, stream)? else {
         return Ok(());
     };
-    if nl::dup(&attrs, &[nl::CHAIN_NAME, nl::CHAIN_HOOK, nl::CHAIN_POLICY]) {
-        return Err(Stop::Unspec);
-    }
-    let name = nl::first(&attrs, nl::CHAIN_NAME).ok_or(Stop::Failure)?;
-    let base = match nl::first(&attrs, nl::CHAIN_HOOK) {
+    let name = only(&attrs, nl::CHAIN_NAME)?.ok_or(Stop::Failure)?;
+    let base = match only(&attrs, nl::CHAIN_HOOK)? {
         None => None,
         Some(hook) => {
             let (number, priority) = hook_of(hook)?;
-            let policy = match nl::first(&attrs, nl::CHAIN_POLICY) {
+            let policy = match only(&attrs, nl::CHAIN_POLICY)? {
                 None => Policy::Accept,
                 Some(v) => {
                     if nl::be32(v).ok_or(Stop::Failure)? == NF_DROP {
@@ -919,14 +926,15 @@ fn visit_chain(obs: &mut Observed, family: u8, stream: &[u8]) -> Res<()> {
     Ok(())
 }
 
-/// The comment of a rule: `[0, n, v...]` with `n == v.len()` and `v` ending
-/// in a NUL gives `v` without it; anything else gives nothing.
+/// Oracle for the recorded rule comment: spec §25 (Comments, log prefixes and the marker);
+/// ADR 0002 (`read_table`, `meta_comments`): exactly one type-0 TLV whose length byte equals
+/// the rest and whose text ends with a NUL.
 fn comment_text(userdata: Option<&[u8]>) -> Vec<u8> {
-    match userdata {
-        Some([0, n, v @ ..]) if usize::from(*n) == v.len() => match v.split_last() {
-            Some((0, text)) => text.to_vec(),
-            _ => Vec::new(),
-        },
+    let Some([0, len, value @ ..]) = userdata else {
+        return Vec::new();
+    };
+    match value.split_last() {
+        Some((0, text)) if usize::from(*len) == value.len() => text.to_vec(),
         _ => Vec::new(),
     }
 }
@@ -935,15 +943,12 @@ fn visit_rule(m: &mut TableModel, family: u8, stream: &[u8]) -> Res<()> {
     let Some(attrs) = table_object(family, stream)? else {
         return Ok(());
     };
-    if nl::dup(&attrs, &[nl::RULE_CHAIN, nl::RULE_USERDATA]) {
-        return Err(Stop::Unspec);
-    }
-    let chain = nl::string(nl::first(&attrs, nl::RULE_CHAIN).ok_or(Stop::Failure)?);
+    let chain = nl::string(only(&attrs, nl::RULE_CHAIN)?.ok_or(Stop::Failure)?);
     m.rule_chains.push(chain.to_vec());
     if chain == META_CHAIN && m.obs.meta_comments.len() < MAX_COMMENTS {
         m.obs
             .meta_comments
-            .push(comment_text(nl::first(&attrs, nl::RULE_USERDATA)));
+            .push(comment_text(only(&attrs, nl::RULE_USERDATA)?));
     }
     Ok(())
 }
@@ -952,11 +957,8 @@ fn visit_set(obs: &mut Observed, family: u8, stream: &[u8]) -> Res<()> {
     let Some(attrs) = table_object(family, stream)? else {
         return Ok(());
     };
-    if nl::dup(&attrs, &[nl::SET_NAME, nl::SET_FLAGS]) {
-        return Err(Stop::Unspec);
-    }
-    let name = nl::first(&attrs, nl::SET_NAME).ok_or(Stop::Failure)?;
-    let flags = match nl::first(&attrs, nl::SET_FLAGS) {
+    let name = only(&attrs, nl::SET_NAME)?.ok_or(Stop::Failure)?;
+    let flags = match only(&attrs, nl::SET_FLAGS)? {
         None => 0,
         Some(v) => nl::be32(v).ok_or(Stop::Failure)?,
     };
@@ -975,10 +977,7 @@ fn visit_elements(count: &mut u32, family: u8, stream: &[u8]) -> Res<()> {
     let Some(attrs) = table_object(family, stream)? else {
         return Ok(());
     };
-    if nl::dup(&attrs, &[nl::LIST_ELEMENTS]) {
-        return Err(Stop::Unspec);
-    }
-    let Some(list) = nl::first(&attrs, nl::LIST_ELEMENTS) else {
+    let Some(list) = only(&attrs, nl::LIST_ELEMENTS)? else {
         return Ok(());
     };
     for (ty, element) in nl::attrs(list).ok_or(Stop::Failure)? {
@@ -986,10 +985,7 @@ fn visit_elements(count: &mut u32, family: u8, stream: &[u8]) -> Res<()> {
             return Err(Stop::Unspec);
         }
         let element = nl::attrs(element).ok_or(Stop::Failure)?;
-        if nl::dup(&element, &[nl::ELEM_FLAGS]) {
-            return Err(Stop::Unspec);
-        }
-        let flags = match nl::first(&element, nl::ELEM_FLAGS) {
+        let flags = match only(&element, nl::ELEM_FLAGS)? {
             None => 0,
             Some(v) => nl::be32(v).ok_or(Stop::Failure)?,
         };
@@ -1000,22 +996,29 @@ fn visit_elements(count: &mut u32, family: u8, stream: &[u8]) -> Res<()> {
     Ok(())
 }
 
+/// Oracle for a foreign base chain: spec §25 (Reading the table, last paragraph) and §42;
+/// ADR 0002 (`foreign_base_chains`): hook 1 or 3, family inet/ip/ip6, not table `inet surma`.
+fn is_foreign_base_chain(family: u8, hook: Option<u32>, table: Option<&[u8]>) -> bool {
+    let on_our_hooks = matches!(hook, Some(1 | 3));
+    let family_ok = matches!(family, nl::FAMILY_INET | nl::FAMILY_IPV4 | nl::FAMILY_IPV6);
+    let ours = family == nl::FAMILY_INET && table.map(nl::string) == Some(nl::SURMA);
+    on_our_hooks && family_ok && !ours
+}
+
 /// Counts the base chains of other tables on the helper's hooks. Every
 /// chain of any family has its HOOK parsed.
 fn visit_foreign(count: &mut u16, family: u8, stream: &[u8]) -> Res<()> {
     let attrs = nl::attrs(stream).ok_or(Stop::Failure)?;
-    if nl::dup(&attrs, &[nl::TABLE_NAME, nl::CHAIN_HOOK]) {
-        return Err(Stop::Unspec);
-    }
-    let hook = match nl::first(&attrs, nl::CHAIN_HOOK) {
+    let hook = match only(&attrs, nl::CHAIN_HOOK)? {
         None => None,
         Some(h) => Some(hook_of(h)?.0),
     };
-    let filtering = [nl::FAMILY_INET, nl::FAMILY_IPV4, nl::FAMILY_IPV6].contains(&family);
-    let ours = matches!(hook, Some(HOOK_LOCAL_IN | HOOK_LOCAL_OUT));
-    let surma = family == nl::FAMILY_INET
-        && nl::first(&attrs, nl::TABLE_NAME).is_some_and(|t| nl::string(t) == nl::SURMA);
-    if filtering && ours && !surma {
+    let table = if family == nl::FAMILY_INET {
+        only(&attrs, nl::TABLE_NAME)?
+    } else {
+        nl::first(&attrs, nl::TABLE_NAME)
+    };
+    if is_foreign_base_chain(family, hook, table) {
         *count = count.saturating_add(1);
     }
     Ok(())
@@ -1140,7 +1143,9 @@ fn verify(data: &[u8], run: &Run) {
         match result {
             CallResult::Table(got) => {
                 if let Some(want) = w.walk_table() {
-                    check(data, "read_table", want, got, observed_diff, |o| o.inconsistent);
+                    check(data, "read_table", want, got, observed_diff, |o| {
+                        o.inconsistent
+                    });
                 }
             }
             CallResult::Generation(got) => {
@@ -1154,7 +1159,9 @@ fn verify(data: &[u8], run: &Run) {
                         Some(n) => Expect::Reads(n),
                         None => Expect::Fails,
                     };
-                    check(data, "foreign_base_chains", want, got, number_diff, |_| false);
+                    check(data, "foreign_base_chains", want, got, number_diff, |_| {
+                        false
+                    });
                 }
             }
         }
