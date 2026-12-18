@@ -1278,7 +1278,7 @@ fn assert_failed_read(result: &Result<(), QueryError>, rig: &Rig, what: &str) {
     );
 }
 
-// Must fail before the fix.
+// A failure that is not an error reply from the kernel is a failed read, whatever the generation.
 
 #[test]
 fn a_wrong_sequence_number_fails_the_read_although_the_generation_changed() {
@@ -1385,7 +1385,209 @@ fn a_send_error_enoent_is_not_an_absent_table_although_the_generation_changed() 
     assert_failed_read(&result, &r, "send error 2 on GETTABLE");
 }
 
-// Must already pass before the fix: they stop the fix from going too far.
+/// The reply type a read expects to its request.
+fn reply_type(request: u16) -> u16 {
+    match request {
+        GETTABLE => NEWTABLE,
+        GETCHAIN => NEWCHAIN,
+        GETRULE => NEWRULE,
+        GETSET => NEWSET,
+        GETSETELEM => NEWSETELEM,
+        other => panic!("no reply type for request {other}"),
+    }
+}
+
+/// The honest first datagram of a reply, and nothing after it.
+fn first_datagram(replies: Vec<Vec<u8>>) -> Vec<u8> {
+    replies.into_iter().next().unwrap()
+}
+
+/// The honest end of a dump: `NLMSG_DONE` with `NLM_F_MULTI` and an error of 0.
+fn end_of_dump(seq: u32) -> Vec<u8> {
+    nlmsg(NLMSG_DONE, NLM_F_MULTI, seq, PORT_ID, &0i32.to_le_bytes())
+}
+
+#[test]
+fn a_datagram_shorter_than_a_netlink_header_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_target(changed_generation(), target, |_, replies| {
+            let datagram = first_datagram(replies);
+            vec![In::Data(datagram[..10].to_vec())]
+        });
+        let what = format!("a datagram of 10 bytes on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn a_length_beyond_the_datagram_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_target(changed_generation(), target, |_, replies| {
+            let mut datagram = first_datagram(replies);
+            let len = u32::try_from(datagram.len()).unwrap() + 16;
+            datagram[..4].copy_from_slice(&len.to_le_bytes());
+            vec![In::Data(datagram)]
+        });
+        let what = format!("nlmsg_len beyond the datagram on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn a_length_below_the_header_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_target(changed_generation(), target, |_, replies| {
+            let mut datagram = first_datagram(replies);
+            datagram[..4].copy_from_slice(&8u32.to_le_bytes());
+            vec![In::Data(datagram)]
+        });
+        let what = format!("nlmsg_len 8 on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn an_attribute_shorter_than_its_header_fails_the_read_although_the_generation_changed() {
+    for target in ALL_FIVE {
+        let (result, _, r) = read_target(changed_generation(), target, |q, _| {
+            // nfgenmsg, then an attribute of length 2 (type 1), then padding.
+            let payload = [INET, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0];
+            let dump = q.msg != GETTABLE;
+            let flags = if dump { NLM_F_MULTI } else { 0 };
+            let mut datagram = nlmsg(nft_type(reply_type(q.msg)), flags, q.seq, PORT_ID, &payload);
+            if dump {
+                // The honest end of the dump follows in the same datagram.
+                datagram.extend(end_of_dump(q.seq));
+            }
+            vec![In::Data(datagram)]
+        });
+        let what = format!("an attribute of length 2 on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+#[test]
+fn an_object_without_a_required_attribute_fails_the_read_although_the_generation_changed() {
+    let table = || str_attr(1, "surma");
+    let cases = [
+        (
+            "a chain without its name",
+            GETCHAIN,
+            NEWCHAIN,
+            Obj {
+                family: INET,
+                attrs: vec![table()],
+            },
+        ),
+        (
+            "a rule without its chain",
+            GETRULE,
+            NEWRULE,
+            Obj {
+                family: INET,
+                attrs: vec![table()],
+            },
+        ),
+        (
+            "a set without its name",
+            GETSET,
+            NEWSET,
+            Obj {
+                family: INET,
+                attrs: vec![table(), attr(3, &SET_INTERVAL.to_be_bytes())],
+            },
+        ),
+    ];
+    for (case, target, msg, object) in cases {
+        let (result, _, r) = read_target(changed_generation(), target, move |q, _| {
+            let mut datagram = reply_message(msg, NLM_F_MULTI, q.seq, &object);
+            datagram.extend(end_of_dump(q.seq));
+            vec![In::Data(datagram)]
+        });
+        let what = format!("{case} on request {target}");
+        assert_failed_read(&result, &r, &what);
+    }
+}
+
+/// Reads with the first GETGEN honest and every other request honest; `fail`
+/// answers the second GETGEN.
+fn read_failing_last_getgen(
+    model: Model,
+    mut fail: impl FnMut(&Req, Vec<Vec<u8>>) -> Vec<In> + 'static,
+) -> (Result<(), QueryError>, Rig) {
+    let mut asked = 0u32;
+    let (result, _, r) = read_target(model, GETGEN, move |q, replies| {
+        asked += 1;
+        if asked == 1 {
+            honest(q, replies)
+        } else {
+            fail(q, replies)
+        }
+    });
+    (result, r)
+}
+
+#[test]
+fn an_error_reply_to_the_last_getgen_fails_the_read() {
+    for model in [changed_generation(), unchanged_generation()] {
+        let (result, r) =
+            read_failing_last_getgen(model, |q, _| vec![In::Data(errno_reply(q, 13))]);
+        assert_failed_read(&result, &r, "an error reply to the last GETGEN");
+    }
+}
+
+#[test]
+fn no_reply_to_the_last_getgen_fails_the_read() {
+    for model in [changed_generation(), unchanged_generation()] {
+        let (result, r) = read_failing_last_getgen(model, |_, _| Vec::new());
+        assert_failed_read(&result, &r, "no reply to the last GETGEN");
+    }
+}
+
+#[test]
+fn a_wrong_sequence_number_on_the_last_getgen_fails_the_read() {
+    for model in [changed_generation(), unchanged_generation()] {
+        let (result, r) = read_failing_last_getgen(model, |_, replies| {
+            let mut datagram = first_datagram(replies);
+            let seq = u32::from_le_bytes(datagram[8..12].try_into().unwrap()) + 1;
+            datagram[8..12].copy_from_slice(&seq.to_le_bytes());
+            vec![In::Data(datagram)]
+        });
+        assert_failed_read(&result, &r, "a wrong sequence number on the last GETGEN");
+    }
+}
+
+#[test]
+fn a_receive_error_on_the_last_getgen_fails_the_read() {
+    for model in [changed_generation(), unchanged_generation()] {
+        let (result, r) = read_failing_last_getgen(model, |_, _| vec![In::Fail(5)]);
+        assert_failed_read(&result, &r, "a receive error on the last GETGEN");
+    }
+}
+
+#[test]
+fn an_error_reply_to_the_first_getgen_fails_the_read() {
+    for errno in [13, 2] {
+        for model in [changed_generation(), unchanged_generation()] {
+            let mut asked = 0u32;
+            let (result, _, _) = read_target(model, GETGEN, move |q, replies| {
+                asked += 1;
+                if asked == 1 {
+                    vec![In::Data(errno_reply(q, errno))]
+                } else {
+                    honest(q, replies)
+                }
+            });
+            assert!(
+                result.is_err(),
+                "an error reply with errno {errno} to the first GETGEN is a failed read, got {result:?}"
+            );
+        }
+    }
+}
+
+// Boundaries of that rule: an error reply (a negative NLMSG_DONE, an error beyond the errno
+// range) and an ENOENT to GETTABLE keep their meaning, and a send error is a failed read.
 
 #[test]
 fn a_send_error_enoent_is_not_an_absent_table() {
