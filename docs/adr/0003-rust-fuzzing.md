@@ -792,6 +792,25 @@ earlier ADR, except where an item names a decision of the user.
     figures are taken again from its run, and the floors and the record
     follow, under the rule below. After the review of the floor commit, a
     change on `main` that the branch does not merge obliges nobody.
+    The four floors were set from commit
+    70ea6740a4df089d3cdc0bad8ab0a50bac0a8fc2, merged with `main` at
+    e3d9c7d9e8c3dd6ef5ced59b8f15d97787521be0, in
+    https://github.com/einot/surma/actions/runs/50731677990, attempt 1.
+    The local figures are from a replay of the same commit on
+    aarch64-apple-darwin.
+    - `nft_acks`: local 129, CI 128, floor 100;
+    - `nft_events`: local 428, CI 432, floor 340;
+    - `nft_marker`: local 203, CI 203, floor 160;
+    - `nft_read`: local 1465, CI 1422, floor 1130.
+    The CI figures are those of the `Fuzz` step; the replay step of the
+    same run gave `nft_read` 1421. The floor of `nft_acks` is the 100 that
+    the paragraph below works out, so it would catch a target that stops
+    calling the crate by about one, if at all: that copy was measured
+    locally, not on the runner, and on an earlier harness, on which the
+    intact target replayed at 133 instead of today's 129. Its figure on the
+    current harness was not measured. The seed check (D6) is what catches
+    it.
+
     This procedure covers only these four targets in that pull request and
     is no precedent. The user was asked whether it should be general and
     gave no specific answer, so the session chose the narrow form.

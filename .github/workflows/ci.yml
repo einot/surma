@@ -548,7 +548,6 @@ jobs:
           trap 'echo "::$token::"' EXIT
           w="$RUNNER_TEMP/fuzz"
           mkdir -p "$w/logs"
-          provisional=""
           for t in $FUZZ_TARGETS; do
             unset max_len cov_floor
             case "$t" in
@@ -557,15 +556,10 @@ jobs:
               ruleset_validator) max_len=4096; cov_floor=720 ;;
               ipc_frame) max_len=300; cov_floor=1430 ;;
               ipc_session) max_len=8192; cov_floor=1640 ;;
-              # PROVISIONAL floors for the nft_ targets: half of a local
-              # INITED figure. Each adds its target to $provisional, and the
-              # step fails after the loop while that is not empty. The
-              # commit that sets the final floors removes the variable, the
-              # check and this comment (ADR 0003, assumption 28).
-              nft_acks) max_len=1024; cov_floor=60; provisional="$provisional $t" ;;
-              nft_events) max_len=4096; cov_floor=180; provisional="$provisional $t" ;;
-              nft_marker) max_len=128; cov_floor=90; provisional="$provisional $t" ;;
-              nft_read) max_len=8192; cov_floor=670; provisional="$provisional $t" ;;
+              nft_acks) max_len=1024; cov_floor=100 ;;
+              nft_events) max_len=4096; cov_floor=340 ;;
+              nft_marker) max_len=128; cov_floor=160 ;;
+              nft_read) max_len=8192; cov_floor=1130 ;;
               *) echo "No -max_len or coverage floor for $t"; exit 1 ;;
             esac
             log="$w/logs/$t.log"
@@ -615,11 +609,6 @@ jobs:
               exit 1
             fi
           done
-          if [ -n "$provisional" ]; then
-            echo "Every target passed, but these coverage floors are provisional:$provisional."
-            echo "Set them from the INITED figures above, as ADR 0003, assumption 28 says. The job fails until then."
-            exit 1
-          fi
 
       # After a failure, prints each crashing input as hex with the command
       # that saves it as a regression input (docs/development.md). Workflow
