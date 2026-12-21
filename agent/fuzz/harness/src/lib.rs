@@ -1,8 +1,10 @@
 //! Harness for the Surma fuzz targets (ADR 0003): the input layouts; the
-//! oracles, which come from docs/linux-agent-security-spec.md §16-§24 and not
-//! from the crates under test; the seed corpora, generated from
-//! testdata/ruleset/vectors.txt and the worked examples of §24; and the
-//! loader for the regression inputs in agent/fuzz/regressions/.
+//! oracles, which come from docs/linux-agent-security-spec.md §16-§24 for
+//! the IPC and ruleset targets and from §25, §27 and §42 and ADR 0002 for the
+//! nftables targets, and not from the crates under test; the seed corpora,
+//! generated from testdata/ruleset/vectors.txt, the worked examples of §24
+//! and the harness's own netlink writer; and the loader for the regression
+//! inputs in agent/fuzz/regressions/.
 
 /// Reports an oracle violation. The message starts with `oracle:` and
 /// renders input bytes only as lowercase hex.
@@ -18,6 +20,12 @@ mod encode;
 mod examples;
 mod hex;
 mod model;
+mod netlink;
+mod nft_acks;
+mod nft_events;
+mod nft_marker;
+mod nft_read;
+mod nft_seeds;
 mod order;
 mod ruleset_oracles;
 mod selfcheck;
@@ -32,27 +40,64 @@ pub use session::{SessionSummary, ipc_frame, ipc_session, run_session};
 
 pub use ruleset_oracles::{ruleset_decode, ruleset_validator, ruleset_verify};
 
+pub use nft_acks::nft_acks;
+pub use nft_events::nft_events;
+pub use nft_marker::nft_marker;
+pub use nft_read::{CallResult, nft_read};
+pub use nft_seeds::{CallExpected, NftExpected, NftObserved, TableExpected};
+
 /// Each fuzz target and its `-max_len`.
-pub const TARGETS: [(&str, usize); 5] = [
+pub const TARGETS: [(&str, usize); 9] = [
     ("ruleset_decode", 4096),
     ("ruleset_verify", 4161),
     ("ruleset_validator", 4096),
     ("ipc_frame", 300),
     ("ipc_session", 8192),
+    ("nft_acks", 1024),
+    ("nft_events", 4096),
+    ("nft_marker", 128),
+    ("nft_read", 8192),
 ];
 
-/// Runs the harness function of the named target. Returns false if there is
-/// no such target.
-pub fn run_target(name: &str, data: &[u8]) -> bool {
-    match name {
-        "ruleset_decode" => ruleset_decode(data),
-        "ruleset_verify" => ruleset_verify(data),
-        "ruleset_validator" => ruleset_validator(data),
-        "ipc_frame" => ipc_frame(data),
-        "ipc_session" => ipc_session(data),
-        _ => return false,
-    }
-    true
+/// What a harness function gave back, after its oracles held.
+pub enum Ran {
+    /// A target whose seeds are checked by other means: nothing is returned.
+    Other,
+    /// An `nft_*` target: what the crate returned, the value its oracle
+    /// compared with the model.
+    Nft(NftObserved),
+}
+
+/// Runs the harness function of the named target. Returns `None` if there
+/// is no such target.
+pub fn run_target(name: &str, data: &[u8]) -> Option<Ran> {
+    Some(match name {
+        "ruleset_decode" => {
+            ruleset_decode(data);
+            Ran::Other
+        }
+        "ruleset_verify" => {
+            ruleset_verify(data);
+            Ran::Other
+        }
+        "ruleset_validator" => {
+            ruleset_validator(data);
+            Ran::Other
+        }
+        "ipc_frame" => {
+            ipc_frame(data);
+            Ran::Other
+        }
+        "ipc_session" => {
+            ipc_session(data);
+            Ran::Other
+        }
+        "nft_acks" => Ran::Nft(nft_acks(data)),
+        "nft_events" => Ran::Nft(nft_events(data)),
+        "nft_marker" => Ran::Nft(nft_marker(data)),
+        "nft_read" => Ran::Nft(nft_read(data)),
+        _ => return None,
+    })
 }
 
 /// Checks `vectors.txt` against the crate's `decode` and `verify`, with the

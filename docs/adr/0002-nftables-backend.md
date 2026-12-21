@@ -1652,11 +1652,24 @@ Each item is a value or rule chosen here, not fixed before by the spec,
     between the get and the dump. An error reply is an `NLMSG_ERROR`, or
     an `NLMSG_DONE` that ends a dump, with the request's sequence number
     and a negative error. That definition is this ADR's; the spec does not
-    give one. An `NLMSG_ERROR` with error 0 is not an error reply, and
+    give one. A body that holds the 4-byte error is enough, whatever its
+    length: a read uses nothing after the error, and the message's own
+    sequence number ties it to the request. `AckCollector` requires the
+    full 20 bytes, because it finds the acknowledgement by the echoed
+    header, and because a refusal there says that nothing was committed.
+    Only the kernel can send either reply (assumption 26). Its
+    `NLMSG_ERROR` always echoes the header (spec §25), so a real one is
+    never short. Its `NLMSG_DONE` never does, and its body may be just the
+    error (https://docs.kernel.org/userspace-api/netlink/intro.html), so a
+    read must accept one of 4 bytes. Requiring 20 bytes of an
+    `NLMSG_ERROR` in a read would change this rule, not only the code.
+    An `NLMSG_ERROR` with error 0 is not an error reply, and
     neither is a send or receive error, whatever its errno: these fail the
     read. Until 2026-12-18 the implementation made any failure during a
     read whose generation changed an inconsistent read, and took a receive
-    error `ENOENT` on GETTABLE for an absent table.
+    error `ENOENT` on GETTABLE for an absent table. That an error reply's
+    errno is returned for every read request is this ADR's choice too: it
+    is what `InitError::Query` and `Fatal::Query` report.
 38. **The probe's extra record** (R4) is a copy of `sctp-reject` with
     protocol TCP: the smallest change to a record the vector already
     validates that yields `RejectTcpReset`. Its label and `rule_id` are
@@ -1837,9 +1850,10 @@ Not designed here; recorded so that they are not lost.
    procedure (`docs/controller-recovery-design.md`) should recognise it is
    for that document.
 7. Packet-path tests and boot tests on the baseline kernels (Tier 3).
-8. Rust fuzzing is on for the IPC parser and the ruleset format (ADR
-   0003); the codec's decoders of kernel replies are candidates for further
-   targets (ADR 0003, Consequences).
+8. Rust fuzzing covers the IPC parser, the ruleset format and the codec's
+   decoders of kernel replies (ADR 0003, D4). The exchange of a batch with
+   the kernel, `apply` and `probe`, has no target yet (ADR 0003,
+   assumption 47).
 
 ## Netlink encoding
 
@@ -2335,7 +2349,9 @@ Semantics the tests rely on, beyond spec §25 and §42:
   if the two GETGEN replies differ, and `Err(QueryError { errno })`
   otherwise, except that `ENOENT` in reply to GETTABLE is an absent table.
   Every other failure, a failed GETGEN included, is `Err` whether or not
-  the generation changed (assumption 37).
+  the generation changed (assumption 37). An error reply to either GETGEN
+  gives `Err(QueryError { errno })` with that reply's errno, whatever
+  happened between the two.
 - `NetlinkKernel::read_table` records at most 64 chains, `max_sets +
   min(max_icmp_types / 2, max_rules) + 68` sets and 4 `meta_comments` (I5,
   U2). A rule counts in
@@ -2344,21 +2360,50 @@ Semantics the tests rely on, beyond spec §25 and §42:
   comment text (without its NUL) if the rule's userdata is exactly one
   type-0 TLV whose length byte equals the rest and whose text ends with a
   NUL, and an empty vector otherwise. A base chain's policy is `Drop` only
-  for `NF_DROP` (0), and `Accept` for any other value or none; hook 1 is
-  `Input`, hook 3 `Output`, any other `Other(n)`. A set is anonymous if
+  for `NF_DROP` (0), and `Accept` for any other 4-byte value or none; hook 1
+  is `Input`, hook 3 `Output`, any other `Other(n)`. A set is anonymous if
   `NFT_SET_ANONYMOUS` (1) is set in its flags; `elements` counts the
   elements without `NFT_SET_ELEM_INTERVAL_END`. A dump reply message whose
   `nlmsg_seq` is not the request's, a reply of an unexpected type, a
   truncated datagram, or no reply (the receive returns `WouldBlock`) is a
   failed read, `Err`; `NLM_F_DUMP_INTR` (0x10) on any dump message makes
   the read inconsistent.
+- What `read_table` needs from the replies. Must be present:
+  `NFTA_GEN_ID` in a GETGEN reply (for `generation` too),
+  `NFTA_CHAIN_NAME`, `NFTA_RULE_CHAIN`, `NFTA_SET_NAME`, and the hook
+  number and priority in an `NFTA_CHAIN_HOOK`. May be absent:
+  `NFTA_TABLE_FLAGS`, `NFTA_SET_FLAGS` and `NFTA_SET_ELEM_FLAGS` (then 0),
+  `NFTA_CHAIN_HOOK` (then not a base chain), `NFTA_CHAIN_POLICY` and
+  `NFTA_RULE_USERDATA` (above), and `NFTA_SET_ELEM_LIST_ELEMENTS` (then no
+  elements). The generation ID, hook number, priority, policy and the
+  three flags are 4 bytes long where present; the policy is read only in a
+  chain with a hook. A reply, or an object of `inet surma`, that breaks
+  this is a failed read, `Err`, and so is one whose attributes, hook,
+  element list or element are malformed, also for an object beyond the
+  number recorded. Failing instead of assuming a value is this ADR's
+  choice, as for `foreign_base_chains` below. How an attribute that the
+  read uses is taken if it appears twice is left open (ADR 0003,
+  assumption 41); the rest of this rule still holds.
 - `NetlinkKernel::generation` sends GETGEN and returns `NFTA_GEN_ID`; an
-  error reply is `Err(QueryError { errno })` with its errno.
+  error reply is `Err(QueryError { errno })` with its errno. The errno of
+  an error reply to any read request is the error's absolute value, or 0
+  above 65535.
 - `NetlinkKernel::foreign_base_chains` counts the chains of one
   `UNSPEC` chain dump that have `NFTA_CHAIN_HOOK` with hook 1 or 3, whose
   family is `inet` (1), `ip` (2) or `ip6` (10), and that are not of table
   `surma` in family `inet`; a dump marked interrupted is repeated, three
-  dumps in all, and the last count is used (I6).
+  dumps in all, and the last count is used (I6). An error reply to any of
+  the dumps is `Err(QueryError { errno })` with its errno. Any other
+  failure that would fail a dump of `read_table`, such as a reply of an
+  unexpected type, is `Err`. So is a defect in any chain of a dump,
+  whatever the chain's family, table or hook number: a malformed attribute
+  stream; or, in a chain with one `NFTA_CHAIN_HOOK`, a hook that is
+  malformed, lacks a hook number or a priority, or holds a single one that
+  is not 4 bytes long. Failing on every such chain, also on one that would
+  not be counted, is this ADR's choice: a reply that cannot be read in
+  full is not trusted in part. Whether a defect in one copy of a hook,
+  hook number or priority that appears twice fails the count is left open
+  (ADR 0003, assumption 41).
 - `Host::new` counts addresses and failsafe prefixes before removing
   duplicates; a failsafe prefix of length 0 is `BadPrefix`;
   `Some(vec![])` is accepted and the failsafe plan's `platform_in` is

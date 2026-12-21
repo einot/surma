@@ -1,10 +1,13 @@
 //! Deterministic seed corpora, generated from `testdata/ruleset/vectors.txt`
-//! and the worked examples of §24.
+//! and the worked examples of §24. The `nft_*` seeds come from neither: they
+//! are built by the harness's own netlink writer (`netlink.rs`) and marker
+//! formatter (`nft_seeds.rs`), from the spec and ADR 0002 (§25, §27, §42).
 
 use crate::examples::{
     HOST, SESSION, ZERO_SESSION, e, event, failsafe, frame, hello, message, minimal, raw_message,
     records, staging,
 };
+use crate::nft_seeds::{self, NftExpected};
 use crate::session::LIMITS;
 use crate::spec::*;
 use crate::vectors::{Expect, vectors};
@@ -43,6 +46,8 @@ pub struct Seed {
     pub name: String,
     pub bytes: Vec<u8>,
     pub expected: Option<Expected>,
+    /// What an `nft_*` seed must make the crate return.
+    pub nft: Option<NftExpected>,
 }
 
 fn seed(name: impl Into<String>, bytes: Vec<u8>) -> Seed {
@@ -50,6 +55,7 @@ fn seed(name: impl Into<String>, bytes: Vec<u8>) -> Seed {
         name: name.into(),
         bytes,
         expected: None,
+        nft: None,
     }
 }
 
@@ -65,6 +71,10 @@ pub fn all() -> Vec<(&'static str, Vec<Seed>)> {
         ruleset_validator(),
         ipc_frame(),
         ipc_session(),
+        nft_seeds::acks(),
+        nft_seeds::events(),
+        nft_seeds::marker(),
+        nft_seeds::read(),
     ];
     TARGETS
         .iter()
@@ -267,6 +277,7 @@ fn seed_session(name: &str, s: Session, responses: Vec<(u8, u8, u16)>, counts: [
             failsafe_leaves,
             startup_completes,
         }),
+        nft: None,
     }
 }
 

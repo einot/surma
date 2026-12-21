@@ -6,8 +6,10 @@
   `docs/linux-agent-security-spec.md` §57 step 2 and §44 "Test harness"
   call for, and that ADR 0001 (Consequences) deferred until a pinned
   nightly was approved. Closes the "Rust fuzzing" entry under *Disabled CI
-  coverage* in `CLAUDE.md`.
-- Spec sections: §16-§24 (what the targets check); this ADR changes the
+  coverage* in `CLAUDE.md`. It also covers the nftables codec's decoders
+  of kernel replies, which ADR 0002 (open item 8) named as candidates.
+- Spec sections: §16-§24 (what the IPC and ruleset targets check); §25,
+  §27 and §42 (what the nftables targets check); this ADR changes the
   fuzzing bullet of §44 "Test harness". Its third round clarified §19
   (Order of checks) and §23 (Staging order): the staging order is checked
   before the §20 checks on a record.
@@ -15,7 +17,11 @@
   crates and their versions, the absence of cargo-fuzz, the separate
   workspace, the minimum set of targets and the CI requirements listed
   under Context; ADR 0001 (the IPC wire format and the `Backend` contract);
-  ADR 0002 (the limits of §20, including `MAX_ICMP_TYPES`).
+  ADR 0002 (the limits of §20, including `MAX_ICMP_TYPES`; for the
+  nftables targets, its "Netlink encoding", "Read requests" and "Public
+  API for tests"); the user's approval of follow-up F7, targets for the
+  nftables codec's decoders, relayed to the architect by the session on
+  2026-12-17.
 - Implemented by: `agent/fuzz/` (new); the `fuzz` job in
   `.github/workflows/ci.yml`; the `[bans]` deny list in `agent/deny.toml`
   (assumption 39).
@@ -28,7 +34,10 @@ input that crosses the Firewall Helper's trust boundary (§16, SO-5). Until
 now only the Go decoder was fuzzed; a deterministic robustness test stood in
 for a Rust fuzz target (ADR 0001, Consequences), and ADR 0002 (open item 8)
 named the nftables codec's decoders of kernel replies as candidates once
-Rust fuzzing is on.
+Rust fuzzing is on. The user later approved targets for them (follow-up
+F7). `surma-nft` decodes acknowledgements, change notifications and dump
+replies that the kernel sends to the Firewall Helper, and the table
+marker, which another tool in the network namespace can change (§42).
 
 The user approved, and this ADR takes as fixed:
 
@@ -87,8 +96,10 @@ its own (D4), so that seeds can be generated from the vectors.
 - `surma-fuzz`: one `[[bin]]` per target, each a single `fuzz_target!` call;
 - `surma-fuzz-harness`: the input layouts, the oracles, the canonical
   encoder, the fake backend, the vector parser and the seed and regression
-  tool `surma-fuzz-corpus`. It depends only on `surma-ipc` and
-  `surma-ruleset`, by path.
+  tool `surma-fuzz-corpus`. It depends only on `surma-ipc`, `surma-nft`
+  and `surma-ruleset`, by path, and uses only their public APIs. For the
+  nftables targets it implements `surma-nft`'s `Socket` and `EventSocket`
+  traits with fakes that stand for the kernel (D4, assumption 43).
 
 No file outside `agent/fuzz/` changes for the targets. The shipped crates
 have no fuzzing-specific code and no `cfg(fuzzing)` path. In particular,
@@ -103,7 +114,9 @@ spec, written as literals in the harness, never from the crates' constants.
 The harness checks once that the crate's compiled-in limits and the limits
 line of `vectors.txt` equal the spec's (§20, Limits), and that the crate's
 name and wire number for each rejection code are §17's. It reads the code
-names in `vectors.txt` through §17's table, not through the crate. Where an
+names in `vectors.txt` through §17's table, not through the crate. It also
+checks once that `surma_nft::HELPER_SCHEMA` is 1, the current schema of
+§25. Where an
 expected result follows from the input bytes and the spec, the harness
 computes it from them instead of taking it from the crate under test. Every
 target also fails on a panic, an AddressSanitizer report, a debug assertion
@@ -128,6 +141,10 @@ variable (assumption 20).
 | `ruleset_validator` | `Validator` | The staging order of §23, predicted from the sequence of record kinds and the counts in the accepted header's bytes: a record before the header, a second header, a set after n_sets sets or after any element or rule, an element before n_sets sets, after n_elements elements or after any rule, and a rule before n_sets sets, before n_elements elements or after n_rules rules are `unexpected_record`, whatever their contents; no other record is. The first header's result is predicted from its bytes as for `ruleset_decode`, with `limit_exceeded` for counts above the limits. If every record was accepted, `finish` is `bad_length` exactly when fewer records were staged than announced, succeeds exactly when `decode` accepts the same bytes, and on success the two agree on header, digest and records. |
 | `ipc_frame` | `Machine::handle` | One message in one of four prepared states (no session; idle; staging; idle with `minimal` committed). The model below. |
 | `ipc_session` | `Machine::handle` | A sequence of messages, with table changes by "other tools" and refused batches between them. The model below. |
+| `nft_acks` | `AckCollector` | A batch's first and acknowledged sequence numbers, then datagrams and receive errors. Each datagram is split into messages (assumption 40). An `NLMSG_ERROR` (2) with at least 20 body bytes is a reply: a negative error is a refusal, with its absolute value as errno, or 0 above 65535; error 0 whose `nlmsg_seq` and echoed sequence number (body offset 12) both equal the acknowledged one is the acknowledgement. Every other message, a framing defect (which ends the datagram), an empty datagram and a receive error is something else. `finish` is `Refused` with the first refusal's errno if there was one; else `Ok` exactly when there was one acknowledgement and nothing else; else `Ambiguous`; never `EventsLost` (§25 Outcome of a batch; ADR 0002, Public API for tests). |
+| `nft_events` | `classify_events`, `NetlinkKernel::drain_events` | Initial `Events`, then datagrams, truncated datagrams, receive errors and empty receives. Each datagram is classified from the initial value, and the same items are drained through a fake event socket. A message of a subsystem other than nf_tables (10), with a body under 4 bytes or with malformed attributes is lost events (`overrun`). `NEWGEN` (15) sets `generation` from a 4-byte `NFTA_GEN_ID`, the last one winning, and is lost events without one. Any other message without a table name (attribute 1) is lost events; family `inet` (1) with table `surma` sets `surma_touched`; otherwise `NEWTABLE`, `DELTABLE`, `NEWCHAIN` and `DELCHAIN` (0, 2, 3, 5) set `foreign_chains_touched`. A framing defect is lost events and ends the datagram; an empty datagram is lost events. No field is ever cleared. Draining, a truncated datagram and `ENOBUFS` (105) are lost events, another receive error is `Err` with its errno, and `WouldBlock` ends the pass with `Ok`; the command socket, `leave` and `join` are not used (§27; §42 Changes by other tools; ADR 0002, Public API for tests). |
+| `nft_marker` | `Marker::parse`, `Marker::encode` | The input is the text. `parse` gives a marker exactly when the text has §25's form: at most 112 bytes, each 0x20 to 0x7E; `surma1 g=<G> s=<S> m=<e|a> f=<0|1> d=<D>` with `G` and `S` decimal without leading zeros, `G` at most 2^64-1, `S` from 1 to 65535 (assumption 49), `D` 64 lowercase hex digits; nothing appended when `S` is 1, and otherwise nothing or text that starts with a space. Its fields are the text's, and `encode` gives the text without what was appended. |
+| `nft_read` | `NetlinkKernel::read_table`, `generation`, `foreign_base_chains` | One operation over a scripted command socket. The model below. |
 
 The IPC model predicts each response before it is handled. It covers §24
 steps 2-11; step 13's HELLO and STARTUP_COMPLETE checks; the §23 state
@@ -157,6 +174,76 @@ byte for byte, a ruleset that `vectors.txt` lists as signed (`verify ok`)
 and valid (`decode ok`), with that vector's digest and the configured host
 ID.
 
+The nftables targets drive `surma-nft` through its public API only.
+`nft_events` and `nft_read` build `NetlinkKernel` over fakes of `Socket`
+and `EventSocket` that stand for the kernel and record every call
+(assumption 43). Their oracles read netlink as the kernel writes it
+(assumption 40). They take message types, attribute types, flags,
+families and errnos from the UAPI headers (Sources) and ADR 0002
+("Netlink encoding", "Read requests"). They restate the rules of §25
+(Outcome of a batch, Reading the table), §42 (Changes by other tools) and
+ADR 0002 ("Public API for tests") without calling the crate's parsers.
+
+The `nft_read` model walks the recorded calls. It checks every request
+against ADR 0002's "Read requests": one message per datagram; its type,
+flags, family and attributes; `nlmsg_pid` 0; `nfgenmsg` version 0 and
+resource ID 0; and a sequence number that no earlier request used. Every
+receive on the command socket must wait (§27), and the event socket is
+never used. `read_table` must send GETGEN; GETTABLE; the chain, rule and
+set dumps, once each, in any order; after the set dump, one GETSETELEM
+dump for each recorded set that is not anonymous and whose name does not
+contain U+FFFD; and GETGEN again. After a failed request only the last
+GETGEN follows, and after a failed first GETGEN nothing does.
+
+A get's reply is one datagram holding one message; a dump's reply runs up
+to an `NLMSG_DONE` or an `NLMSG_ERROR`. Every message must carry its
+request's sequence number. An `NLMSG_ERROR` with a negative error, and an
+`NLMSG_DONE` with one, is an error reply, whatever follows the error in
+its body. Any other `NLMSG_ERROR`, one too short to hold an error
+included, a message of another type than the expected one, a truncated or
+empty datagram, a receive or send error and `WouldBlock` are failures
+(ADR 0002, assumption 37 and Public API for tests). `NLM_F_DUMP_INTR` on
+any dump message makes the read inconsistent. An object of another family
+is ignored. An `inet` object is the table's if its table name is `surma`,
+and then its attributes must be well-formed, and present and of the length
+that ADR 0002 requires (Public API for tests, "What `read_table` needs
+from the replies"), or the read fails. An `inet` object with a
+malformed attribute before any table name fails the read too, because it
+may be the table's.
+
+The model predicts the recorded table (§25 Reading the table; ADR 0002,
+Public API for tests): the first 64 chains, with hook, priority and
+policy for base chains; the rules of each recorded chain; the comments
+of the first four rules of `surma_meta`; and the first `max_sets +
+min(max_icmp_types / 2, max_rules) + 68` sets, with their element
+counts. The result is `Ok` with exactly that table, `inconsistent` when a
+dump was interrupted or the two GETGEN replies differ. After an error
+reply to a request between the two GETGENs, it is `Ok` with
+`inconsistent` when the two GETGEN replies differ, and `Err` with the
+reply's errno when they are equal (assumption 42). An error reply
+`ENOENT` (2) to GETTABLE is an absent table. An error reply to either
+GETGEN is `Err` with that reply's errno, whatever happened between the
+two. After any other failure it is `Err`. `generation` and
+`foreign_base_chains` are checked the same way against ADR 0002: an error
+reply is `Err` with its errno, and any other failure is `Err`.
+
+In `foreign_base_chains`, a defect in any chain fails the count, whatever
+the chain's family, table or hook number (ADR 0002). A defect is a
+malformed attribute stream of the chain, or, in a well-formed stream, a
+hook that is malformed or lacks a 4-byte number or a 4-byte priority. The
+order of the attributes does not matter. A chain without a defect is
+counted unless one fact excludes it: a family other than `inet`, `ip` and
+`ip6`; no hook, or a hook number other than 1 and 3; or, in family
+`inet`, the table name `surma`.
+
+Assumption 41 lists the inputs whose outcome neither the spec nor ADR
+0002 gives, and says what stays checked for some of them. Beyond that, a
+target checks for them only what holds for every input: no crash, a
+result of a documented form, the bounds of §25 and §34 on what is
+recorded, and, in `nft_read`, the checks above of each single request and
+receive and of the event socket, but not of the order and number of the
+requests.
+
 ### D5. Build
 
 `cargo build --locked --release --target <host triple> -p surma-fuzz --bins`
@@ -183,6 +270,24 @@ session's limits, the failsafe, and a ruleset rejected with
 found by counting the types in the raw records. So the corpus provably
 reaches a successful commit. `ruleset_validator` also gets record sequences
 from `minimal` that break each rule of §23's staging order.
+
+The nftables targets' seeds are built by the harness's own netlink
+writer, from the UAPI layouts (Sources) and ADR 0002 ("Netlink encoding",
+"Read requests") written as literals in the harness. The marker seeds are
+built by the harness's own formatter of §25's grammar. Neither uses
+`surma-nft`'s encoder, so a change to the crate cannot change them. Each
+carries its expected result as a literal. The tool runs the seed through
+the target function and checks the literal against what that function
+returns, which is what the crate gave it (assumption 28). So the corpus
+provably reaches an acknowledged batch, refusals and ambiguous outcomes;
+each event class, a generation, lost events and a receive error; a
+readable marker of each mode and of a later schema; and a read that
+records base chains on both hooks with both policies, rules, a marker
+comment, named and anonymous sets and their elements, as well as an
+absent table, inconsistent reads and the caps of §25. The `nft_read`
+seeds follow the order in which `surma-nft` sends its dumps, which ADR
+0002 does not fix (assumption 46). A change of that order makes their
+checks fail, and then the seeds are reordered, not the oracle.
 
 Regression inputs are committed as
 `agent/fuzz/regressions/<target>/<name>.hex`, with `<name>` of
@@ -309,8 +414,8 @@ it, that:
 4. Every other entry is one of:
    - `surma-fuzz` 0.1.0 or `surma-fuzz-harness` 0.1.0, each a path package
      (no source, no checksum) whose dependencies are exactly those of its
-     manifest: `libfuzzer-sys` and `surma-fuzz-harness`; `surma-ipc` and
-     `surma-ruleset`;
+     manifest: `libfuzzer-sys` and `surma-fuzz-harness`; `surma-ipc`,
+     `surma-nft` and `surma-ruleset`;
    - one of the seven approved crates at its approved version, from
      crates.io, with a checksum, with only the keys Cargo writes, and
      depending only on approved crates.
@@ -319,10 +424,11 @@ it, that:
 Entries of `agent/Cargo.lock` that the fuzz workspace does not use do not
 appear. Cargo removes them when it resolves, and `--locked` refuses a lock
 file that would change, so requiring them would fail as soon as the agent
-workspace has a crate the targets do not depend on; the nftables backend
-adds several. The check is textual and fetches nothing. Cargo verifies each
-crate against its checksum when it downloads it, and cargo-deny checks
-advisories, licenses, duplicate versions and sources (D7).
+workspace has a crate the targets do not depend on, such as the socket
+layer `surma-nlsock` and `rustix` with its dependencies. The check is
+textual and fetches nothing. Cargo verifies each crate against its
+checksum when it downloads it, and cargo-deny checks advisories,
+licenses, duplicate versions and sources (D7).
 
 CI also runs the program against six altered copies of the file and fails
 unless it refuses each with exit status 1 and the message of the rule that
@@ -335,8 +441,9 @@ it was written against, and a copy refused by the wrong rule fails the job.
 These are judgment calls, not requirements from the user, the spec or an
 earlier ADR, except where an item names a decision of the user.
 
-1. 30 seconds per target, run one after another: 2.5 minutes of fuzzing
-   per change, and about 8-10 minutes for the whole job, which is dominated
+1. 30 seconds per target, run one after another: 4.5 minutes of fuzzing
+   per change for the nine targets, and an estimated 10-13 minutes for the
+   whole job (8-10 with the first five), which is dominated
    by building. Every change pays for it, and the seeds already start
    deep, so short runs mainly catch regressions; long runs are for
    developers. `timeout-minutes: 30` leaves room for a slow runner.
@@ -348,7 +455,15 @@ earlier ADR, except where an item names a decision of the user.
      ruleset bytes;
    - 300 for `ipc_frame`: one control byte and a message longer than
      `MAX_IPC_MESSAGE`, to reach `TOO_LONG`;
-   - 8192 for `ipc_session`: several complete sessions.
+   - 8192 for `ipc_session`: several complete sessions;
+   - 1024 for `nft_acks`: the sequence numbers and many replies. The
+     collector reads at most 36 bytes of a reply, so a longer one only adds
+     bytes it skips;
+   - 4096 for `nft_events`: several datagrams of several notifications;
+   - 128 for `nft_marker`: past the 112-byte limit of §25, so that the
+     limit is reached from both sides;
+   - 8192 for `nft_read`: the seeds that pass the 64-chain and 74-set caps
+     (about 2,700 and 3,700 bytes) with the rest of a read.
 3. `-timeout=10` seconds per input and `-rss_limit_mb=2048` (libFuzzer's
    default, made explicit).
 4. AddressSanitizer, as in cargo-fuzz. The standard library is not
@@ -640,8 +755,68 @@ earlier ADR, except where an item names a decision of the user.
     This is no precedent: later raises and cuts follow the rules in the
     rest of this assumption and in `docs/development.md` (Fuzzing the
     Rust agent, Coverage floors).
+    The pull request that adds `nft_acks`, `nft_events`, `nft_marker` and
+    `nft_read` introduces their floors, so the rule below applies to these
+    four there. Its first push carries provisional floors, because the job
+    fails for a target without a floor and no CI figure exists before the
+    first run. Each is half of the target's `INITED` figure in a local
+    replay on aarch64-apple-darwin, rounded down to a multiple of ten. It
+    is half, not 80%, because that figure comes from another architecture.
+    A provisional floor is never merged: while one is left, the `Fuzz`
+    step runs every target with every check and then fails, naming the
+    targets. The first run is therefore red by design, and its log has the
+    figures.
+    A later commit of the same pull request sets each floor to 80% of the
+    target's figure, rounded down to a multiple of ten. The figure comes
+    from the CI run of the last commit that changes what it depends on:
+    `agent/`, `testdata/`, or the fuzzing job other than its floors. That
+    run measures the merge of the commit with `main`. The commit that sets
+    the floors changes only the four numbers, the provisional marks with
+    their check, and the record here: the measured commit, the commit of
+    `main` it was merged with, the run's URL and attempt and, for each
+    target, the local and the CI figure.
+    Whoever reviews that commit checks two logs. The recorded run must
+    show the recorded figures. The commit's own run, whose `Fuzz` step
+    prints `INITED coverage X, floor Y` for every target, must show for
+    each of the four a Y that is 80% of X, rounded down to a multiple of
+    ten. If one does not fit and `main` changed those inputs between the
+    two runs, the commit's own run counts, and the floors and the record
+    are set again from it. If only the runner's CPU can explain it, the
+    recorded run counts, the floor stays, and the pull request's
+    description gives both figures. Any other difference is explained
+    before the merge. A final
+    floor below its provisional value needs the user's approval, given in
+    that pull request; with provisional values of half the local figure,
+    that should be rare. If a later commit of the pull request changes any
+    of those inputs, a merge of `main` into the branch included, the
+    figures are taken again from its run, and the floors and the record
+    follow, under the rule below. After the review of the floor commit, a
+    change on `main` that the branch does not merge obliges nobody.
+    The four floors were set from commit
+    70ea6740a4df089d3cdc0bad8ab0a50bac0a8fc2, merged with `main` at
+    e3d9c7d9e8c3dd6ef5ced59b8f15d97787521be0, in
+    https://github.com/einot/surma/actions/runs/50731677990, attempt 1.
+    The local figures are from a replay of the same commit on
+    aarch64-apple-darwin.
+    - `nft_acks`: local 129, CI 128, floor 100;
+    - `nft_events`: local 428, CI 432, floor 340;
+    - `nft_marker`: local 203, CI 203, floor 160;
+    - `nft_read`: local 1465, CI 1422, floor 1130.
+    The CI figures are those of the `Fuzz` step; the replay step of the
+    same run gave `nft_read` 1421. The floor of `nft_acks` is the 100 that
+    the paragraph below works out, so it would catch a target that stops
+    calling the crate by about one, if at all: that copy was measured
+    locally, not on the runner, and on an earlier harness, on which the
+    intact target replayed at 133 instead of today's 129. Its figure on the
+    current harness was not measured. The seed check (D6) is what catches
+    it.
+
+    This procedure covers only these four targets in that pull request and
+    is no precedent. The user was asked whether it should be general and
+    gave no specific answer, so the session chose the narrow form.
     The pull request that introduces the floors may raise any of them to
-    80% of the figure from its own first CI run; lowering one there needs
+    80% of the figure from its own CI run, chosen as above (until
+    2026-12-18: its first CI run); lowering one there needs
     the user's approval, given in that pull request. After that, a floor
     is raised or lowered only as `docs/development.md` (Fuzzing the Rust
     agent, Coverage floors) says: after finding out why the figure
@@ -650,6 +825,18 @@ earlier ADR, except where an item names a decision of the user.
     reason in its description (the user's decision of 2026-12-17). The
     floors in force are those in the `Fuzz` step. They are taken from the
     CI runner because the job compares them with the runner's figures.
+    A floor does not show that a target still calls the crate. The session
+    cut the call out of two targets and replayed the seeds on
+    aarch64-apple-darwin (2026-12-18). `nft_acks`, whose model still ran,
+    fell from 133 to 99; `nft_marker`, whose model was cut too, fell from
+    196 to 19. Floors of 80% would be 100 and 150, so `nft_acks` would
+    have been noticed by a margin of one. The corpus tool therefore checks
+    each nftables seed's expected result against the value the target
+    function returns, which is what the crate gave it (D6). That does not
+    depend on the architecture. A tighter floor for `nft_acks` would, and
+    would leave less room for differences between runners. The remaining
+    risk is accepted: a target that returns its model's result as the
+    crate's, or does not compare the two, is left to review.
 29. The variables and files refused in D7 are:
     - those that libfuzzer-sys 0.4.13's sources read (`RUST_LIBFUZZER_DEBUG_PATH`;
       `CUSTOM_LIBFUZZER_PATH` and `CUSTOM_LIBFUZZER_STD_CXX` in `build.rs`);
@@ -955,6 +1142,119 @@ earlier ADR, except where an item names a decision of the user.
     A change of any of these kinds still needs the user's decision, and only
     review finds it. `agent/fuzz/deny.toml` does not have the ban, because
     libfuzzer-sys builds libFuzzer with `cc`.
+40. Netlink framing (D4) is the kernel's, as `NLMSG_OK` and `NLMSG_NEXT`
+    (`linux/netlink.h`) and `nla_ok` and `nla_next` (`net/netlink.h`)
+    define it (Sources). A message has a 16-byte header and an
+    `nlmsg_len` from 16 up to the bytes that remain. The next message
+    starts at `nlmsg_len` rounded up to 4, or the datagram ends if that is
+    past its end. An attribute has a 4-byte header and an `nla_len` from 4
+    up to the bytes that remain. The next attribute starts at `nla_len`
+    rounded up to 4. Its type is `nla_type` without the flags 0x8000 and
+    0x4000. Leftover bytes that do not form a message or an attribute make
+    the stream malformed; the kernel's own loops would skip them, but it
+    never sends them, so the targets read them as a defect. Netlink and
+    `nlmsgerr` fields are in host byte order, and `nfgenmsg`'s resource ID
+    and nf_tables integer attributes are big-endian. A string attribute's
+    value is its bytes without one terminating NUL. A get's reply is one
+    datagram of exactly one message. Neither the spec nor ADR 0002 writes
+    these rules out.
+41. Inputs with no outcome in the spec or ADR 0002 are checked only as D4
+    and this list say for them:
+    - an attribute that the read or the classification uses, appearing
+      twice in one stream (the kernel never sends one);
+    - in `foreign_base_chains`, a chain whose hook, hook number or
+      priority, or in family `inet` table name, appears twice. It stays
+      checked in two cases. It fails the count if its attribute stream is
+      malformed, or if its only hook is malformed, lacks a number or a
+      priority, or holds a single one that is not 4 bytes long. It is not
+      counted if another fact excludes it (D4) and no copy of the hook,
+      its number or its priority is defective;
+    - in `nft_events`, a message with such a duplicate leaves open only
+      what it could set. `NFTA_GEN_ID` twice: `generation` may stay as it
+      was or take any of the message's 4-byte values, and `overrun` may be
+      set; if none of the values has 4 bytes, the message is lost events.
+      The table name twice: `overrun` may be set; `surma_touched` may be
+      set if the family is `inet` and one of the names is `surma`; and
+      `foreign_chains_touched` may be set if the message type sets it and
+      the family is not `inet` or one of the names is not `surma`. Every
+      other field stays checked. A flag that another message sets must be
+      set, and a later `NEWGEN` with one 4-byte `NFTA_GEN_ID` fixes
+      `generation` again;
+    - in `read_table`, an `inet` object with a malformed attribute after a
+      table name other than `surma`;
+    - in a read, bytes after the `NLMSG_DONE` or `NLMSG_ERROR` that ends a
+      dump, in the same datagram;
+    - an `NLMSG_DONE` with a body under 4 bytes or a positive error;
+    - a name of 256 bytes or more (§25 does not bound names, and
+      `NFT_NAME_MAXLEN` is 256 with the NUL);
+    - the `rules` of recorded chains that share a name, if a rule names
+      that name; the rest of the table stays checked;
+    - two sets with the same name that both get an element dump;
+    - an element of `NFTA_SET_ELEM_LIST_ELEMENTS` whose type is not
+      `NFTA_LIST_ELEM` (1);
+    - the errno of a failed read that is not an error reply;
+    - the recorded table, other than `inconsistent`, after a failure that
+      makes a read inconsistent.
+    The `nft_read` model stops at an open point: from there on it checks
+    neither the call's result nor the order and number of its requests,
+    only what D4 keeps for every input. So a base chain with two names
+    and a policy of 2 bytes must fail the read, but the target does not
+    check it. An error reply or other failure met first keeps its outcome
+    (D4), unless the reply to the last GETGEN is open. Only the entries on
+    `rules`, on the errno and on the recorded table leave open no more
+    than they name. This limits the target, not `surma-nft`: ADR 0002
+    holds for the crate.
+    The GETTABLE reply's own family and table name, and the GETSETELEM
+    reply's set name, are not consulted: the request names them, and the
+    kernel answers only for them.
+42. Error replies and other failures (D4) follow spec §25 and ADR 0002
+    (Public API for tests; assumption 37). Only an error reply, an
+    `NLMSG_ERROR` or `NLMSG_DONE` with a negative error, to a request
+    between the two GETGENs of a read whose two GETGEN replies differ
+    makes the read inconsistent. An error reply to a GETGEN, and every
+    other failure, fails the read, whatever the generation. An
+    `NLMSG_ERROR` with error 0 in reply to a read request is such a
+    failure. An error reply's errno is its absolute value, or 0 above
+    65535, as for a batch. At 713c96d `surma-nft` disagreed in two
+    places: `read_table` made any failure during a read whose generation
+    changed an inconsistent read, and a receive error with errno `ENOENT`
+    (2) on GETTABLE read as an absent table. Both were fixed in
+    `surma-nft` before these targets merged. The `nft_read` seeds
+    `failure-generation-changed` and `recv-enoent-table` failed against
+    713c96d.
+43. The fakes follow the `Socket` contract of `surma-nft` (ADR 0002,
+    assumption 26): they pass on only what stands for kernel-sent
+    datagrams, so the targets do not cover the sender check, which
+    belongs to `surma-nlsock`. The fake command socket gives every reply
+    datagram of a stamped item the last request's sequence number, so
+    that mutations of replies are not all spent on mismatched numbers.
+    Raw items keep their bytes, so mismatches are still reached. The
+    fakes share their records with the harness, because `NetlinkKernel`
+    does not give its sockets back.
+44. `nft_read` uses the limits 2 sets, 16 elements, 8 rules and 8 ICMP
+    types, so the set cap is 2 + min(4, 8) + 68 = 74 and is reachable
+    within `-max_len`. The host has one controller, 192.0.2.1 (an RFC 5737
+    documentation address), ports 443 and 8443, agent UID 990 and no
+    failsafe. The host affects only the bound of the send buffer.
+45. `nft_events` drains from a fresh `Events`, as `drain_events` does, and
+    classifies every datagram item directly, truncated ones included,
+    because their bytes are valid input to `classify_events`. The last
+    `NEWGEN` sets the generation (ADR 0002, assumption 25).
+46. ADR 0002 does not fix the order of the chain, rule and set dumps, so
+    the `nft_read` model accepts any order, each once, and counts rules
+    into recorded chains whatever the order. A GETSETELEM must follow the
+    set dump. The seeds follow the crate's current order. Requests are
+    checked for `NLM_F_REQUEST` (0x1), with `NLM_F_DUMP` (0x300) for
+    dumps, and no other flag.
+47. Not fuzzed: the exchange of `apply` and `probe` (sending, the receive
+    loop and its bound, `leave` and `join`), which feeds `AckCollector`;
+    and `encode_batch`, which reads no kernel input.
+48. A seed's expected result is a literal written from the spec. Where
+    the spec fixes no errno, the expectation is `Err` with any errno.
+49. §25 bounds neither `G` nor `S` in the marker. The harness takes `G` as
+    an unsigned 64-bit number, the width of the ruleset header's
+    generation (§19), and `S` as a number from 1 to 65535. A marker with a
+    larger value is unreadable.
 
 ## Consequences
 
@@ -964,10 +1264,12 @@ earlier ADR, except where an item names a decision of the user.
 - The deterministic robustness test in `surma-ipc` stays. It runs in
   `cargo test` without the nightly.
 - A change in `agent/Cargo.lock` to a crate the fuzz workspace also uses
-  (for example `libc`, `sha2` or `ed25519-dalek`) needs the same change in
+  (for example `libc`, `sha2`, `ed25519-dalek` or `surma-nft`) needs the
+  same change in
   `agent/fuzz/Cargo.lock`, or the fuzzing job fails (D8). Changes to crates
   the fuzz workspace does not use need nothing.
-- A change to the ruleset limits, the vectors or the IPC contract needs the
+- A change to the ruleset limits, the vectors, the IPC contract, ADR
+  0002's netlink encoding or read rules, or §25's marker grammar needs the
   harness's spec literals and seeds to follow; the corpus tool's checks
   fail until they do.
 - Changing the nightly or a fuzzing crate is a dependency change: it needs
@@ -984,7 +1286,9 @@ earlier ADR, except where an item names a decision of the user.
   attribute, and prebuilt object files in a crate, are left to review
   (assumption 39).
 - The nftables codec's decoders of kernel replies (ADR 0002, open item 8)
-  can now get targets of their own; this ADR does not add them.
+  have targets: `nft_acks`, `nft_events`, `nft_marker` and `nft_read`
+  (D4). The batch exchange of `apply` and `probe` has none yet
+  (assumption 47).
 - The lock check lives in one file, `agent/fuzz/lock-check.awk`. CI and
   developers run the same file, and CI tests it against six altered lock
   files on every run.
@@ -1010,7 +1314,7 @@ earlier ADR, except where an item names a decision of the user.
   not approved; the log carries them instead.
 - **Structured inputs through `arbitrary`'s derive:** the feature was not
   approved, and its byte format makes seeds hard to generate.
-- **One job per target in a matrix:** builds everything five times.
+- **One job per target in a matrix:** builds everything nine times.
 - **A `cfg(fuzzing)` switch that skips signature verification to reach
   deeper states:** rejected. Shipped code never gets one; signed seeds
   reach a successful commit instead.
@@ -1458,3 +1762,40 @@ earlier ADR, except where an item names a decision of the user.
   `INITED` coverage figures were 1131, 628, 913, 1800 and 2052; this
   round does not change the floors. Used in D7 and assumptions 20, 29
   and 39.
+- Linux v5.15, `include/uapi/linux/netlink.h`, read 2026-12-17,
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/include/uapi/linux/netlink.h
+  — `struct nlmsghdr` (16 bytes: length, type, flags, sequence number,
+  port ID), `NLMSG_ALIGN` to 4, `NLMSG_OK`, `NLMSG_NEXT`, `NLMSG_NOOP` 1,
+  `NLMSG_ERROR` 2, `NLMSG_DONE` 3, `struct nlmsgerr` (an `int` error and
+  the request's header), `NLM_F_REQUEST` 0x1, `NLM_F_MULTI` 0x2,
+  `NLM_F_DUMP` 0x300, `NLM_F_DUMP_INTR` 0x10, `struct nlattr` (4 bytes),
+  `NLA_F_NESTED` 0x8000, `NLA_F_NET_BYTEORDER` 0x4000, `NLA_TYPE_MASK`,
+  `NLA_ALIGN` to 4. Used in D4 and assumption 40.
+- Linux v5.15, `include/net/netlink.h`, read 2026-12-17,
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/include/net/netlink.h
+  — `nla_ok` (the remaining length holds a header and `nla_len` is at
+  least the header and at most the remaining length) and `nla_next`
+  (advance by `NLA_ALIGN(nla_len)`). Used in assumption 40.
+- Linux v5.15, `include/uapi/linux/netfilter/nf_tables.h`, read
+  2026-12-17,
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/include/uapi/linux/netfilter/nf_tables.h
+  — the message types `NFT_MSG_NEWTABLE` 0 to `NFT_MSG_GETGEN` 16; the
+  attributes of tables, chains, hooks, rules, sets, set elements, element
+  lists and generations; `NFT_SET_ANONYMOUS` 0x1;
+  `NFT_SET_ELEM_INTERVAL_END` 0x1; `NFT_NAME_MAXLEN` 256. Used in D4 and
+  assumptions 40, 41 and 46.
+- Linux v5.15, `include/uapi/linux/netfilter/nfnetlink.h`, read
+  2026-12-17,
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/include/uapi/linux/netfilter/nfnetlink.h
+  — `struct nfgenmsg` (family, version, big-endian resource ID),
+  `NFNETLINK_V0` 0, `NFNL_SUBSYS_ID`, `NFNL_SUBSYS_NFTABLES` 10,
+  `NFNLGRP_NFTABLES` 7. Used in D4.
+- Linux v5.15, `include/uapi/linux/netfilter.h`, read 2026-12-17,
+  https://raw.githubusercontent.com/torvalds/linux/v5.15/include/uapi/linux/netfilter.h
+  — `NF_DROP` 0, `NF_ACCEPT` 1, `NF_INET_LOCAL_IN` 1,
+  `NF_INET_LOCAL_OUT` 3, and the `NFPROTO_` values `UNSPEC` 0, `INET` 1,
+  `IPV4` 2, `ARP` 3, `NETDEV` 5, `BRIDGE` 7, `IPV6` 10. Used in D4.
+  The five headers were read through a fetching tool that returns a
+  model's account of the page, quoting the definitions, so they are
+  secondhand to that degree. The architect also checked that every
+  constant the decoders use in `surma-nft`'s `uapi.rs` agrees with them.

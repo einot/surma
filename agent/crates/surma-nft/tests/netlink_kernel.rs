@@ -928,6 +928,21 @@ fn an_error_reply_to_getgen_is_that_errno() {
     assert_eq!(r.kernel.generation(), Err(QueryError { errno: 1 }));
 }
 
+#[test]
+fn an_error_reply_to_getgen_beyond_the_errno_range_is_errno_0() {
+    for (sent, reported) in [(65_535, 65_535), (65_536, 0), (70_000, 0)] {
+        let mut r = rig();
+        serve(&mut r, model(), move |q, _| {
+            vec![In::Data(errno_reply(q, sent))]
+        });
+        assert_eq!(
+            r.kernel.generation(),
+            Err(QueryError { errno: reported }),
+            "{sent}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // read_table
 // ---------------------------------------------------------------------------
@@ -1260,7 +1275,8 @@ fn faulted(fault: Fault, replies: Vec<Vec<u8>>) -> Vec<In> {
 }
 
 /// The read failed, and the last GETGEN was asked and answered by its own
-/// reply. The errno is not checked: the spec does not fix it.
+/// reply. The errno is not checked here: the rules fix it only for an error
+/// reply, and a test of one asserts it itself.
 fn assert_failed_read(result: &Result<(), QueryError>, rig: &Rig, what: &str) {
     assert!(
         result.is_err(),
@@ -1536,12 +1552,50 @@ fn read_failing_last_getgen(
     (result, r)
 }
 
+/// An error reply to a GETGEN as the kernel sends it, and the errno the read
+/// reports: the error's absolute value, or 0 above 65535.
+const REPORTED_ERRNOS: [(i32, u16); 6] = [
+    (1, 1),
+    (13, 13),
+    (2, 2),
+    (65_535, 65_535),
+    (65_536, 0),
+    (70_000, 0),
+];
+
 #[test]
-fn an_error_reply_to_the_last_getgen_fails_the_read() {
-    for model in [changed_generation(), unchanged_generation()] {
-        let (result, r) =
-            read_failing_last_getgen(model, |q, _| vec![In::Data(errno_reply(q, 13))]);
-        assert_failed_read(&result, &r, "an error reply to the last GETGEN");
+fn an_error_reply_to_the_last_getgen_fails_the_read_with_its_errno() {
+    for (sent, reported) in REPORTED_ERRNOS {
+        for model in [changed_generation(), unchanged_generation()] {
+            let (result, r) =
+                read_failing_last_getgen(model, move |q, _| vec![In::Data(errno_reply(q, sent))]);
+            let what = format!("an error reply with errno {sent} to the last GETGEN");
+            assert_failed_read(&result, &r, &what);
+            assert_eq!(result, Err(QueryError { errno: reported }), "{what}");
+        }
+    }
+}
+
+#[test]
+fn the_errno_of_the_last_getgen_is_reported_whatever_happened_between() {
+    for target in ALL_FIVE {
+        for model in [changed_generation(), unchanged_generation()] {
+            let mut asked = 0u32;
+            let (result, _, r) = read_with(model, move |q, replies| {
+                if q.msg == GETGEN {
+                    asked += 1;
+                    if asked == 2 {
+                        return vec![In::Data(errno_reply(q, 13))];
+                    }
+                } else if q.msg == target {
+                    return vec![In::Data(errno_reply(q, 1))];
+                }
+                honest(q, replies)
+            });
+            let what = format!("error 1 on request {target}, then error 13 on the last GETGEN");
+            assert_failed_read(&result, &r, &what);
+            assert_eq!(result, Err(QueryError { errno: 13 }), "{what}");
+        }
     }
 }
 
@@ -1575,21 +1629,22 @@ fn a_receive_error_on_the_last_getgen_fails_the_read() {
 }
 
 #[test]
-fn an_error_reply_to_the_first_getgen_fails_the_read() {
-    for errno in [13, 2] {
+fn an_error_reply_to_the_first_getgen_fails_the_read_with_its_errno() {
+    for (sent, reported) in REPORTED_ERRNOS {
         for model in [changed_generation(), unchanged_generation()] {
             let mut asked = 0u32;
             let (result, _, _) = read_target(model, GETGEN, move |q, replies| {
                 asked += 1;
                 if asked == 1 {
-                    vec![In::Data(errno_reply(q, errno))]
+                    vec![In::Data(errno_reply(q, sent))]
                 } else {
                     honest(q, replies)
                 }
             });
-            assert!(
-                result.is_err(),
-                "an error reply with errno {errno} to the first GETGEN is a failed read, got {result:?}"
+            assert_eq!(
+                result,
+                Err(QueryError { errno: reported }),
+                "an error reply with errno {sent} to the first GETGEN"
             );
         }
     }
@@ -1671,7 +1726,7 @@ fn an_error_reply_beyond_the_errno_range_is_still_an_error_reply() {
             assert_eq!(result, Ok(()), "{what}");
             assert!(out.inconsistent, "{what}");
         } else {
-            assert!(result.is_err(), "{what}");
+            assert_eq!(result, Err(QueryError { errno: 0 }), "{what}");
         }
     }
 }
@@ -1749,6 +1804,391 @@ fn a_chain_name_that_is_not_utf8_is_recorded_as_the_replacement_character() {
     };
     let (out, _) = read(m);
     assert_eq!(out.chains, [seen_chain("\u{FFFD}", None, 0)]);
+}
+
+// ---------------------------------------------------------------------------
+// What `read_table` needs from the replies (ADR 0002 "Public API for tests"; ADR 0003 D4)
+// ---------------------------------------------------------------------------
+
+/// A model whose only chain is this one.
+fn chain_model(chain: Obj) -> Model {
+    Model {
+        chains: vec![chain],
+        ..model()
+    }
+}
+
+/// A chain named `bad`, with this `NFTA_CHAIN_POLICY` value and, if `hooked`, a hook (number 1,
+/// priority 0).
+fn chain_with_policy(family: u8, table: &str, hooked: bool, policy: &[u8]) -> Obj {
+    let mut attrs = vec![str_attr(1, table), attr(3, &nul(b"bad"))];
+    if hooked {
+        let nest = [attr(1, &1u32.to_be_bytes()), attr(2, &0u32.to_be_bytes())].concat();
+        attrs.push(attr(4, &nest));
+    }
+    attrs.push(attr(5, policy));
+    attrs.push(str_attr(7, "filter"));
+    Obj { family, attrs }
+}
+
+/// A model with one object of this family and table, carrying this value in the attribute
+/// under test; the value is the third argument of the build functions below.
+type ModelWith = fn(u8, &str, &[u8]) -> Model;
+
+fn model_with_hook_number(family: u8, table: &str, value: &[u8]) -> Model {
+    let hook = [attr(1, value), attr(2, &0u32.to_be_bytes())].concat();
+    chain_model(chain_with_hook(family, table, hook))
+}
+
+fn model_with_priority(family: u8, table: &str, value: &[u8]) -> Model {
+    let hook = [attr(1, &1u32.to_be_bytes()), attr(2, value)].concat();
+    chain_model(chain_with_hook(family, table, hook))
+}
+
+fn model_with_policy(family: u8, table: &str, value: &[u8]) -> Model {
+    chain_model(chain_with_policy(family, table, true, value))
+}
+
+fn model_with_set_flags(family: u8, table: &str, value: &[u8]) -> Model {
+    let set = Obj {
+        family,
+        attrs: vec![str_attr(1, table), attr(2, &nul(b"s")), attr(3, value)],
+    };
+    Model {
+        sets: vec![set],
+        elements: vec![(b"s".to_vec(), Vec::new())],
+        ..model()
+    }
+}
+
+fn model_with_element_flags(family: u8, table: &str, value: &[u8]) -> Model {
+    let key = attr(1, &attr(1, &[10, 0, 0, 0]));
+    let element = attr(1, &[key, attr(3, value)].concat());
+    let list = Obj {
+        family,
+        attrs: vec![str_attr(1, table), attr(2, &nul(b"s")), attr(3, &element)],
+    };
+    Model {
+        // The set is always the table's; only the element list has the case's family and table.
+        sets: vec![set_obj(INET, "surma", b"s", SET_INTERVAL)],
+        elements: vec![(b"s".to_vec(), vec![list])],
+        ..model()
+    }
+}
+
+/// Five of the attributes that are 4 bytes long where present (table flags and the generation ID
+/// have tests of their own): its name, the model that carries it, and a sound value.
+const LENGTH_CASES: [(&str, ModelWith, u32); 5] = [
+    ("a hook number", model_with_hook_number, 1),
+    ("a priority", model_with_priority, 0),
+    ("a policy", model_with_policy, 1),
+    ("set flags", model_with_set_flags, SET_INTERVAL),
+    ("element flags", model_with_element_flags, 1),
+];
+
+#[test]
+fn a_value_that_is_not_4_bytes_long_fails_the_read_of_inet_surma_only() {
+    for (name, build, sound) in LENGTH_CASES {
+        let good = sound.to_be_bytes();
+        let short = good[2..].to_vec();
+        let long = [good.to_vec(), vec![0; 4]].concat();
+
+        let (result, out, _) = read_with(build(INET, "surma", &good), joined);
+        assert_eq!(result, Ok(()), "{name}: the sound twin");
+        assert!(!out.inconsistent, "{name}: the sound twin");
+
+        for (length, value) in [("2 bytes", &short), ("8 bytes", &long)] {
+            for generations in GENERATIONS {
+                let m = changing(build(INET, "surma", value), generations);
+                let (result, _, _) = read_with(m, joined);
+                assert!(
+                    result.is_err(),
+                    "{name} of {length} in inet surma, generations {generations:?}, got {result:?}"
+                );
+            }
+            for (family, table) in [(INET, "other"), (IP, "surma")] {
+                let (result, out, _) = read_with(build(family, table, value), honest);
+                let what = format!("{name} of {length} in family {family}, table {table}");
+                assert_eq!(result, Ok(()), "{what}");
+                assert!(!out.inconsistent, "{what}");
+            }
+        }
+    }
+}
+
+/// The generation lists a failing read runs with: one that stays, and one that changes
+/// during the read, so that only an error reply could make it inconsistent (assumption 37).
+const GENERATIONS: [&[u32]; 2] = [&[7], &[7, 8]];
+
+fn changing(model: Model, generations: &[u32]) -> Model {
+    Model {
+        generations: generations.to_vec(),
+        ..model
+    }
+}
+
+/// Every reply of a request in one datagram. A read that stops at a defect then leaves nothing
+/// in the inbox, so the last GETGEN is answered by its own reply and not by a leftover `NLMSG_DONE`;
+/// with a changing generation, a defect that counted as an error reply would show as `Ok`.
+fn joined(_: &Req, replies: Vec<Vec<u8>>) -> Vec<In> {
+    vec![In::Data(replies.concat())]
+}
+
+/// A stream whose only attribute has a length of 2, below the size of an attribute header.
+const MALFORMED: [u8; 4] = [2, 0, 1, 0];
+
+fn model_with_hook_stream(stream: &[u8]) -> Model {
+    chain_model(chain_with_hook(INET, "surma", stream.to_vec()))
+}
+
+/// A model whose set `s` has one element list with this content.
+fn model_with_element_list(content: &[u8]) -> Model {
+    let list = Obj {
+        family: INET,
+        attrs: vec![str_attr(1, "surma"), attr(2, &nul(b"s")), attr(3, content)],
+    };
+    Model {
+        sets: vec![set_obj(INET, "surma", b"s", SET_INTERVAL)],
+        elements: vec![(b"s".to_vec(), vec![list])],
+        ..model()
+    }
+}
+
+#[test]
+fn a_malformed_hook_element_list_or_element_fails_the_read() {
+    let element = attr(1, &attr(1, &attr(1, &[10, 0, 0, 0])));
+    let hook = [attr(1, &1u32.to_be_bytes()), attr(2, &0u32.to_be_bytes())].concat();
+    // The sound hook followed by the malformed stream: the stream is the only defect.
+    let bad_hook = [hook.clone(), MALFORMED.to_vec()].concat();
+    let cases = [
+        (
+            "a hook",
+            model_with_hook_stream(&hook),
+            model_with_hook_stream(&bad_hook),
+        ),
+        (
+            "an element list",
+            model_with_element_list(&element),
+            model_with_element_list(&MALFORMED),
+        ),
+        (
+            "an element",
+            model_with_element_list(&element),
+            model_with_element_list(&attr(1, &MALFORMED)),
+        ),
+    ];
+    for (name, sound, bad) in cases {
+        let (result, out, _) = read_with(sound, joined);
+        assert_eq!(result, Ok(()), "{name}: the sound twin");
+        assert!(!out.inconsistent, "{name}: the sound twin");
+        for generations in GENERATIONS {
+            let (result, _, _) = read_with(changing(bad.clone(), generations), joined);
+            assert!(
+                result.is_err(),
+                "{name} that is malformed, generations {generations:?}, got {result:?}"
+            );
+        }
+    }
+}
+
+fn read_with_table_flags(value: Vec<u8>, generations: &[u32]) -> Result<(), QueryError> {
+    let model = changing(surma_model(), generations);
+    let (result, _, _) = read_target(model, GETTABLE, move |q, _| {
+        let table = Obj {
+            family: INET,
+            attrs: vec![str_attr(1, "surma"), attr(2, &value)],
+        };
+        vec![In::Data(reply_message(NEWTABLE, 0, q.seq, &table))]
+    });
+    result
+}
+
+#[test]
+fn table_flags_that_are_not_4_bytes_long_fail_the_read() {
+    assert_eq!(
+        read_with_table_flags(vec![0, 0, 0, 1], &[7]),
+        Ok(()),
+        "the sound twin"
+    );
+    for (length, value) in [
+        ("2 bytes", vec![0, 1]),
+        ("8 bytes", vec![0, 0, 0, 1, 0, 0, 0, 0]),
+    ] {
+        for generations in GENERATIONS {
+            let result = read_with_table_flags(value.clone(), generations);
+            assert!(
+                result.is_err(),
+                "table flags of {length}, generations {generations:?}, got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hook_without_a_hook_number_or_without_a_priority_fails_the_read() {
+    let number = attr(1, &1u32.to_be_bytes());
+    let priority = attr(2, &0u32.to_be_bytes());
+    let read_hook = |hook: Vec<u8>, generations: &[u32]| {
+        let chain = chain_with_hook(INET, "surma", hook);
+        read_with(changing(chain_model(chain), generations), joined).0
+    };
+    assert_eq!(
+        read_hook([number.clone(), priority.clone()].concat(), &[7]),
+        Ok(()),
+        "the sound twin"
+    );
+    for generations in GENERATIONS {
+        let result = read_hook(priority.clone(), generations);
+        assert!(
+            result.is_err(),
+            "a hook without a hook number, generations {generations:?}, got {result:?}"
+        );
+        let result = read_hook(number.clone(), generations);
+        assert!(
+            result.is_err(),
+            "a hook without a priority, generations {generations:?}, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_policy_of_the_wrong_length_in_a_chain_without_a_hook_is_not_read() {
+    for value in [vec![0u8, 0], vec![0u8; 4], vec![0u8; 8]] {
+        let chain = chain_with_policy(INET, "surma", false, &value);
+        let (result, out, _) = read_with(chain_model(chain), honest);
+        let what = format!("a policy of {} bytes without a hook", value.len());
+        assert_eq!(result, Ok(()), "{what}");
+        assert_eq!(out.chains, [seen_chain("bad", None, 0)], "{what}");
+    }
+}
+
+#[test]
+fn attributes_that_may_be_absent_read_as_the_rule_says() {
+    let nest = [attr(1, &1u32.to_be_bytes()), attr(2, &0u32.to_be_bytes())].concat();
+    let object = |attrs| Obj {
+        family: INET,
+        attrs,
+    };
+    let no_policy = object(vec![
+        str_attr(1, "surma"),
+        attr(3, &nul(b"b")),
+        attr(4, &nest),
+    ]);
+    let no_flags = object(vec![str_attr(1, "surma"), attr(2, &nul(b"s"))]);
+    let no_list = object(vec![str_attr(1, "surma"), attr(2, &nul(b"t"))]);
+    let start = elem_obj(INET, "surma", b"s", &[([10, 0, 0, 0], false)]);
+    let m = Model {
+        chains: vec![no_policy],
+        sets: vec![no_flags, set_obj(INET, "surma", b"t", SET_INTERVAL)],
+        elements: vec![(b"s".to_vec(), vec![start]), (b"t".to_vec(), vec![no_list])],
+        ..model()
+    };
+    let (result, mut out, _) = read_target(m, GETTABLE, move |q, _| {
+        let table = object(vec![str_attr(1, "surma")]);
+        vec![In::Data(reply_message(NEWTABLE, 0, q.seq, &table))]
+    });
+    assert_eq!(result, Ok(()));
+    assert!(out.present);
+    assert!(!out.inconsistent);
+    assert_eq!(out.table_flags, 0, "absent table flags");
+    let accept = base_chain(Hook::Input, 0, Policy::Accept);
+    assert_eq!(out.chains, [seen_chain("b", accept, 0)], "absent policy");
+    out.sets.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(
+        out.sets,
+        [seen_set("s", false, 1), seen_set("t", false, 0)],
+        "absent set flags, absent element list"
+    );
+}
+
+#[test]
+fn an_object_beyond_the_recorded_chains_is_still_checked() {
+    let beyond = |priority: &[u8]| {
+        let mut chains: Vec<Obj> = (0..64)
+            .map(|i| chain_obj(INET, "surma", format!("c{i:02}").as_bytes(), None))
+            .collect();
+        let hook = [attr(1, &1u32.to_be_bytes()), attr(2, priority)].concat();
+        chains.push(chain_with_hook(INET, "surma", hook));
+        read_with(Model { chains, ..model() }, honest)
+    };
+    let (result, out, _) = beyond(&0u32.to_be_bytes());
+    assert_eq!(result, Ok(()), "the sound twin");
+    assert_eq!(out.chains.len(), 64, "the sound twin");
+    let (result, _, _) = beyond(&[0, 0]);
+    assert!(
+        result.is_err(),
+        "a priority of 2 bytes in the 65th chain, got {result:?}"
+    );
+}
+
+type Attrs = Vec<Vec<u8>>;
+
+/// A GETGEN reply with these attributes.
+fn getgen_with(q: &Req, attrs: Attrs) -> Vec<In> {
+    let object = Obj {
+        family: UNSPEC,
+        attrs,
+    };
+    vec![In::Data(reply_message(NEWGEN, 0, q.seq, &object))]
+}
+
+/// `NFTA_GEN_ID` missing, and not 4 bytes long.
+fn bad_generation_ids() -> [(&'static str, Attrs); 3] {
+    [
+        ("missing", Vec::new()),
+        ("of 2 bytes", vec![attr(1, &[0, 7])]),
+        ("of 8 bytes", vec![attr(1, &[0, 0, 0, 7, 0, 0, 0, 0])]),
+    ]
+}
+
+#[test]
+fn a_generation_id_that_is_missing_or_not_4_bytes_long_fails_generation() {
+    let sound = vec![attr(1, &7u32.to_be_bytes())];
+    let mut r = rig();
+    serve(&mut r, model(), move |q, _| getgen_with(q, sound.clone()));
+    assert_eq!(r.kernel.generation(), Ok(7), "the sound twin");
+
+    for (what, attrs) in bad_generation_ids() {
+        let mut r = rig();
+        serve(&mut r, model(), move |q, _| getgen_with(q, attrs.clone()));
+        let result = r.kernel.generation();
+        assert!(result.is_err(), "a generation ID {what}, got {result:?}");
+    }
+}
+
+#[test]
+fn a_generation_id_that_is_missing_or_not_4_bytes_long_fails_the_read() {
+    let sound = vec![attr(1, &7u32.to_be_bytes())];
+    let (result, out, _) = read_target(unchanged_generation(), GETGEN, move |q, _| {
+        getgen_with(q, sound.clone())
+    });
+    assert_eq!(result, Ok(()), "the sound twin");
+    assert!(!out.inconsistent, "the sound twin");
+
+    for (what, attrs) in bad_generation_ids() {
+        let first = attrs.clone();
+        let mut asked = 0u32;
+        let (result, _, _) = read_target(unchanged_generation(), GETGEN, move |q, replies| {
+            asked += 1;
+            if asked == 1 {
+                getgen_with(q, first.clone())
+            } else {
+                honest(q, replies)
+            }
+        });
+        assert!(
+            result.is_err(),
+            "a generation ID {what} in the first GETGEN, got {result:?}"
+        );
+
+        for model in [changed_generation(), unchanged_generation()] {
+            let last = attrs.clone();
+            let (result, r) =
+                read_failing_last_getgen(model, move |q, _| getgen_with(q, last.clone()));
+            let what = format!("a generation ID {what} in the last GETGEN");
+            assert_failed_read(&result, &r, &what);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,7 +2336,6 @@ fn a_shared_icmp_set_is_read_with_its_number_of_types() {
 
 #[test]
 fn foreign_base_chains_counts_other_tables_on_input_and_output() {
-    const ARP: u8 = 3;
     const NETDEV: u8 = 5;
     const BRIDGE: u8 = 7;
     let based = |family, table, hook| chain_obj(family, table, b"c", Some((hook, 0, 1)));
@@ -1952,6 +2391,193 @@ fn an_interrupted_chain_count_is_repeated_up_to_three_dumps() {
         });
         assert_eq!(r.kernel.foreign_base_chains(), Ok(count), "{interrupted}");
         assert_eq!(requests(&r).len(), dumps, "{interrupted}");
+    }
+}
+
+// Failures of the count (ADR 0002, `foreign_base_chains`): an error reply is that errno, and any
+// other failure, or a defect in any chain of a dump, is an `Err`.
+
+const ARP: u8 = 3;
+
+/// What `foreign_base_chains` returns when the kernel answers its dumps with `tamper`.
+fn foreign_chains(
+    all_chains: Vec<Obj>,
+    tamper: impl FnMut(&Req, Vec<Vec<u8>>) -> Vec<In> + 'static,
+) -> Result<u16, QueryError> {
+    let mut r = rig();
+    let m = Model {
+        all_chains,
+        ..model()
+    };
+    serve(&mut r, m, tamper);
+    r.kernel.foreign_base_chains()
+}
+
+/// A chain that is counted: a base chain of `ip` table `filter` on the input hook.
+fn counted_chain() -> Obj {
+    chain_obj(IP, "filter", b"good", Some((1, 0, 1)))
+}
+
+fn negative_done(q: &Req, errno: i32) -> Vec<u8> {
+    nlmsg(
+        NLMSG_DONE,
+        NLM_F_MULTI,
+        q.seq,
+        PORT_ID,
+        &(-errno).to_le_bytes(),
+    )
+}
+
+/// Writes an error reply with this errno to the request.
+type ErrorForm = fn(&Req, i32) -> Vec<u8>;
+
+/// The two forms of an error reply to a dump: an `NLMSG_ERROR` and a negative `NLMSG_DONE`.
+const ERROR_FORMS: [(&str, ErrorForm); 2] = [
+    ("NLMSG_ERROR", errno_reply),
+    ("negative NLMSG_DONE", negative_done),
+];
+
+#[test]
+fn an_error_reply_to_a_chain_dump_is_that_errno() {
+    for (form, error) in ERROR_FORMS {
+        for (sent, reported) in [(13, 13), (70_000, 0)] {
+            let result = foreign_chains(vec![counted_chain()], move |q, _| {
+                vec![In::Data(error(q, sent))]
+            });
+            assert_eq!(
+                result,
+                Err(QueryError { errno: reported }),
+                "{form} with errno {sent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_error_reply_to_the_second_chain_dump_is_that_errno() {
+    for (form, error) in ERROR_FORMS {
+        let mut asked = 0u32;
+        let result = foreign_chains(vec![counted_chain()], move |q, mut replies| {
+            asked += 1;
+            if asked == 1 {
+                replies[0][6] |= NLM_F_DUMP_INTR;
+                honest(q, replies)
+            } else {
+                vec![In::Data(error(q, 13))]
+            }
+        });
+        assert_eq!(
+            result,
+            Err(QueryError { errno: 13 }),
+            "{form} to the second dump"
+        );
+    }
+}
+
+#[test]
+fn a_chain_dump_that_is_not_the_answer_fails_the_count() {
+    for fault in [
+        Fault::Silence,
+        Fault::WrongSeq,
+        Fault::WrongSeqAtTheEnd,
+        Fault::WrongType,
+        Fault::Truncated,
+    ] {
+        let result = foreign_chains(vec![counted_chain()], move |_, replies| {
+            faulty(fault, replies)
+        });
+        assert!(
+            result.is_err(),
+            "{fault:?}: the count must fail, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_receive_error_on_the_chain_dump_fails_the_count() {
+    let result = foreign_chains(vec![counted_chain()], |_, _| vec![In::Fail(5)]);
+    assert!(
+        result.is_err(),
+        "a receive error on the dump, got {result:?}"
+    );
+}
+
+/// A chain of this family and table whose `NFTA_CHAIN_HOOK` holds `hook`.
+fn chain_with_hook(family: u8, table: &str, hook: Vec<u8>) -> Obj {
+    Obj {
+        family,
+        attrs: vec![
+            str_attr(1, table),
+            attr(3, &nul(b"bad")),
+            attr(4, &hook),
+            attr(5, &1u32.to_be_bytes()),
+            str_attr(7, "filter"),
+        ],
+    }
+}
+
+/// Chains with a defect, each with a message: in a chain that would be counted, in one that would
+/// not (`arp`, or hook number 2), in `inet` table `surma`, and in a chain with no hook.
+fn defective_chains() -> Vec<(String, Obj)> {
+    let number = || attr(1, &1u32.to_be_bytes());
+    let priority = || attr(2, &0u32.to_be_bytes());
+    let malformed = || vec![2u8, 0, 1, 0];
+    // A hook holding these two attributes one after the other, as `chain_obj` writes them.
+    let hook_of = |first: Vec<u8>, second: Vec<u8>| [first, second].concat();
+    let mut cases = Vec::new();
+    for (family, place) in [(IP, "an ip chain that is counted"), (ARP, "an arp chain")] {
+        // Each has one attribute that is good and one whose value is not 4 bytes long. A reader
+        // that takes the first 4 bytes, or pads a short value on the left, sees hook number 1
+        // or priority 0.
+        let number_2 = hook_of(attr(1, &[0, 1]), priority());
+        let number_8 = hook_of(attr(1, &[0, 0, 0, 1, 0, 0, 0, 0]), priority());
+        let priority_2 = hook_of(number(), attr(2, &[0, 0]));
+        let priority_8 = hook_of(number(), attr(2, &[0; 8]));
+        let hooks = [
+            ("a hook without a priority", number()),
+            ("a hook without a number", priority()),
+            ("a hook with malformed attributes", malformed()),
+            ("a hook number of 2 bytes", number_2),
+            ("a hook number of 8 bytes", number_8),
+            ("a hook priority of 2 bytes", priority_2),
+            ("a hook priority of 8 bytes", priority_8),
+        ];
+        for (what, hook) in hooks {
+            let chain = chain_with_hook(family, "filter", hook);
+            cases.push((format!("{what} in {place}"), chain));
+        }
+        let mut chain = chain_obj(family, "filter", b"bad", Some((1, 0, 1)));
+        chain.attrs.push(malformed());
+        cases.push((format!("a malformed attribute stream in {place}"), chain));
+    }
+    let chain = chain_with_hook(INET, "surma", number());
+    cases.push((
+        "a hook without a priority in an inet chain of table surma".to_string(),
+        chain,
+    ));
+    let chain = chain_with_hook(IP, "filter", attr(1, &2u32.to_be_bytes()));
+    cases.push((
+        "a hook without a priority on hook number 2 in an ip chain".to_string(),
+        chain,
+    ));
+    let mut chain = chain_obj(IP, "filter", b"bad", None);
+    chain.attrs.push(malformed());
+    cases.push((
+        "a malformed attribute stream in an ip chain without a hook".to_string(),
+        chain,
+    ));
+    cases
+}
+
+#[test]
+fn a_defect_in_any_chain_of_the_dump_fails_the_count() {
+    for (case, bad) in defective_chains() {
+        // The good chain comes first: a kernel interface that skips the bad one returns Ok(1).
+        let result = foreign_chains(vec![counted_chain(), bad], honest);
+        assert!(
+            result.is_err(),
+            "{case}: the count must fail, got {result:?}"
+        );
     }
 }
 
