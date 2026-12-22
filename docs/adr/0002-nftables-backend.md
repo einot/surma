@@ -822,7 +822,10 @@ decided here and open to review.
   the event socket's descriptor for `poll()`, which rustix provides only
   behind its `event` feature; that unit will ask the user for `event` and,
   probably, `std` together. Adding `std` would add no crate (it enables
-  `bitflags/std` and rustix's `alloc`).
+  `bitflags/std` and rustix's `alloc`). Resolved by ADR 0004, D2:
+  `NetlinkSocket` implements rustix's own `rustix::fd::AsFd`, which is the
+  trait `rustix::event::poll` takes, so `std` is not needed; `event` is
+  asked for there.
 - **N4. Sizing the send buffer.** `NetlinkSocket::command(send_buffer)`
   sets `SO_SNDBUFFORCE` to `send_buffer`; if and only if that fails with
   `EPERM`, it sets `SO_SNDBUF` to `send_buffer`. Then it reads the size back
@@ -1835,10 +1838,12 @@ Not designed here; recorded so that they are not lost.
    (spec §39). The expressions used here also need `nft_ct`, `nft_limit`,
    `nft_log`, `nft_reject_inet` and a log backend (`nf_log_syslog`, or
    `nf_log_ipv4`/`nf_log_ipv6` on older kernels), on kernels where they are
-   modules. The list should be derived from the probe.
+   modules. The list should be derived from the probe. Resolved by
+   ADR 0004, D13.
 3. The helper's event loop (§53, step 4 of §57): `poll()` on the event
    socket and `next_deadline()`, `service()` with `machine.committed()`,
    `READY=1` from `ready()`, and exit without a response when `fatal()`.
+   Resolved by ADR 0004, D5 and D6.
 4. `NFT_TABLE_F_OWNER` with `NFT_TABLE_F_PERSIST` (newer kernels than the
    baseline) would stop other tools from changing Surma's table at all.
    Worth evaluating when the baseline moves.
@@ -2188,6 +2193,7 @@ pub fn encode_batch(batch: &Batch<'_>, first_seq: u32, out: &mut Vec<u8>) -> Res
 pub struct NetlinkKernel<C: Socket, E: EventSocket> { /* private */ }
 impl<C: Socket, E: EventSocket> NetlinkKernel<C, E> {
     pub fn new(command: C, events: E, limits: ruleset::Limits, host: &Host) -> Self;
+    pub fn event_socket(&self) -> &E;   // added by ADR 0004, D2
 }
 impl<C: Socket, E: EventSocket> Kernel for NetlinkKernel<C, E> {}
 ```
@@ -2448,7 +2454,9 @@ impl surma_nft::Socket for NetlinkSocket {}
 /// command() they return Err(95) and do nothing.
 #[cfg(target_os = "linux")]
 impl surma_nft::EventSocket for NetlinkSocket {}
-// No std::os::fd::AsFd in this unit (N3).
+// No std::os::fd::AsFd (N3). ADR 0004, D2 adds:
+#[cfg(target_os = "linux")]
+impl rustix::fd::AsFd for NetlinkSocket {}
 ```
 
 `Socket::send` sends the datagram to the kernel (port 0, no groups) with

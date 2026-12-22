@@ -1590,14 +1590,17 @@ change:
   settings and alert state) were moved to the checklist of
   docs/controller-recovery-design.md on 2026-10-05.
 - A marker written by a later helper schema (an agent downgrade) is not
-  distinguished from an outdated one (§42 Table marker).
+  distinguished from an outdated one (§42 Table marker). Resolved by
+  ADR 0004, D11: deliberately treated as outdated; spec §42 says so.
 - No §44 test covers FAILSAFE_ENTER before STARTUP_COMPLETE at startup
   (§19 Startup and failsafe, §42 Failsafe at startup; assumption 53).
+  Resolved by ADR 0004, D12: a §44 test.
 - The item on controller-side tests in §44 was moved to the checklist of
   docs/controller-recovery-design.md on 2026-10-05.
 - A helper-side test: FAILSAFE_ENTER with a committed ruleset after
   another tool deleted the table gives the committed generation and
-  digest, not generation 0 (spec §44, §42 Failsafe batch).
+  digest, not generation 0 (spec §44, §42 Failsafe batch). Resolved by
+  ADR 0004, D12: a §44 test.
 
 ## Tightened sentences
 
