@@ -33,10 +33,11 @@ does not use it (the user's decision, ADR 0003 assumption 38); the system
 C++ compiler, which builds libFuzzer's C++ sources into the fuzz targets
 only, is not pinned, on the condition that no code it compiles reaches the
 shipped agent in any way (the user's decision, ADR 0003 assumption 39);
-and the build host's system linker and C library, with which the Rust
-toolchain links every binary including the shipped agent, are not pinned
-(the user's decision of 2026-12-17; ADR 0003 assumption 39 records that
-the shipped binaries are linked this way).
+and the build host's C toolchain, which includes the system linker, and its
+C library, through and against which the Rust toolchain links every binary
+including the shipped agent, are not pinned (the user's decision of
+2026-12-17, worded more exactly on 2026-12-23; ADR 0003 assumption 39
+records that the shipped binaries are linked this way).
 
 **Before adding any dependency or tool, state what it is, why it is needed
 and how it will be pinned, and let the user decide.** No agent adds,
