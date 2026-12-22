@@ -236,7 +236,8 @@ cargo deny --locked check
 
 ### Coverage floors
 
-The fuzzing job fails unless each target, in its 30 seconds:
+The fuzzing job fails unless each target, in its 30 seconds (200 on the
+nightly run):
 
 - ran at least 1,000 inputs;
 - never printed libFuzzer's warning `no interesting inputs were found`;
@@ -664,7 +665,8 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull
-request, in four jobs:
+request, in four jobs, and every night on `main`, where only the fuzzing
+job runs (Nightly fuzzing, below):
 
 - **Go:** module checksums and tidiness (both modules), formatting, vet, tests
   with the race detector (including the ruleset test vectors), 60 seconds of
@@ -708,7 +710,7 @@ request, in four jobs:
   - a check that the job, the corpus tool and the build agree on the list
     of targets;
   - a replay of every seed and committed regression input;
-  - 30 seconds of fuzzing per target (ADR 0003).
+  - 30 seconds of fuzzing per target (ADR 0003), 200 on the nightly run.
 
   The job fails on a crash, and also on a target that ran fewer than 1,000
   inputs, found no interesting input, did not print the harness's
@@ -716,6 +718,38 @@ request, in four jobs:
   agent, Coverage floors). Its last step prints each
   crashing input as hex, with the command that saves it as a regression
   input.
+
+**Nightly fuzzing.** Every night at 02:37 UTC the workflow runs on the
+latest commit of `main` (a `schedule` trigger; the user's decision of
+2026-12-22). Only the fuzzing job runs, and the other three show as
+skipped. Each target fuzzes for 200 seconds instead of 30, 30 minutes in
+all, with the same checks, and the job's time limit is 60 minutes instead
+of 30. The run has a concurrency group of its own, so it neither waits for
+nor holds up a run on `main`, though a pull request that edits the
+workflow can still cancel or delay it (ADR 0003, assumption 50). No corpus
+is kept: each night starts again from the seeds and regression inputs
+(ADR 0003, D7 and assumption 50).
+
+When a nightly run fails, GitHub notifies the user who created the
+workflow, or whoever last changed its `cron` line or re-enabled it, if
+Actions notifications are on in their GitHub settings. The run is also
+listed on the Actions tab and on the commit it tested; nothing else
+reports it. A failure can be a crash, a coverage floor, a new RustSec
+advisory against a crate in `agent/fuzz/Cargo.lock`, or any other check of
+the job; the log says which. Keep a crash as in Fuzzing the Rust agent,
+Regression inputs. In a public repository GitHub disables scheduled
+workflows after 60 days without activity in the repository; enable the
+workflow again on the Actions tab.
+
+A schedule runs only from the default branch. Test a change to the nightly
+run before it merges with a temporary commit on its branch that gives
+pull-request runs the nightly values in every expression that tests for
+`schedule`, check that run's raw log, and push the revert only after the
+run has finished. Keep the pull request a draft until the revert's run has
+passed: with the temporary commit as its head, the skipped required checks
+count as passed. Only the first nightly run after the merge shows the
+`cron` trigger, the scheduled run's ref, its `cancel-in-progress` and the
+notifications (ADR 0003, assumption 50).
 
 The Tier 2 job is the one the user approved in ADR 0002, D4; the session
 added it on 2026-12-15. Its first run on a GitHub runner, on 2026-12-16,
@@ -749,7 +783,12 @@ Supply-chain rules for the workflow:
   runner's user keeps passwordless sudo, so no job may be given a secret or
   a write permission.
 - Crashing inputs reach developers through the fuzzing job's log, not as
-  an uploaded artifact, so the workflow needs no other action.
+  an uploaded artifact, so the workflow needs no other action. The
+  repository is public, and so is that log: every run of the job publishes
+  what it finds, a crash, a violated oracle or a memory-safety error, with
+  the input and where it failed. The log's expiry or deletion does not
+  recall copies already taken. The user decided to keep printing them until
+  the first release, and is asked again then (ADR 0003, assumption 15).
 - Every step of the fuzzing job that prints fuzz target output first stops
   the runner from processing workflow commands, with `::stop-commands::`
   and a random token (GitHub's documented mechanism). libFuzzer prints
