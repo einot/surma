@@ -2,12 +2,20 @@
 
 Surma is security-critical, so every toolchain, dependency and code
 generator is pinned to an exact version with checksums committed to the
-repository. Nothing is installed globally except the Go and Rust toolchain
-managers themselves; GnuPG, for the one check that proposing a new nightly
-needs (Fuzzing the Rust agent, The nightly toolchain); and a C++17
-compiler, which builds libFuzzer into the fuzz targets (Fuzzing the Rust
-agent). Neither of the last two is pinned (ADR 0003, assumptions 38 and
-39).
+repository, apart from the recorded exceptions (`CLAUDE.md`, Supply chain).
+Nothing is installed globally except:
+
+- the Go and Rust toolchain managers themselves;
+- GnuPG, for the one check that proposing a new nightly needs (Fuzzing the
+  Rust agent, The nightly toolchain);
+- a C++17 compiler, which builds libFuzzer into the fuzz targets (Fuzzing
+  the Rust agent);
+- the system's C toolchain, which includes the system linker, and its C
+  library. The Rust toolchain links every binary, including the shipped
+  agent, through the first and against the second.
+
+None of the last three is pinned (ADR 0003, assumptions 38 and 39; Pinned
+toolchains and dependencies, below).
 
 ## Pinned toolchains and dependencies
 
@@ -45,6 +53,18 @@ case); prebuilt object files or archives shipped in a crate; a fork of
 one of those crates under another name; and dependencies only for targets
 other than the two Linux targets the policy checks. Adding any of these,
 like adding those crates, needs the user's decision.
+
+The build host's system linker and C library are not pinned either. To link
+a binary, the shipped agent included, `rustc` runs the host's C compiler
+driver (`cc`), which runs a linker and links against the host's C library.
+On some targets `rustc` may have `cc` run the linker that the Rust toolchain
+ships, which is pinned with it, instead of the system's; `cc` and the C
+library are the host's either way
+([rustc book](https://doc.rust-lang.org/1.98.1/rustc/codegen-options/index.html),
+`linker` and `linker-features`). So this exception, unlike the C++
+compiler's, does reach the shipped agent. It is recorded too, the user's
+decision of 2026-12-17 (`CLAUDE.md`, Supply chain; see also ADR 0003,
+assumption 39).
 
 Before adding or upgrading a dependency:
 
@@ -94,8 +114,9 @@ go test ./internal/ruleset -run '^$' -fuzz FuzzDecode -fuzztime 5m
 
 ## Fuzzing the Rust agent
 
-The Firewall Helper's input parsers are fuzzed with libFuzzer (ADR 0003).
-The targets live in their own workspace, `agent/fuzz/`, with a pinned
+The Firewall Helper's input parsers, and those of the agent's bootstrap
+inputs and saved ruleset (ADR 0004, D4), are fuzzed with libFuzzer (ADR
+0003). The targets live in their own workspace, `agent/fuzz/`, with a pinned
 nightly toolchain (`agent/fuzz/rust-toolchain.toml`), lock file and
 cargo-deny policy (`agent/fuzz/deny.toml`); nothing in it is part of the
 shipped agent. There is no cargo-fuzz: the targets are built with plain
@@ -112,9 +133,11 @@ shipped agent. There is no cargo-fuzz: the targets are built with plain
 | `nft_events` | `surma_nft::classify_events` and `NetlinkKernel::drain_events` | 4096 |
 | `nft_marker` | `surma_nft::Marker::parse` and `encode` | 128 |
 | `nft_read` | `NetlinkKernel::read_table`, `generation` and `foreign_base_chains`, over a scripted socket | 8192 |
+| `agent_inputs` | `surma_agent_core`'s parsers of `agent.conf`, `failsafe.conf`, key file names, key files and `host-id`, one per input | 4096 |
+| `saved_ruleset` | `surma_agent_core::SavedRuleset`, the saved `ruleset.bin` | 4096 |
 
 Each target checks more than "does not crash". ADR 0003 lists the checks,
-which come from the spec; the input layouts are documented in
+which come from the spec and the ADRs; the input layouts are documented in
 `agent/fuzz/harness/src/`.
 
 Building libFuzzer needs a C++17 compiler: `g++` on Linux (Ubuntu package
@@ -139,11 +162,13 @@ RUSTFLAGS='-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm
 
 Write the seed corpora and the committed regression inputs into a working
 directory. The seeds are generated from `testdata/ruleset/vectors.txt`, the
-worked examples of spec §24 and, for the `nft_` targets, the netlink
-layouts of ADR 0002 and the marker grammar of spec §25, so they never
-drift from them. The tool also checks that the session seeds produce the
-responses the spec gives, and that each `nft_` seed gives its expected
-result. It refuses to overwrite `seeds/` or `regressions/`:
+worked examples of spec §24, for the `nft_` targets the netlink layouts of
+ADR 0002 and the marker grammar of spec §25, and for `agent_inputs` texts
+written from ADR 0004, D4. The tool also checks that the session seeds
+produce the responses the spec gives, and that each seed of the `nft_`
+targets, `agent_inputs` and `saved_ruleset` gives its expected result. A
+change to a rule that a seed stands on therefore fails here until the seed
+follows. The tool refuses to overwrite `seeds/` or `regressions/`:
 
 ```bash
 w="$PWD/target/fuzz-work"
@@ -236,7 +261,7 @@ cargo deny --locked check
 
 ### Coverage floors
 
-The fuzzing job fails unless each target, in its 30 seconds (200 on the
+The fuzzing job fails unless each target, in its 30 seconds (160 on the
 nightly run):
 
 - ran at least 1,000 inputs;
@@ -715,7 +740,7 @@ job runs (Nightly fuzzing, below):
   - a check that the job, the corpus tool and the build agree on the list
     of targets;
   - a replay of every seed and committed regression input;
-  - 30 seconds of fuzzing per target (ADR 0003), 200 on the nightly run.
+  - 30 seconds of fuzzing per target (ADR 0003), 160 on the nightly run.
 
   The job fails on a crash, and also on a target that ran fewer than 1,000
   inputs, found no interesting input, did not print the harness's
@@ -727,9 +752,10 @@ job runs (Nightly fuzzing, below):
 **Nightly fuzzing.** Every night at 02:37 UTC the workflow runs on the
 latest commit of `main` (a `schedule` trigger; the user's decision of
 2026-12-22). Only the fuzzing job runs, and the other three show as
-skipped. Each target fuzzes for 200 seconds instead of 30, 30 minutes in
-all, with the same checks, and the job's time limit is 60 minutes instead
-of 30. The run has a concurrency group of its own, so it neither waits for
+skipped. Each target fuzzes for 160 seconds instead of 30, just under 30
+minutes in all for the eleven targets, with the same checks, and the job's
+time limit is 60 minutes instead of 30. Whoever adds a target sets the time
+per target again, so that the total stays at 30 minutes. The run has a concurrency group of its own, so it neither waits for
 nor holds up a run on `main`, though a pull request that edits the
 workflow can still cancel or delay it (ADR 0003, assumption 50). No corpus
 is kept: each night starts again from the seeds and regression inputs
@@ -772,7 +798,7 @@ Supply-chain rules for the workflow:
   action.
 - `cargo-deny` is the released binary at a fixed version, checked against a
   SHA-256 recorded in the workflow.
-- There are two exceptions to pinning in the workflow. The first is the
+- There are three exceptions to pinning in the workflow. The first is the
   `nft` test oracle of the Tier 2 job: three Ubuntu packages (`nftables`,
   `libnftables1`, `libnftnl11`) at exact versions, verified only by apt's
   archive signatures, with no committed checksum, and with their own
@@ -780,7 +806,10 @@ Supply-chain rules for the workflow:
   0002 D3). The second is the runner's C++ compiler, which the fuzzing job
   uses to build libFuzzer's sources into the fuzz targets and for nothing
   else, and whose version it prints (the user's decision, ADR 0003
-  assumption 39).
+  assumption 39). The third is the runner's C toolchain, which
+  includes the system linker, and its C library: the Rust toolchain links
+  every binary it builds through the first and against the second (the
+  user's decision; Pinned toolchains and dependencies, above).
 - The Tier 2 job uses `sudo` to install the oracle, to set
   `net.core.rmem_default`, to load the modules and to create the test
   namespace (ADR 0002, D2). Its network namespace and `CAP_NET_ADMIN`

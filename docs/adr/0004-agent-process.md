@@ -9,6 +9,8 @@
   the exit line off Linux (A44); reasons for unusable state files, more
   log lines, and the binary's pure decisions moved to the core crate
   (A45-A47).
+- Amended 2026-12-23: D15 *Fuzzing*, A29 and U5 point to the design of the
+  two fuzz targets in ADR 0003, D4. No decision changes.
 - Date: 2026-12-22
 - Issues: einot/surma#28, #17, #26
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
@@ -954,10 +956,14 @@ Each path is a user decision for #29.
     target is required before release.
   - `saved_ruleset` covers `SavedRuleset::new`: it accepts exactly when the
     length rule holds, and the messages concatenate back to the input.
-  - Both belong to a follow-up unit (U5, accepted on 2026-12-22). They need the harness to
-    depend on `surma-agent-core`, which changes `agent/fuzz/Cargo.lock`.
-    They also need new coverage floors in `ci.yml`, which is a CI change
-    that the senior auditor must audit, and an amendment to ADR 0003 D4.
+  - Both belong to a follow-up unit (U5, accepted on 2026-12-22). ADR 0003,
+    D4, as amended on 2026-12-23, defines their input layouts and checks,
+    its D6 their seeds, and its assumptions 51-55 what was assumed and what
+    they cannot find. They need the harness to depend on
+    `surma-agent-core`, which changes `agent/fuzz/Cargo.lock` and
+    `lock-check.awk`. They also need coverage floors and a new nightly time
+    per target in `ci.yml`, which is a CI change that the senior auditor
+    must audit.
 
 **CI.** This unit (#28) adds its Tier 2 tests to CI. The Tier 2 job of
 `.github/workflows/ci.yml` builds and runs only `-p surma-nlsock`, in its
@@ -1340,7 +1346,8 @@ spec or an earlier ADR.
 - **A27.** A later schema is treated as outdated (D11). Nobody needs
   downgrade detection.
 - **A28.** #101 is left open.
-- **A29.** Fuzz targets are deferred to a follow-up unit (U5, accepted on 2026-12-22).
+- **A29.** Fuzz targets are deferred to a follow-up unit (U5, accepted on
+  2026-12-22). That unit is designed in ADR 0003, D4 (2026-12-23).
 - **A30.** The control buffer is `cmsg_space!(ScmRights(8))` bytes: at
   least 8 descriptors, and up to 10 on a 64-bit target because of rustix's
   alignment slack. The exact number does not matter. The peer is the
@@ -1528,7 +1535,8 @@ alternative, what a "no" would have changed.
     - A9 changes.
     - In spec §9, "or names an unknown key" is removed.
 - **U5.** Defer the fuzz targets to a follow-up unit. **Accepted on
-  2026-12-22.**
+  2026-12-22.** The follow-up unit is designed in ADR 0003, D4
+  (2026-12-23).
   - **If no:** D15's fuzzing bullet moves into this unit, together with an
     amendment to ADR 0003 D4, coverage floors in `ci.yml`, a change to
     `agent/fuzz/Cargo.lock`, and the senior audit of the CI change.

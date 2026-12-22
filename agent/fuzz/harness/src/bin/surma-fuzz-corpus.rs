@@ -1,10 +1,10 @@
 //! `surma-fuzz-corpus <out>`: writes the seed corpora and the regression
 //! inputs of every fuzz target under `<out>` (ADR 0003), after running every
 //! seed through its harness function. A session seed must make `run_session`
-//! report what it expects, before the harness function runs. An `nft_*` seed
-//! goes through its harness function first, which checks its oracle; the
-//! value that function returns is what the crate gave it, and must be what
-//! the seed expects.
+//! report what it expects, before the harness function runs. An `nft_*`,
+//! `agent_inputs` or `saved_ruleset` seed goes through its harness function
+//! first, which checks its oracle; the value that function returns is what
+//! the crate gave it, and must be what the seed expects.
 
 use std::fs;
 use std::path::Path;
@@ -73,21 +73,34 @@ fn run(out: &Path) -> Result<(), String> {
             let Some(ran) = run_target(target, &s.bytes) else {
                 return Err(format!("no harness function for {target}"));
             };
-            match (&s.nft, ran) {
-                (Some(exp), Ran::Nft(got)) => exp.check(&s.name, &got)?,
-                (Some(_), Ran::Other) => {
-                    return Err(format!(
-                        "seed {target}/{}: the harness function returned no nftables result",
-                        s.name
-                    ));
-                }
-                (None, Ran::Nft(_)) => {
+            match (&s.nft, &s.agent, ran) {
+                (Some(exp), None, Ran::Nft(got)) => exp.check(&s.name, &got)?,
+                (None, Some(exp), Ran::Agent(got)) => exp.check(&s.name, &got)?,
+                (None, None, Ran::Other) => {}
+                (None, _, Ran::Nft(_)) => {
                     return Err(format!(
                         "seed {target}/{}: an nftables seed has no expected result",
                         s.name
                     ));
                 }
-                (None, Ran::Other) => {}
+                (_, None, Ran::Agent(_)) => {
+                    return Err(format!(
+                        "seed {target}/{}: an agent seed has no expected result",
+                        s.name
+                    ));
+                }
+                (Some(_), _, _) => {
+                    return Err(format!(
+                        "seed {target}/{}: the harness function returned no nftables result",
+                        s.name
+                    ));
+                }
+                (None, Some(_), Ran::Other) => {
+                    return Err(format!(
+                        "seed {target}/{}: the harness function returned no agent result",
+                        s.name
+                    ));
+                }
             }
             let p = seeds_dir.join(target).join(&s.name);
             fs::write(&p, &s.bytes).map_err(|e| format!("{}: {e}", p.display()))?;

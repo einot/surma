@@ -2,7 +2,11 @@
 //! and the worked examples of §24. The `nft_*` seeds come from neither: they
 //! are built by the harness's own netlink writer (`netlink.rs`) and marker
 //! formatter (`nft_seeds.rs`), from the spec and ADR 0002 (§25, §27, §42).
+//! The `agent_inputs` seeds are texts written out in `agent_seeds.rs`, from
+//! ADR 0004 D4; the `saved_ruleset` seeds there are the vectors, and files
+//! built from the header of the vector `minimal`.
 
+use crate::agent_seeds::{self, AgentExpected};
 use crate::examples::{
     HOST, SESSION, ZERO_SESSION, e, event, failsafe, frame, hello, message, minimal, raw_message,
     records, staging,
@@ -48,6 +52,9 @@ pub struct Seed {
     pub expected: Option<Expected>,
     /// What an `nft_*` seed must make the crate return.
     pub nft: Option<NftExpected>,
+    /// What an `agent_inputs` or `saved_ruleset` seed must make the crate
+    /// return.
+    pub agent: Option<AgentExpected>,
 }
 
 fn seed(name: impl Into<String>, bytes: Vec<u8>) -> Seed {
@@ -56,6 +63,7 @@ fn seed(name: impl Into<String>, bytes: Vec<u8>) -> Seed {
         bytes,
         expected: None,
         nft: None,
+        agent: None,
     }
 }
 
@@ -75,6 +83,8 @@ pub fn all() -> Vec<(&'static str, Vec<Seed>)> {
         nft_seeds::events(),
         nft_seeds::marker(),
         nft_seeds::read(),
+        agent_seeds::agent_inputs(),
+        agent_seeds::saved_ruleset(),
     ];
     TARGETS
         .iter()
@@ -278,6 +288,7 @@ fn seed_session(name: &str, s: Session, responses: Vec<(u8, u8, u16)>, counts: [
             startup_completes,
         }),
         nft: None,
+        agent: None,
     }
 }
 

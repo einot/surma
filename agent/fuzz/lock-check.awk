@@ -74,7 +74,7 @@ END {
       else fail(id ": differs from every entry of agent/Cargo.lock, which also has " pname[i])
     }
     else if (id == "surma-fuzz 0.1.0") { own++; entry(i, 1, "libfuzzer-sys surma-fuzz-harness") }
-    else if (id == "surma-fuzz-harness 0.1.0") { own++; entry(i, 1, "surma-ipc surma-nft surma-ruleset") }
+    else if (id == "surma-fuzz-harness 0.1.0") { own++; entry(i, 1, "surma-agent-core surma-ipc surma-nft surma-ruleset") }
     else if (id in approved) { print "approved for fuzzing: " id; entry(i, 0, "") }
     else fail(id ": not in agent/Cargo.lock and not approved for fuzzing")
   }
