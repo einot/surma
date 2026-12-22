@@ -761,8 +761,9 @@ lock file).
 ## Agents and guard hooks
 
 `.claude/` holds the delegation-based agent system (architect, coder,
-test-author, reviewer, security-auditor, senior-security-auditor,
-supervisor), adapted for Surma from the agent-kit-skills kit
+junior-coder, test-author, reviewer, security-auditor,
+senior-security-auditor, supervisor), adapted for Surma from the
+agent-kit-skills kit
 (`github.com/einot/agent-kit-skills`, MIT). Governance is in `CLAUDE.md`;
 the wiring is in `.claude/settings.json`.
 
