@@ -21,7 +21,8 @@
   nftables targets, its "Netlink encoding", "Read requests" and "Public
   API for tests"); the user's approval of follow-up F7, targets for the
   nftables codec's decoders, relayed to the architect by the session on
-  2026-12-17.
+  2026-12-17; the user's approval of 2026-12-22 of a nightly fuzz run
+  with about 30 minutes of fuzzing (D7, assumption 50).
 - Implemented by: `agent/fuzz/` (new); the `fuzz` job in
   `.github/workflows/ci.yml`; the `[bans]` deny list in `agent/deny.toml`
   (assumption 39).
@@ -298,7 +299,8 @@ directory that is not a target name, a file that is not a valid
 
 ### D7. CI
 
-The `fuzz` job in `.github/workflows/ci.yml`, in `agent/fuzz/`:
+The `fuzz` job in `.github/workflows/ci.yml`, in `agent/fuzz/`, on every
+push to `main`, every pull request and every night (below):
 
 1. downloads the nightly's dated release manifest and checks
    its SHA-256 (D1), then installs the toolchain through rustup and checks
@@ -344,7 +346,8 @@ The `fuzz` job in `.github/workflows/ci.yml`, in `agent/fuzz/`:
 6. writes the corpus and checks that the corpus tool's targets, the binaries
    the build produced and the job's list are the same;
 7. replays every regression input and seed (`-runs=0`);
-8. fuzzes each target for 30 seconds, failing on any crash; on a target
+8. fuzzes each target for 30 seconds, or 200 on the nightly run, failing
+   on any crash; on a target
    that ran fewer than 1,000 inputs; on libFuzzer's warning that no input
    was interesting, which it prints, and then carries on, when it sees no
    coverage; on a target whose log lacks the harness's self-check line
@@ -392,7 +395,22 @@ target's. `docs/development.md` (Fuzzing the Rust agent, Coverage floors)
 says when and how to change it.
 
 The job has `permissions: contents: read`, `persist-credentials: false`, no
-caches, `timeout-minutes: 30`, and uses only `actions/checkout`.
+caches, `timeout-minutes: 30` (60 on the nightly run), and uses only
+`actions/checkout`.
+
+The workflow also runs on a schedule, at 02:37 UTC every night, on the
+latest commit of `main`. The user decided on 2026-12-22 that the fuzz run
+is nightly, with about 30 minutes of fuzzing. On that event only this job
+runs; the `go`, `rust` and `nftables` jobs are skipped. `FUZZ_SECONDS` is
+200 instead of 30, so the nine targets fuzz for 30 minutes in all, and the
+`Fuzz` step fails unless `FUZZ_SECONDS` is 30 or 200. Every other step and
+check is the same on both events: the coverage floors, which measure
+coverage before any mutation, the 1,000 inputs, the self-check line and the
+printing of crashing inputs. The event's name is read only in expressions
+of the workflow, never in a script. The scheduled run has a concurrency
+group of its own, `ci-nightly`: in the group of the pushes to `main`,
+whose ref it shares, the runs would wait for each other, and a newer
+waiting run would cancel an older one (assumption 50).
 
 ### D8. Lock file agreement
 
@@ -442,11 +460,20 @@ These are judgment calls, not requirements from the user, the spec or an
 earlier ADR, except where an item names a decision of the user.
 
 1. 30 seconds per target, run one after another: 4.5 minutes of fuzzing
-   per change for the nine targets, and an estimated 10-13 minutes for the
-   whole job (8-10 with the first five), which is dominated
-   by building. Every change pays for it, and the seeds already start
-   deep, so short runs mainly catch regressions; long runs are for
-   developers. `timeout-minutes: 30` leaves room for a slow runner.
+   per change for the nine targets. The last six successful CI runs'
+   `Rust fuzzing` jobs took 339 to 353 seconds from start to finish; in
+   run 51098038388 the `Fuzz` step took 280 seconds and every other step
+   about 67 together (the session's reading of the runs, 2026-12-22), so
+   fuzzing, not building, takes most of the time. An earlier estimate here
+   of 10-13 minutes for the whole job was wrong. Every change pays for it,
+   and the seeds already start deep, so short runs mainly catch
+   regressions; long runs are for the nightly run (D7) and for
+   developers. `timeout-minutes: 30`, about five times the measured job,
+   leaves room for a slow runner. On the nightly run each target fuzzes
+   for 200 seconds. The user decided on 2026-12-22 that the run is
+   nightly, with about 30 minutes of fuzzing; reading that as the total
+   over the nine targets, split evenly, is the session's and the
+   architect's judgment (assumption 50).
 2. `-max_len`:
    - 4096 for `ruleset_decode` and `ruleset_validator`: about 33 rules,
      enough for the largest vector (2,419 bytes) and for crossing the
@@ -499,11 +526,22 @@ earlier ADR, except where an item names a decision of the user.
 11. Host ID, session ID S, the key and the Status reported by GET_STATUS
     are those of the §24 common setup and E8.
 12. libFuzzer chooses a new random seed on each run, so successive CI runs
-    explore differently. A crash is printed in full and can be replayed
-    from the printed hex.
-13. A crash stops that CI run: later targets do not run.
-14. Fewer than 1,000 executed inputs in 30 seconds means the target is not
-    really fuzzing; the job fails (a tripwire). The count alone does not
+    explore differently, the nightly runs included. A crash is printed in
+    full and can be replayed from the printed hex. No corpus is kept
+    between runs (assumption 19), so each night starts again from the
+    seeds and regression inputs: the nightly runs are many separate runs of
+    200 seconds per target, not one campaign that grows (noted
+    2026-12-22).
+13. A crash stops that CI run: later targets do not run. This holds for
+    the nightly run too, so that both events behave alike (the architect's
+    judgment of 2026-12-22; the user decided only the run's frequency and
+    length). The cost: until a crash is fixed, a night on which an earlier
+    target crashes again fuzzes none of the later ones. A crash is fixed
+    first in any case, and a developer can fuzz the other targets locally.
+14. Fewer than 1,000 executed inputs in a target's fuzzing time (30
+    seconds, or 200 on the nightly run, where the same threshold is kept,
+    2026-12-22) means the target is not really fuzzing; the job fails (a
+    tripwire). The count alone does not
     show that inputs were explored: a target without coverage feedback, or
     one that skips its body, still executes many inputs. The coverage floor
     and the check for libFuzzer's warning cover those cases (D7).
@@ -518,6 +556,38 @@ earlier ADR, except where an item names a decision of the user.
     who commits such an input already controls the workflow of their own
     run. The protection is for the job's log, which is the only copy of a
     crash.
+    The repository is public. On 2026-12-22 the session found that an
+    unauthenticated request for one of its job logs got HTTP 403 while the
+    run's page loaded without signing in, which fits the documentation:
+    a signed-in account is needed to read the logs, and any account will
+    do (Sources). That a signed-in stranger can read them rests on the
+    documentation only. Every run of the job, on a pull request, a push to
+    `main` or the schedule, therefore publishes what it finds: a panic; a
+    violated oracle, such as a ruleset the Firewall Helper accepts or
+    commits and must refuse; an AddressSanitizer report of a memory-safety
+    error or a LeakSanitizer report of a leak; or an input that ran past
+    `-timeout` or used more memory than `-rss_limit_mb`. libFuzzer prints
+    the failing input, up to 256 bytes; the harness's oracle and model panic
+    messages carry the whole input as hex; the job's last step prints every
+    artifact as hex, timeouts, out-of-memory and leak inputs included; and
+    the oracle's message, panic or sanitizer report says what failed and
+    where. The log stays until it expires (at most 90 days) or is deleted,
+    and neither recalls a copy already taken. Before the first release no
+    Firewall Helper is deployed, so a published input threatens no host;
+    the intention is to fix such a bug before a release ships, but nothing
+    enforces that. After it, an input published before its fix is deployed
+    gives anyone who can reach the parser it hits a ready crash, a way past
+    a check the Helper must make, or a memory-safety error to exploit, and
+    the log says which. On 2026-12-22 the user first agreed to "let nightly
+    runs print crashing inputs in the public log until we revisit it before
+    the first release" (assumption 50). Told the same day of the wider risk
+    above, timeout, out-of-memory and leak inputs included, and asked
+    "Knowing that published inputs can show how to get past a security
+    check, do you want fuzzing runs to keep printing them in the public log
+    until the first release?", the user answered "yes to both, keep
+    printing them and push the nightly branch". The decision holds only
+    until the first release: the user is asked again in that release's
+    audit (`CLAUDE.md`, Security audit routing).
 16. The shipped crates are compiled with the nightly for fuzzing. Any
     difference from 1.98.1 is assumed not to affect the properties checked.
 17. The system C++ compiler (GCC on the runner, Apple clang on macOS) is
@@ -527,8 +597,9 @@ earlier ADR, except where an item names a decision of the user.
     of a crate the fuzz workspace also uses fails D8's check until the fuzz
     lock gets the same change. An update of a crate it does not use needs no
     change. A fuzzing-crate or nightly update is proposed by hand.
-19. No corpus is kept between CI runs (no caches, by policy). Each run
-    starts from the generated seeds and the regression inputs.
+19. No corpus is kept between CI runs (no caches, by policy), the nightly
+    runs included (2026-12-22). Each run starts from the generated seeds
+    and the regression inputs.
 20. Some variables and files make a run pass without fuzzing what was meant:
     - `RUST_LIBFUZZER_DEBUG_PATH` makes a target skip its body;
     - `ASAN_OPTIONS` and `LSAN_OPTIONS` can change the exit status or
@@ -1285,6 +1356,108 @@ earlier ADR, except where an item names a decision of the user.
     an unsigned 64-bit number, the width of the ruleset header's
     generation (§19), and `S` as a number from 1 to 65535. A marker with a
     larger value is unreadable.
+50. The nightly run (D7). The user decided on 2026-12-22 that it runs
+    nightly with about 30 minutes of fuzzing (asked "Do you want me to set
+    up a 30-minute nightly fuzz run", the user answered "yes, set up the
+    nightly fuzz run and extend the guard"). The rest is the architect's
+    judgment of the same day:
+    - The 30 minutes are the total over the nine targets, 200 seconds
+      each. A tenth target would make it 33 minutes, so whoever adds one
+      sets the time again.
+    - The run starts at 02:37 UTC. GitHub delays scheduled runs most at
+      the start of every hour, and under high load may drop queued jobs
+      (Sources); 02:37 is off the hour and the half-hour. A night whose run
+      is dropped is not detected.
+    - `timeout-minutes` is 60 on the nightly run. The run is expected to
+      take about 31 minutes: 1,800 seconds of fuzzing, about 10 seconds of
+      libFuzzer's own start-up over the nine targets, and about 67 seconds
+      for the other steps, as measured on pull-request runs (assumption
+      1). 60 minutes is nearly twice that, which leaves room for a slow
+      runner or slow downloads, since nothing is cached, and still ends a
+      hung run within the hour. Pushes and pull requests keep 30.
+    - One job serves both events, in `ci.yml`, so the nightly job cannot
+      drift from the one that gates every change. A separate workflow
+      would hold a second copy of the job, which is most of the file and
+      changes often. A reusable workflow would avoid the copy, but GitHub
+      names the check of a called job `<calling job> / <called job>`, so
+      the required check `Rust fuzzing` and branch protection would have
+      to change (the architect's knowledge, not checked against GitHub's
+      documentation). The cost of one job is an `if:` on each of the other
+      three jobs and three expressions on `github.event_name`, which GitHub
+      sets and a contributor cannot choose. The event's name is read only
+      in those expressions, never in a script.
+    - The `go`, `rust` and `nftables` jobs are skipped on a schedule,
+      because the user approved a nightly fuzz run, not a nightly run of
+      them. GitHub reports a skipped job as successful, even to a required
+      check (Sources). That cannot let a pull request into `main` merge: a
+      scheduled run tests the latest commit of `main`, which is the head of
+      no open pull request into `main`. A pull request into another branch
+      could have that commit as its head, and which of two check runs of
+      the same name GitHub then counts is not verified. Today the only
+      ruleset covers the default branch (the session's check, 2026-12-22),
+      so nothing is exposed; protecting another branch with these checks
+      needs this revisited. The fuzz job's own `cargo deny` check runs
+      nightly, so a night can fail on a new RustSec advisory against a
+      crate in `agent/fuzz/Cargo.lock`, not only on a crash; the log says
+      which. A
+      nightly `govulncheck` and `cargo deny` of the shipped code would
+      catch new advisories against it too; that is for the user to decide.
+    - Concurrency groups are shared by the whole repository, at most one
+      run waits in a group, and a newer waiting run cancels an older one
+      (Sources). A scheduled run has the ref of `main`. In the group of
+      the pushes to `main`, a nightly run of about 31 minutes would hold up
+      a push run, and either run, waiting, could be cancelled by the other.
+      The nightly run's group is therefore `ci-nightly`, which no run of
+      the unmodified workflow can share, because a ref begins with `refs/`.
+      A pull request that edits the workflow chooses its own group and
+      `cancel-in-progress`, so its run could cancel or hold up a nightly
+      run, as it already can a push run on `main`; GitHub offers no way to
+      reserve a group name (the senior security audit of this change). The
+      repository requires approval of pull-request runs from forks only
+      for first-time contributors (the session's check, 2026-12-22). A
+      night cancelled this way is not detected, any more than a dropped
+      one. Two nightly runs start a day apart and stop within an hour, but
+      a queue delay or a manual re-run can still make them meet; the later
+      one then waits.
+    - When a scheduled run fails, GitHub notifies the user who created the
+      workflow or, after another user changed its `cron` syntax or
+      re-enabled it, that user, if Actions notifications are on in their
+      settings, where they can be limited to failed runs (Sources). This
+      change adds the `cron` line, so the user whose commit adds it to
+      `main` is expected to be notified. The session's commits carry the
+      owner's git identity and the owner merges the pull requests, so that
+      is expected to be the owner's account, `einot`; this is not verified.
+      The run also
+      shows on the Actions tab and on the commit it tested. Nothing else
+      reports it: opening an issue would need a write permission or a new
+      action, which the workflow's rules exclude. The architect did not
+      check the owner's notification settings.
+    - In a public repository GitHub disables scheduled workflows after 60
+      days without activity in the repository (Sources). The workflow
+      cannot notice. It is enabled again on the Actions tab, and whoever
+      does so then gets the notifications.
+    - A schedule runs only from the default branch (Sources), so the
+      change that adds it is tested in two parts. Before it merges, its
+      pull request's run shows that the workflow is valid and that pushes
+      and pull requests keep every job and 30 seconds per target. A
+      temporary commit on the branch then replaces `'schedule'` with
+      `'pull_request'` in all six expressions (the three `if:`, the group,
+      the timeout and `FUZZ_SECONDS`), so its run shows the skipped jobs,
+      the `ci-nightly` group, a 200-second run and its duration on the
+      runner. Its raw log is checked for all nine targets' final statistics
+      and for the `::<token>::` line that resumes workflow commands.
+      `cancel-in-progress` tests `'pull_request'` and is not among the six,
+      so it stays true in that run. While the temporary commit is the pull
+      request's head, the skipped required checks count as passed, so it
+      could be merged with the nightly values; the pull request therefore
+      stays a draft, which GitHub does not merge, until the revert's own
+      run has passed. The revert is pushed only after the temporary run has
+      finished. The `cron` trigger, the scheduled run's ref, its
+      `cancel-in-progress` and the notifications stay untested until the
+      first nightly run. `workflow_dispatch` is not added: it too works
+      only once the workflow is on the default branch, and a scheduled run
+      can be re-run from the Actions tab.
+    - What the log publishes, and the user's decision on it: assumption 15.
 
 ## Consequences
 
@@ -1350,6 +1523,12 @@ earlier ADR, except where an item names a decision of the user.
   reach a successful commit instead.
 - **A lock check that requires every entry of `agent/Cargo.lock`:** fails
   once the agent workspace has crates the targets do not use (D8).
+- **A separate workflow for the nightly run:** a second copy of the fuzz
+  job, which would drift from the one that gates changes (assumption 50).
+- **A reusable workflow called by both:** renames the required check
+  `Rust fuzzing` (assumption 50).
+- **Fuzzing the later targets after a crash on the nightly run:** makes
+  the two events behave differently (assumption 13).
 
 ## Sources
 
@@ -1829,3 +2008,48 @@ earlier ADR, except where an item names a decision of the user.
   model's account of the page, quoting the definitions, so they are
   secondhand to that degree. The architect also checked that every
   constant the decoders use in `surma-nft`'s `uapi.rs` agrees with them.
+- GitHub Docs, read 2026-12-22 by the architect through a fetch tool that
+  quoted or summarized the pages; the statements rest on its quotations:
+  - Events that trigger workflows, `schedule`,
+    https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows:
+    scheduled workflows run on the latest commit on the default branch;
+    "High load times include the start of every hour"; "some queued jobs
+    may be dropped"; "In a public repository, scheduled workflows are
+    automatically disabled when no repository activity has occurred in 60
+    days"; a user with write permission whose commit changes the `cron`
+    schedule becomes the runs' actor. `workflow_dispatch` triggers only if
+    the workflow file is on the default branch. Used in D7 and assumption
+    50.
+  - Notifications for workflow runs,
+    https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs:
+    notifications for scheduled workflows go to the user who created the
+    workflow; after another user changes the cron syntax, to that user;
+    after a re-enable, to the user who re-enabled it; notifications can be
+    limited to failed runs. The events page says instead "the user who
+    last modified the cron syntax"; the two agree for a workflow one
+    person maintains. Used in assumption 50.
+  - Using conditions to control job execution,
+    https://docs.github.com/en/actions/using-jobs/using-conditions-to-control-job-execution:
+    "A job that is skipped will report its status as "Success". It will
+    not prevent a pull request from merging, even if it is a required
+    check." Used in assumption 50.
+  - Using concurrency,
+    https://docs.github.com/en/actions/using-jobs/using-concurrency: group
+    names are shared by the repository's workflows; by default at most one
+    run is pending in a group, and a new one cancels a pending one. Used in
+    D7 and assumption 50.
+  - Workflow syntax and Contexts (context availability),
+    https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
+    and
+    https://docs.github.com/en/actions/reference/workflows-and-actions/contexts:
+    cron runs in UTC by default; the workflow-level concurrency group may
+    use the `github`, `inputs` and `vars` contexts; `jobs.<job_id>.if`,
+    `jobs.<job_id>.env` and `jobs.<job_id>.timeout-minutes` may use the
+    `github` context. Used in D7.
+- GitHub Docs, Using workflow run logs, the pages for GitHub Enterprise
+  Server and Enterprise Cloud found by a web search on 2026-12-22, not the
+  github.com page, so secondhand for this repository: a signed-in account
+  is needed to view workflow run information, also for a public
+  repository; logs are kept 90 days by default, adjustable from 1 to 90
+  days for a public repository; a user with write access can delete a
+  run's logs. Used in assumption 15.

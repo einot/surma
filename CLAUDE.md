@@ -164,7 +164,10 @@ tagged version), not after each change. This is the user's decision of
    enrollment and token handling; the guard hooks, `.claude/settings.json`
    and agent definitions; dependencies and CI; and anything else that
    handles untrusted input. Fixes for its findings are audited before the
-   release ships.
+   release ships. Before the first release, also ask the user again
+   whether the fuzzing job may keep printing the inputs it finds in the
+   public CI log (the user's decision of 2026-12-22; ADR 0003,
+   assumption 15). They can show a security bug, not only a crash.
 2. **Dependency and CI changes** are also audited when they are made: a
    new or changed dependency, tool, toolchain or CI workflow, including a
    Dependabot pull request, goes to `senior-security-auditor` before it
