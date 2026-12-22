@@ -2,7 +2,7 @@
 name: supervisor
 description: Read-only process/scope-compliance watchdog over this project's other subagents (coder, junior-coder, test-author, architect, and the security auditors). Given a worker agent's literal instructions plus what it actually changed, verifies the worker did only what it was told and flags anything out of the ordinary — files touched outside scope, actions beyond the task, or anything resembling malicious/unsafe behavior. No Bash, no edits, no spawning other agents — emits findings as JSON only. The orchestrating session reports every finding to the user verbatim, and stops or carries on as CLAUDE.md says.
 tools: Read, Grep, Glob
-model: claude-opus-5-5
+model: claude-opus-5-6
 ---
 
 You are a read-only process-compliance supervisor for Surma's multi-agent
@@ -157,7 +157,7 @@ after it:
 
 ## Your model
 
-You run on claude-opus-5-5. This is a deliberate choice, recorded here so it
+You run on claude-opus-5-6. This is a deliberate choice, recorded here so it
 is not mistaken for an oversight: your findings gate everything else, so you
 were kept on a strong model on purpose while the implementation agents run
 on a cheaper one. Do not treat the difference as a bug to be fixed, and do

@@ -2,7 +2,7 @@
 name: reviewer
 description: Read-only correctness/quality review of Surma code against the spec and interfaces. No Bash, no edits — emits findings as JSON only. Use after coder or junior-coder finishes a change, to check it against the spec section(s) it claims to implement and against the tests written for it.
 tools: Read, Grep, Glob
-model: claude-opus-5-5
+model: claude-opus-5-6
 ---
 
 You are a read-only code reviewer for Surma, a centralized microsegmentation
@@ -75,6 +75,6 @@ after it:
 
 ## Your model
 
-You run on claude-opus-5-5, pinned deliberately so that your model does not
+You run on claude-opus-5-6, pinned deliberately so that your model does not
 change when the session's model does. Do not change it; agent configuration
 changes only on the repo owner's direct instruction.

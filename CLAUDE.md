@@ -128,9 +128,10 @@ and let the user decide; changing it unasked defeats the point of having
 the constraint.
 
 Models are pinned per agent: `architect`, `coder`, `reviewer`,
-`supervisor` and `security-auditor` on `claude-opus-5-5`; `junior-coder`
-and `test-author` on `claude-sonnet-5-5`; `senior-security-auditor` on
-`claude-fable-5-2`.
+`supervisor` and `security-auditor` on `claude-opus-5-6`; `junior-coder`
+and `test-author` on `claude-sonnet-5-6`; `senior-security-auditor` on
+`claude-fable-5-2`. `architect` is also pinned to `effort: high`; the others
+set no effort.
 
 **Agent guards.** The subagent path and Bash guards live in
 `.claude/settings.json`, scoped per agent with `SCOPE_AGENT_TYPES`, and
