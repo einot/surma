@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 
-use rustix::fd::OwnedFd;
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::io::Errno;
 use rustix::net::netlink::{NETFILTER, SocketAddrNetlink};
 use rustix::net::sockopt::{
@@ -89,6 +89,15 @@ impl NetlinkSocket {
     /// errno.
     pub fn port_id(&self) -> Result<u32, u16> {
         port_of(getsockname(&self.fd).map_err(errno)?)
+    }
+}
+
+/// The socket's own descriptor, borrowed, for rustix's `poll` (ADR 0004 D2).
+/// This is rustix's `AsFd`, not `std::os::fd::AsFd`, which needs rustix's
+/// `std` feature (ADR 0002 N3).
+impl AsFd for NetlinkSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 }
 

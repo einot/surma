@@ -205,6 +205,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "surma-agent"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "surma-agent-core",
+ "surma-ipc",
+ "surma-nft",
+ "surma-nlsock",
+]
+
+[[package]]
+name = "surma-agent-core"
+version = "0.1.0"
+dependencies = [
+ "surma-ipc",
+ "surma-nft",
+]
+
+[[package]]
 name = "surma-ipc"
 version = "0.1.0"
 dependencies = [

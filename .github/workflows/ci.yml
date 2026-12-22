@@ -134,8 +134,9 @@ jobs:
       - name: Dependency policy
         run: '"$RUNNER_TEMP/cargo-deny" --locked check'
 
-  # Tier 2: surma-nlsock against the runner's kernel (ADR 0002 section 10,
-  # D2-D4; docs/development.md, Tier 2 tests). The tests run in a private
+  # Tier 2: surma-nlsock and surma-agent against the runner's kernel (ADR
+  # 0002 section 10, D2-D4; ADR 0004 D15; docs/development.md, Tier 2
+  # tests). The tests run in a private
   # network namespace as the runner's own user with CAP_NET_ADMIN, which is
   # close to how the Firewall Helper runs. That is fidelity, not confinement:
   # the runner's user keeps its passwordless sudo, so this job, like the
@@ -181,14 +182,14 @@ jobs:
 
       # The test namespace has no network, so build first.
       - name: Build
-        run: cargo test --locked --no-run -p surma-nlsock
+        run: cargo test --locked --no-run -p surma-nlsock -p surma-agent
 
       - name: Tier 2 tests
         run: |
           sudo unshare -n -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
             --inh-caps=+net_admin --ambient-caps=+net_admin -- \
             env "PATH=$PATH" "HOME=$HOME" \
-            cargo test --locked --offline -p surma-nlsock -- --include-ignored
+            cargo test --locked --offline -p surma-nlsock -p surma-agent -- --include-ignored
 
   # Fuzzing of the Firewall Helper's input parsers (ADR 0003;
   # docs/development.md, "Fuzzing the Rust agent"). agent/fuzz/ is a

@@ -4,6 +4,11 @@
   **accepted by the user on 2026-12-22**, all as recommended: U1, U2 with
   all three rustix features (`event`, `process`, `rand`), U3, U4, U5, U6
   and U7 ("User decisions").
+- Amended 2026-12-22, during implementation: D7 *Answers*, D10's fields
+  and levels, D5 B.4 (A40, A41); D4, the `InputFile` of key errors (A42); `EINTR` in D3 and D8 (A43); D2,
+  the exit line off Linux (A44); reasons for unusable state files, more
+  log lines, and the binary's pure decisions moved to the core crate
+  (A45-A47).
 - Date: 2026-12-22
 - Issues: einot/surma#28, #17, #26
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
@@ -79,8 +84,8 @@ Two new workspace members (user decision U1, accepted on 2026-12-22):
     `features = ["net", "event", "process", "rand"]` (U2).
   - It holds the Linux I/O (files, clock, stderr logging, the notify socket,
     the socketpair, `poll`) and `main`.
-  - On any target other than Linux, `run()` returns exit code 3 and does
-    nothing else.
+  - On any target other than Linux, `run()` logs the exit line of D10 and
+    returns exit code 3. It does nothing else (A44).
 
 Changes to existing crates (API additions, no new dependency):
 
@@ -112,7 +117,8 @@ lock file nor its harness changes in this unit (D15).
    `agent_uid = getuid()`.
 3. Parse `NOTIFY_SOCKET` (D8). If it is invalid: exit 10. The bootstrap
    reads no other environment variable.
-4. Read the helper inputs (D4). On any error: exit 11. Then
+4. Read the helper inputs (D4). On any error: exit 11. An unusable
+   `host-id` is not an error; it is logged with its reason (D10). Then
    `helper_config(inputs, agent_uid, DEFAULT_LIMITS)`; on a `ConfigError`,
    exit 11.
 5. Create the socketpair: `AF_UNIX`, `SOCK_SEQPACKET`,
@@ -127,9 +133,13 @@ lock file nor its harness changes in this unit (D15).
       `NftBackend::new(host, DEFAULT_LIMITS, kernel)`, which runs the
       startup probe (§25 Kernel features). On any error: exit 12.
    3. Create `Machine::new(config)`.
-7. Initialize the client. Read `ruleset.bin` (D4). Draw the session ID with
+7. Initialize the client. Read `ruleset.bin` (D4). If it is `Missing` or
+   `Invalid`, log that, an invalid one with its reason (D10), whatever the
+   table's state,
+   which the client learns only later. Draw the session ID with
    `getrandom` (blocking flags). Draw again if it is all zero, at most four
-   draws in all. On failure: exit 13.
+   draws in all. `EINTR` is retried and is not counted as a draw (A43). On
+   any other failure: exit 13.
 8. Enter the loop (D6). The helper's heartbeat timer starts here (§41).
 
 Every descriptor is close-on-exec. Files are closed before step 8. Nothing
@@ -276,6 +286,11 @@ whole.
   followed by one LF. It must pass `PublicKey::from_bytes`
   (`parse_key_file`); otherwise it is `BadKey`.
 - Keys are passed to `Machine` sorted by ID.
+- An error about the directory as a whole carries `KeysDir`: `NoKeys`,
+  `TooManyKeys`, and a failure to list the directory or read one of its
+  entries. An error about one entry carries `Key`: `BadKeyName`, `BadKey`,
+  and any failure of the entry's own file check, so a symlinked entry is
+  `Key`/`Symlink` (A42).
 
 **`host-id`.**
 - The content is the canonical lowercase UUID text (8-4-4-4-12 hexadecimal
@@ -309,6 +324,16 @@ whole.
   - otherwise `Saved::Present`.
 - The client does not validate further. The helper verifies everything
   (§42).
+
+**Reasons** (A45). Why `host-id` or `ruleset.bin` is unusable is returned
+beside the value as an `InputError`, so that it can be logged (D10):
+- its `file` is `StateDir` for a failed check of `/var/lib/surma`, and
+  otherwise `HostId` or `SavedRuleset`;
+- its `kind` is that of the failed check, or `Malformed` when the content
+  fails `parse_host_id` or `SavedRuleset::new`;
+- a missing `ruleset.bin` is `SavedRuleset`/`Missing`.
+
+It never stops the start.
 
 ### D5. The helper loop
 
@@ -346,7 +371,8 @@ reads `io.now()` afresh for every comparison and every deadline.
 3. **Heartbeat:** if `now >= heartbeat_deadline`, return
    `Err(Exit::HelperHeartbeat)`. This is judged only after B.2 (§53).
 4. **Watchdog:** if `now >= next_watchdog`, send `Notice::Watchdog`. A
-   failure is logged and otherwise ignored. Then set
+   failure is logged by the binary's `HelperIo::notify` (D10) and otherwise
+   ignored. Then set
    `next_watchdog = now + WATCHDOG_INTERVAL`.
 
 **R:** if READY has not been sent:
@@ -405,7 +431,8 @@ Each iteration does the following:
 1. Compute `wake = min(helper.wake_at(), client.wake_at())`.
 2. Compute the poll timeout: `wake - now` milliseconds if `wake > now`,
    otherwise 0. `now` is whole milliseconds since a `std::time::Instant`
-   taken at start, rounded down.
+   taken at start, rounded down. Steps 1 and 2 are
+   `poll_timeout(helper.wake_at(), client.wake_at(), now)` (A46).
 3. Call `rustix::event::poll` on three descriptors, each with `POLLIN`:
    - the helper's IPC end;
    - the event socket (`kernel.event_socket()`);
@@ -475,8 +502,8 @@ this loop.
    the client goes to Steady and sends no `STARTUP_COMPLETE`. Every other
    status is `Exit::ClientResponse`, as in the restore.
 5. `STARTUP_COMPLETE` answered `OK` or `BAD_STATE`: Steady.
-   `BAD_STATE` is logged at warning level; §42 Failsafe at startup shows it
-   can occur.
+   §42 Failsafe at startup shows that `BAD_STATE` can occur. Both answers
+   are recorded (Answers, below) and logged by the binary (D10).
 6. Steady: send `PING` when nothing is outstanding and nothing has been sent
    for `HEARTBEAT_INTERVAL`: `now >= last_send + HEARTBEAT_INTERVAL`, where
    `last_send` is `now` read after the client's last send.
@@ -515,6 +542,36 @@ These are `Err(Exit::ClientResponse)`:
 `Closed` is `Exit::ChannelClosed`; any other receive or send failure is
 `Exit::ChannelFailed`.
 
+**Answers** (A40). The crate logs nothing, so the client records the
+outcomes an operator needs to see, and the binary logs them (D10). §17
+says the Network Agent reports `REJECTED`, `UNSUPPORTED` and
+`APPLY_FAILED`, and §42 Reboots that a missing or rejected saved ruleset is
+"logged prominently".
+- The client records an `Answer` for every response that passed the checks
+  and either has a status other than `OK`, or answers `SYNC_COMMIT` or
+  `STARTUP_COMPLETE`.
+- It is recorded after the checks and before the phase moves on. A
+  response whose status ends the process with `Exit::ClientResponse` is
+  therefore recorded too. A response that fails the checks records nothing,
+  because its fields are not trusted.
+- `Answer` holds:
+  - `phase`: the client's phase when the response arrived, before it moves
+    on;
+  - `operation`: the request answered, not the response's code, which may
+    be `0xFF`;
+  - `status`, `reason` and `detail` as received. The checks have bounded
+    them to §17's ranges.
+- The client holds at most two answers, oldest first, in a fixed array;
+  recording allocates nothing. Each `turn` receives at most one message, so
+  one `combined_step` records at most two. If a third is recorded before
+  any is taken, the oldest is discarded.
+- `take_answer()` removes and returns the oldest, or `None`. Nothing else
+  removes an answer.
+- The binary calls `take_answer()` until it returns `None` after every
+  `combined_step`, whether it returned `Ok` or `Err`, and before it logs an
+  exit. In the separated build the Network Agent does so after every
+  `turn`.
+
 **Timing.** `wake_at()` returns:
 - `Some(Millis(0))` when the client has a request to send now;
 - the response deadline when a request is outstanding;
@@ -535,6 +592,12 @@ The helper connects an `AF_UNIX`, `SOCK_DGRAM`, `SOCK_CLOEXEC` socket once,
 at initialization (§4), and only writes to it. Each notice is one datagram
 of exactly `READY=1` or `WATCHDOG=1`, sent with
 `MSG_NOSIGNAL | MSG_DONTWAIT`.
+
+`EINTR` (A43):
+- on a notice's send, it is retried, as for the IPC send (D5); any other
+  error is returned to the loop;
+- on the connect, it is not retried: it is a failure like any other
+  (exit 10).
 
 - READY is sent when `backend.ready()` first holds (§4, cases 1-3; the
   backend decides). A full notify socket (`EAGAIN`) is retried every
@@ -581,12 +644,70 @@ pub enum Exit {
 - One line per event on stderr, beginning with an sd-daemon(3) priority
   prefix: `<2>` for a fatal exit, `<3>` for an error, `<4>` for a warning,
   `<5>` for a notice, `<6>` for information.
-- A line names the event, a fixed file label, a line number, an error kind
-  and an errno, and nothing else.
+- A line names the event and, where they apply, only these fields: a fixed
+  file label, a line number, an error kind, an errno, a fixed side and call
+  name (`channel_failed`), and, for an answer
+  (D7), the phase, the operation and the `status`, `reason` and `detail`
+  numbers. The last three come from the helper, but the client has checked
+  them against §17's ranges before recording them. They are logged as
+  decimal numbers, never as text; the phase and the operation are logged as
+  fixed names.
 - File contents, IPC payloads and environment values are never logged
   (§36).
 - Every exit is logged with its `Exit` name and code before
   `process::exit`.
+- `surma-agent-core` logs nothing. The binary logs, besides exits and its
+  own I/O errors:
+  - every answer taken with `take_answer()` (D7), before any exit line of
+    the same step, at the level `answer_priority` gives (A41, A46):
+
+    | Phase | Operation | Status | Level |
+    |---|---|---|---|
+    | Restore or Reload | `SYNC_COMMIT` | `OK` | `<6>` |
+    | Restore | any | `REJECTED`, `APPLY_FAILED` | `<3>` |
+    | Reload | any | `REJECTED`, `APPLY_FAILED` | `<4>` |
+    | StartupComplete(`RULESET_INVALID`) | `STARTUP_COMPLETE` | `OK` | `<3>` |
+    | StartupComplete(`NO_RULESET`) | `STARTUP_COMPLETE` | `OK` | `<4>` |
+    | StartupComplete(any) | `STARTUP_COMPLETE` | `BAD_STATE` | `<4>` |
+    | any other answer; `Exit::ClientResponse` follows | | | `<3>` |
+
+  - every failed notice, in its `HelperIo::notify`, with the notice and the
+    errno: a failed `Watchdog` at `<4>` (D5 B.4); a failed `Ready` with
+    `EAGAIN` at `<4>` the first time only, since R retries it every 100 ms;
+    a failed `Ready` with any other errno at `<3>`, which exit 31 follows.
+    `NoticeLog` decides the level and the once-only rule (A46).
+  - an unusable `host-id` at `<4>` (D3 step 4) and an invalid `ruleset.bin`
+    at `<4>` (D3 step 7), each with the file label, kind and errno of its
+    reason (D4 Reasons, A45); a missing `ruleset.bin` at `<5>` (D3 step 7),
+    with no fields, since its reason is always `SavedRuleset`/`Missing`;
+  - every failed receive or send on an IPC end, in its `ChannelIo`, at
+    `<3>` with the side, the call and the errno. Each one ends the process
+    with `ChannelFailed` (D5, D7), so the exit line follows (A47);
+  - on `Exit::BackendFatal`, before the exit line, the backend's
+    `fatal()` at `<3>` as a kind and an errno, 0 if it has none (A47).
+
+**Lines** (pinned; `<P>` is the priority; fields are separated by one
+space):
+
+```
+<4>host_id_unusable file=<label> kind=<kind> errno=<n>
+<4>saved_ruleset_unusable file=<label> kind=<kind> errno=<n>
+<5>saved_ruleset_missing
+<3>channel_failed side=<helper|client> call=<recv|send> errno=<n>
+<3>backend_fatal kind=<ambiguous|query|target_mismatch|events_lost> errno=<n>
+<P>answer <Answer's Display>
+<P>notify_failed notice=<READY|WATCHDOG> errno=<n>
+```
+
+The labels are `state_dir`, `host-id` and `ruleset.bin`. The kinds are
+those of the existing `input_error` line, plus `malformed`. `Answer`'s
+`Display` is
+`phase=<phase> operation=<operation> status=<n> reason=<n> detail=<n>`.
+- The phase names are `hello`, `status`, `restore`, `reload`,
+  `startup_complete:no_ruleset`, `startup_complete:ruleset_invalid` and
+  `steady`.
+- The operations are named as in §19, upper case with underscores
+  (`SYNC_BEGIN`).
 
 ### D11. A marker of a later schema (#17, first item)
 
@@ -787,7 +908,9 @@ Each path is a user decision for #29.
     - any other error gives exit 31 at once;
     - `wake_at()` is the retry time (or the limit, if earlier) while READY
       is pending;
-  - D12 and D13.
+  - D12 and D13;
+  - `poll_timeout`, `answer_priority`, `Answer`'s `Display` and `NoticeLog`
+    (A46).
 - **Tier 2** (Linux, `#[ignore]`, run as in docs/development.md):
   - `Channel` with real `SCM_RIGHTS` (descriptors closed, checked through
     `/proc/self/fd`), an oversize message, EOF and a full peer;
@@ -805,6 +928,18 @@ Each path is a user decision for #29.
     13, 10 from a failed notify connect, and the owner check of a single
     file need injected faults or another user's file, and are left to
     review;
+  - left to review as well (A45-A47):
+    - the `Changed` branch of D4 step 2, which needs a file swapped between
+      the `lstat` and the open;
+    - the glue of the combined loop in `surma-agent`: converting
+      `poll_timeout` to the poll's `Timespec`, draining answers after
+      every step, and which line is logged where (A46);
+    - the lines of D3 steps 4 and 7, `host_id_unusable`,
+      `saved_ruleset_unusable` and `saved_ruleset_missing`: which one is
+      logged at which level, and their text, kind names included. The
+      reasons themselves are tested through the return values of
+      `read_helper_inputs` and `read_saved_ruleset` (A45);
+    - the `channel_failed` and `backend_fatal` lines (A47);
   - `Notifier` by path and by abstract name;
   - the file checks in temporary directories, with `Owners` set to the test
     user;
@@ -846,7 +981,8 @@ The minimal interface the tests may rely on. The implementation may add
 items; tests use only these. The derives tests may rely on:
 - `Clone, Debug, PartialEq, Eq` (and `Copy` where marked): `Exit`,
   `ParseError`, `ParseErrorKind`, `ControllerConfig`, `SavedRuleset`,
-  `Saved`, `NotifyTarget`, `Notice`, `Received`, `Phase`, `InputFile`,
+  `Saved`, `NotifyTarget`, `Notice`, `Received`, `Phase`, `Answer`,
+  `NoticeLog` (also Copy), `InputFile`,
   `InputErrorKind`, `InputError`, `Paths`, `Owners`.
 - `Clone, Debug` only: `HelperInputs`, which holds `PublicKey`.
 - None: `HelperLoop`, because `Machine` derives nothing; `Client`;
@@ -974,12 +1110,37 @@ impl<B: HelperBackend> HelperLoop<B> {
 
 // ---- D7 ---------------------------------------------------------------
 pub enum Phase { Hello, Status, Restore, Reload, StartupComplete(ipc::StartupReason), Steady }
+// Phase is also Copy.
+/// A response the binary logs (D7 Answers). Also Copy.
+pub struct Answer {
+    pub phase: Phase,              // when the response arrived
+    pub operation: ipc::Operation, // the request answered
+    pub status: u8,
+    pub reason: u8,
+    pub detail: u16,
+}
 pub struct Client { /* private */ }
 impl Client {
     pub fn new(session_id: [u8; 16], saved: Saved, now: Millis) -> Option<Client>; // None if all zero
     pub fn turn(&mut self, io: &mut dyn ChannelIo) -> Result<(), Exit>;
     pub fn wake_at(&self) -> Option<Millis>;
     pub fn phase(&self) -> Phase;
+    pub fn take_answer(&mut self) -> Option<Answer>; // oldest first; at most two held
+}
+
+// ---- D6, D10 (A46): the binary's pure decisions ------------------------
+/// D6 steps 1-2: min(helper_wake, client_wake) - now, or 0 if not later.
+pub fn poll_timeout(helper_wake: Millis, client_wake: Option<Millis>, now: Millis) -> Millis;
+/// D10's answer table: the sd-daemon priority, 3, 4 or 6.
+pub const fn answer_priority(answer: &Answer) -> u8;
+impl core::fmt::Display for Answer {} // D10 Lines: "phase=... operation=... status=.. reason=.. detail=.."
+pub struct NoticeLog { /* private */ }
+impl NoticeLog {
+    pub const fn new() -> NoticeLog;
+    /// D10 failed notices: Some(4) for Watchdog; Some(4) for the first Ready
+    /// with errno 11 and None for later ones; Some(3) for Ready with any
+    /// other errno.
+    pub fn priority(&mut self, notice: Notice, errno: u16) -> Option<u8>;
 }
 
 // ---- D6 ---------------------------------------------------------------
@@ -995,7 +1156,8 @@ pub fn combined_step<B: HelperBackend>(
 Behaviour per call:
 
 - `Client::turn`:
-  1. Calls `io.recv` once and checks any message.
+  1. Calls `io.recv` once and checks any message, recording an `Answer`
+     as D7 says.
   2. Judges the response deadline.
   3. If nothing is outstanding, sends at most one request.
 - `HelperLoop::pass` calls neither `io.recv` nor `io.send`.
@@ -1034,14 +1196,18 @@ pub struct Paths { pub config_dir: std::path::PathBuf, pub state_dir: std::path:
 impl Paths { pub fn production() -> Paths; }   // /etc/surma, /var/lib/surma
 pub struct Owners { pub config_uid: u32, pub state_uid: u32 } // production: 0, getuid()
 
-pub enum InputFile { ConfigDir, AgentConf, FailsafeConf, KeysDir, Key }
+pub enum InputFile { ConfigDir, AgentConf, FailsafeConf, KeysDir, Key,
+    StateDir, HostId, SavedRuleset }
 pub enum InputErrorKind { Missing, Symlink, NotRegular, NotDirectory, Owner, Mode,
     Changed, TooLarge, Io { errno: u16 }, Parse(surma_agent_core::ParseError),
-    NoKeys, TooManyKeys, BadKeyName, BadKey }
+    NoKeys, TooManyKeys, BadKeyName, BadKey, Malformed }
 pub struct InputError { pub file: InputFile, pub kind: InputErrorKind }
+/// The Option is Some exactly when `host_id` is None: why (D4 Reasons).
 pub fn read_helper_inputs(paths: &Paths, owners: &Owners)
-    -> Result<surma_agent_core::HelperInputs, InputError>;
-pub fn read_saved_ruleset(paths: &Paths, owners: &Owners) -> surma_agent_core::Saved;
+    -> Result<(surma_agent_core::HelperInputs, Option<InputError>), InputError>;
+/// The Option is Some exactly when the Saved is Missing or Invalid: why.
+pub fn read_saved_ruleset(paths: &Paths, owners: &Owners)
+    -> (surma_agent_core::Saved, Option<InputError>);
 
 /// D4 step 2: O_NONBLOCK (2048) | O_NOCTTY (256).
 pub const OPEN_FLAGS: i32 = 2304;
@@ -1216,6 +1382,86 @@ spec or an earlier ADR.
     key files it follows the directory, so it is not fixed.
   - The Tier 2 case "a missing config directory gives `ConfigDir`/`Missing`"
     follows from this order and is my addition.
+- **A40.** The client records answers and the binary logs them (D7
+  Answers). §17 and §42 require that the outcomes are reported and logged,
+  but not how. My choices:
+  - which answers are recorded: every checked status other than `OK`, and
+    every answer to `SYNC_COMMIT` and `STARTUP_COMPLETE`. Successful
+    `HELLO`, `GET_STATUS`, `SYNC_*` records before the commit, and `PING`
+    are not;
+  - an answer that leads to `Exit::ClientResponse` is recorded, so that the
+    log shows the status that ended the process;
+  - the capacity of two, and discarding the oldest when full. The binary
+    drains after every step, so nothing is discarded in practice;
+  - `status` is the raw `u8` rather than `ipc::StatusCode`, which has no
+    conversion from a code; the checks already bound it to 0-12;
+  - `Phase` gains `Copy` in the documented API, because `Answer` holds it.
+  - A present table with a missing or invalid saved file goes to Steady
+    without a request, so it records no answer. The file's state is logged
+    at D3 step 7 instead (A45), as spec §44 requires ("logged").
+- **A41.** The levels of D10's answer table and failed notices. Neither the
+  spec nor an earlier ADR assigns them.
+  - A restore refused, or `STARTUP_COMPLETE(RULESET_INVALID)` accepted, is
+    an error, because the host then runs without its saved rules (§42
+    Reboots: "logged prominently").
+  - `STARTUP_COMPLETE(NO_RULESET)` is a warning, because a host that has
+    never received a ruleset is expected to start this way.
+  - A refused reload is a warning: the table stays as it is, and the helper
+    holds no ruleset until the controller's next commit (§42 Reload).
+  - A failed `WATCHDOG=1` is a warning on every failure; at most one is
+    sent per 10 s. Only the first `EAGAIN` of `READY=1` is logged, because
+    the retries could otherwise write 50 lines.
+- **A42.** Which `InputFile` a key error carries (D4). D4's order implies
+  it but did not state it. An error that concerns no single entry, or that
+  occurs before an entry's name is known, is the directory's (`KeysDir`).
+  Every other error is the entry's (`Key`). An entry that is a directory is
+  `BadKeyName` even if its name is valid, as D4 already says.
+- **A43.** Where `EINTR` is retried. No signal handler is installed (U6),
+  so `EINTR` should hardly ever occur.
+  - A send of one datagram or one `SEQPACKET` message that fails with
+    `EINTR` has sent nothing. Repeating it is therefore safe. This holds for
+    the IPC send and receive (D5) and for the notify send (D8).
+  - `getrandom` with the blocking flags can be interrupted while it waits
+    for the random pool. A 16-byte request returns no partial result, so it
+    is repeated. A repeat is not one of the four draws, which count only
+    calls that returned 16 bytes.
+  - The notify socket's connect is not retried. After `EINTR` a connect
+    may still be completing, and repeating it is not the same as the first
+    call. An `AF_UNIX` datagram connect does not block, so this is a
+    failure that should not occur, and exit 10 is acceptable.
+- **A44.** Off Linux, `run()` logs its exit line (D10: every exit is
+  logged) before it returns 3. Nothing else is done there. The earlier
+  wording, "does nothing else", contradicted D10.
+- **A45.** How the reasons for an unusable `host-id` or `ruleset.bin` reach
+  the log (D4 Reasons, D3 steps 4 and 7).
+  - **Mechanism.** They are returned beside the value from
+    `read_helper_inputs` and `read_saved_ruleset`, which changes both
+    signatures, rather than read a second time.
+  - **When.** The saved file's state is logged at step 7 whatever the
+    table's state. The binary does not know the table's state then, and
+    with a present table this line is the only sign that the helper will
+    hold no ruleset (§42 Reload).
+  - **Levels.** An invalid file and an unusable `host-id` are warnings. A
+    missing `ruleset.bin` is a notice: until #42 writes the file, every
+    host starts without one.
+- **A46.** The pure decisions of the binary's loop move to
+  `surma-agent-core` so that Tier 1 tests reach them:
+  - the poll timeout;
+  - the answer levels;
+  - the answer line's text;
+  - the once-only rule for failed notices.
+
+  Rejected: a Tier 2 test that reads the built binary's stderr. It would
+  need `/etc/surma` owned by root and `/var/lib/surma` owned by the test
+  user. The test command does not set these up, and
+  `missing_config_exits_11` needs `/etc/surma` to be absent. Paths may not
+  come from the environment or the arguments. What is left in the binary
+  is glue, and it is left to review (D15); Tier 3 (#57) runs the binary
+  under systemd.
+- **A47.** `channel_failed` and `backend_fatal` lines are added at error
+  level. Every failed IPC receive or send, and every fatal backend state,
+  ends the process. The exit line alone would lose the errno and the kind,
+  and both are fixed numbers and names (§36).
 
 ## Consequences
 
