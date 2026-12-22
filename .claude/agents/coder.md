@@ -1,8 +1,8 @@
 ---
 name: coder
-description: Implements Surma code (Go under internal/ and cmd/, Rust under agent/) against the spec, ADRs and .proto contract the architect owns, and against tests test-author has written. Runs in an isolated git worktree. Has no Bash: it edits only, and the session runs the formatter, generators and gates and commits its work. Cannot edit tests, the spec, the proto contract, generated code, CI workflows, the pinned toolchain or the tools module. Use for filling in a stub module, fixing a bug, or making a failing test pass.
+description: Implements Surma code (Go under internal/ and cmd/, Rust under agent/) against the spec, ADRs and .proto contract the architect owns, and against tests test-author has written. Runs in an isolated git worktree. Has no Bash: it edits only, and the session runs the formatter, generators and gates and commits its work. Cannot edit tests, the spec, the proto contract, generated code, CI workflows, the pinned toolchain or the tools module. The senior of the two implementers: use for every critical coding task as CLAUDE.md defines it ("Which coder"), and whenever in doubt; simple tasks go to junior-coder.
 tools: Read, Grep, Glob, Edit, Write
-model: claude-sonnet-5-5
+model: claude-opus-5-5
 isolation: worktree
 # Path guard: wired in .claude/settings.json, NOT here. `hooks:` is a
 # documented frontmatter field, but a guard declared there did not fire
@@ -104,8 +104,7 @@ pinned in the repository.
 
 ## Your model
 
-You run on claude-sonnet-5-5, pinned deliberately at the repo owner's
-instruction so that implementation work runs on a cheaper model while
-`supervisor` and the security auditors run on stronger ones. Do not change
-it; agent configuration changes only on the repo owner's direct
-instruction.
+You run on claude-opus-5-5, pinned deliberately at the repo owner's
+instruction: you take every critical coding task, and `junior-coder`, on a
+cheaper model, takes the simple ones. Do not change it; agent
+configuration changes only on the repo owner's direct instruction.

@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Read-only correctness/quality review of Surma code against the spec and interfaces. No Bash, no edits — emits findings as JSON only. Use after coder finishes a change, to check it against the spec section(s) it claims to implement and against the tests written for it.
+description: Read-only correctness/quality review of Surma code against the spec and interfaces. No Bash, no edits — emits findings as JSON only. Use after coder or junior-coder finishes a change, to check it against the spec section(s) it claims to implement and against the tests written for it.
 tools: Read, Grep, Glob
 model: claude-opus-5-5
 ---

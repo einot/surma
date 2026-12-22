@@ -49,7 +49,8 @@ The top-level session acts as project manager only: delegate, reconcile,
 and keep record. Never make an architectural or interface-design decision
 directly — delegate it to `architect` (spec/ADR/schema changes, protocol
 design, resolving ambiguity between spec and code). Never write or edit
-implementation code directly — delegate it to `coder`. Tests go through
+implementation code directly — delegate it to `coder` or `junior-coder`
+(see *Which coder*). Tests go through
 `test-author`; correctness/quality and security review go through
 `reviewer` and the security auditors. This applies to fixes arising from
 review findings too, not just new feature work. `architect` returns a plan
@@ -59,10 +60,10 @@ dispatches is yours.
 **No exception for "mechanical" edits.** Every test file change goes
 through `test-author`, full stop — including a one-line formatting fix, a
 lint-only rename, or any other change that looks too small or too
-obviously safe to bother delegating. `test-author` and `coder` have no
+obviously safe to bother delegating. `test-author` and the coders have no
 Bash and so cannot run a formatter themselves; that means making the edit
 by hand with Edit until the content matches, not an excuse to make the
-edit directly instead. The same holds for `coder`'s and `architect`'s
+edit directly instead. The same holds for the coders' and `architect`'s
 domains: "it's tiny" is never a reason to touch code, tests, or
 specs/schemas/ADRs directly. The top-level session's own tools stay
 limited to reconciling already-delegated work (applying a worker's own
@@ -70,8 +71,32 @@ diff/commit, resolving a merge conflict) and to editing `CLAUDE.md`,
 `CHANGES`, agent definitions, and non-code governance docs it owns
 directly.
 
-**`coder` has no Bash, on purpose.** The path guard only sees Edit and
-Write, so it is a boundary only for an agent with no other way to write.
+**Which coder.** `coder` (Opus) takes every critical coding task;
+`junior-coder` (Sonnet) takes the simple ones. They have the same tools,
+write scope and guard. This is the user's decision of 2026-12-21. A task
+is critical if it touches any of these:
+
+- the Firewall Helper, or anything else that runs with privilege: process
+  separation, capabilities, seccomp, Landlock, systemd sandboxing;
+- parsing or validation of untrusted input: IPC, netlink replies, the
+  ruleset format, the controller's agent-facing and admin endpoints;
+- cryptography, signatures, keys, certificates, enrollment, tokens,
+  authentication, authorization or audit logging;
+- policy compilation, generation numbers, and applying, restoring or
+  failing safe on a ruleset;
+- concurrency, a database migration, a dependency change, or the fuzz
+  harness.
+
+A simple task touches none of them, is small and is fully settled by its
+brief: a CLI flag, output formatting, a log message, a mechanical rename,
+filling in a non-critical stub. When in doubt, it is critical. If
+`junior-coder` hands a task back, or its second round still fails the
+merge bar or review, give the task to `coder`. Whichever one wrote the
+code, `supervisor` and `reviewer` check it the same way.
+
+**The coders have no Bash, on purpose.** What this file says about `coder`
+from here on holds for `junior-coder` too, unless it says otherwise. The
+path guard only sees Edit and Write, so it is a boundary only for an agent with no other way to write.
 The cost is that `coder` works blind: it cannot build, format, test or
 commit. The session therefore runs the merge bar in `coder`'s worktree
 after every dispatch, commits `coder`'s changes there itself, and resumes
@@ -102,9 +127,10 @@ an agent's configuration looks like it is blocking legitimate work, say so
 and let the user decide; changing it unasked defeats the point of having
 the constraint.
 
-Models are pinned per agent: `architect`, `reviewer`, `supervisor` and
-`security-auditor` on `claude-opus-5-5`; `coder` and `test-author` on
-`claude-sonnet-5-5`; `senior-security-auditor` on `claude-fable-5-2`.
+Models are pinned per agent: `architect`, `coder`, `reviewer`,
+`supervisor` and `security-auditor` on `claude-opus-5-5`; `junior-coder`
+and `test-author` on `claude-sonnet-5-5`; `senior-security-auditor` on
+`claude-fable-5-2`.
 
 **Agent guards.** The subagent path and Bash guards live in
 `.claude/settings.json`, scoped per agent with `SCOPE_AGENT_TYPES`, and
@@ -238,8 +264,8 @@ machine).
 
 ## Supervisor agent
 
-Every dispatch to `coder`, `test-author` or `architect` (the subagents
-that can write or execute) must be paired with a `supervisor` review before acting on its output (merging,
+Every dispatch to `coder`, `junior-coder`, `test-author` or `architect`
+(the subagents that can write or execute) must be paired with a `supervisor` review before acting on its output (merging,
 pushing, or handing off to another agent). Give `supervisor` four things:
 the literal instructions given to the worker agent, the worker's own report
 of what it changed, and the `git status --porcelain` and `git diff`
@@ -271,7 +297,8 @@ their write scopes are disjoint: no path that two of them may write,
 judged by the guards in `.claude/settings.json`, not by the briefs.
 `coder` (in its own worktree), `test-author` and `architect` are disjoint
 and may run together, and read-only agents with no Bash beside anything.
-Run in series two dispatches to one write-capable agent, an agent beside
+Run in series two dispatches to one write-capable agent, `coder` and
+`junior-coder` (one shared write scope), an agent beside
 the session's own edits to its paths, and any agent whose writes no guard
 fences: an agent given Bash can write anywhere, so its scope overlaps
 every other. Snapshot the main checkout before the batch and after every
