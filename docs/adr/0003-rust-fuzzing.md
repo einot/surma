@@ -725,6 +725,14 @@ earlier ADR, except where an item names a decision of the user.
     `.rs` file there, `agent/fuzz/harness/src/`, `agent/fuzz/` itself and a
     crate's `src/`, each with text beginning `path guard:`. The replay runs
     every committed input (D7 step 7). None existed when the user decided.
+    Asked on 2026-12-22 "Do you want me to block `coder` and `junior-coder`
+    from the fuzz regressions folder, push the guard branch and open its
+    pull request, and let nightly runs print crashing inputs in the public
+    log until we revisit it before the first release?", the user answered
+    "Carry on with your recommendations." The globs are the session's: it
+    added `agent/fuzz/regressions` and `agent/fuzz/regressions/*` to the
+    deny list of `coder` and `junior-coder`, so `test-author` is the only
+    agent whose guard admits writes there.
 23. D8 allows an approved crate to depend on any approved crate, instead of
     pinning each one's exact dependency list. Cargo derives that list from
     the crate's manifest, and `--locked` refuses a lock file whose list

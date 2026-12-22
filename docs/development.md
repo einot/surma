@@ -181,8 +181,10 @@ and replayed on every CI run. Regression inputs live in
 `[a-z0-9_-]+` (libFuzzer's `crash-<sha1>` fits). The file is hex text:
 whitespace is ignored, and a line whose first non-blank character is `#` is
 a comment, so a reviewer can read what the input is and why it is there.
-For a crash in CI, the job's last step prints the command that writes the
-file. For a local crash:
+Working through this repository's agents, the session does not write the
+file but gives the hex to `test-author` (last paragraph of this section).
+By hand: for a crash in CI, the job's last step prints the command that
+writes the file. For a local crash:
 
 ```bash
 f="$w/artifacts/$t/crash-<sha1>"
@@ -219,6 +221,7 @@ is kept, and the session commits the file with the fix. The guard admits
 `agent/fuzz/regressions/*/*.hex` for writing and no reads under
 `agent/fuzz/regressions/`, so `test-author` writes each file whole. The
 guard also admits deeper `.hex` paths; use only `<target>/<name>.hex`.
+The guard of `coder` and `junior-coder` refuses them any write there.
 
 ### Checks
 
