@@ -701,8 +701,38 @@ earlier ADR, except where an item names a decision of the user.
     missed, which overstated it (senior security audit of 2f957e5).
 21. A mutation cannot produce a valid Ed25519 signature, so an accepted
     signature outside the vectors is a bug, not chance.
-22. Who writes regression inputs to the repository is for the user to
-    decide (left open when this ADR was written); none exist yet.
+22. Regression inputs are written by the `test-author` agent. The user
+    decided on 2026-12-22 to extend its path guard to allow writing to
+    `agent/fuzz/regressions/` (asked "Do you want me to ... extend the
+    `test-author` path guard to allow writing to
+    `agent/fuzz/regressions/`?", the user answered "yes, set up the
+    nightly fuzz run and extend the guard"), which settled what this
+    assumption left open. The rest is the session's convention, not the
+    user's decision: the session gives `test-author` the exact hex;
+    `test-author` adds a `#` comment line saying what the input is and why
+    it is kept; the session commits the file with its fix; and the guard
+    admits `agent/fuzz/regressions/*/*.hex` for writing and gives no read
+    access to that folder, so `test-author` writes each file whole and does
+    not edit one. The guard's `*` matches `/`, so it also admits a `.hex`
+    file deeper than `<target>/<name>.hex`; only `test-author`'s
+    instructions limit it to that form. Such a file fails the job instead
+    of being skipped: the corpus tool rejects any entry of a target's
+    directory that is not a regular file named `<name>.hex` with `<name>`
+    of `[a-z0-9_-]+`, a subdirectory included (the session's reading of
+    `agent/fuzz/harness/src/regress.rs`; not yet run with such a
+    directory). A `test-author` dispatch of 2026-12-22 proved the
+    guard: it wrote a `.hex` file in a target's directory and was refused a
+    `.rs` file there, `agent/fuzz/harness/src/`, `agent/fuzz/` itself and a
+    crate's `src/`, each with text beginning `path guard:`. The replay runs
+    every committed input (D7 step 7). None existed when the user decided.
+    Asked on 2026-12-22 "Do you want me to block `coder` and `junior-coder`
+    from the fuzz regressions folder, push the guard branch and open its
+    pull request, and let nightly runs print crashing inputs in the public
+    log until we revisit it before the first release?", the user answered
+    "Carry on with your recommendations." The globs are the session's: it
+    added `agent/fuzz/regressions` and `agent/fuzz/regressions/*` to the
+    deny list of `coder` and `junior-coder`, so `test-author` is the only
+    agent whose guard admits writes there.
 23. D8 allows an approved crate to depend on any approved crate, instead of
     pinning each one's exact dependency list. Cargo derives that list from
     the crate's manifest, and `--locked` refuses a lock file whose list

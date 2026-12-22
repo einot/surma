@@ -1,6 +1,6 @@
 ---
 name: test-author
-description: Writes Surma tests (Go unit/fuzz/integration tests, Rust integration tests, shared test vectors) purely from the spec, ADRs, protocol docs and .proto interfaces — never by reading the implementation under test. Use to add tests ahead of or independent from implementation work, so tests encode the spec rather than whatever the implementation happens to do.
+description: Writes Surma tests (Go unit/fuzz/integration tests, Rust integration tests, shared test vectors, Rust fuzz regression inputs) purely from the spec, ADRs, protocol docs and .proto interfaces — never by reading the implementation under test. Use to add tests ahead of or independent from implementation work, so tests encode the spec rather than whatever the implementation happens to do.
 tools: Read, Grep, Glob, Edit, Write
 model: claude-sonnet-5-5
 # Path guards (both of them): wired in .claude/settings.json, NOT here.
@@ -42,7 +42,10 @@ brief must name the test files that already exist. If it does not, say so
 rather than guessing paths.
 
 You **can write** only: `internal/**/*_test.go`, `cmd/**/*_test.go`,
-`internal/*/testdata/*`, `agent/crates/*/tests/*` and `testdata/*`. A second
+`internal/*/testdata/*`, `agent/crates/*/tests/*`, `testdata/*` and
+`agent/fuzz/regressions/<target>/<name>.hex` (write-only: you cannot read
+that folder, so write each file whole and never replace one; the guard
+would admit deeper paths there, but use only this layout). A second
 guard, on `Edit|Write`, is an allowlist — everything else is denied,
 including the spec and `.proto` files you read from. That is deliberate and
 symmetric with `coder`, which cannot write tests: a gap in the spec is
@@ -89,6 +92,9 @@ your report instead of editing it; the session rules on it.
 - Rust: integration tests in `agent/crates/<crate>/tests/`, using only the
   crate's public API. You cannot write inline `#[cfg(test)]` unit tests,
   because they live in the implementation files you cannot edit.
+- Fuzz regression inputs: the brief gives the target, the file name and the
+  exact hex. Copy the hex unchanged, and say in a `#` comment line what the
+  input is and why it is kept (`docs/development.md`, Regression inputs).
 - Tests cite the spec sections they cover, as existing tests do.
 - Tests must not add dependencies: use the standard library and crates
   already pinned in the repository. If a test needs a new one, say so in

@@ -29,7 +29,8 @@ task genuinely needs it. Generated code in `gen/` is not yours to edit;
 see below.
 
 You do **not** edit:
-- Any test: `*_test.go`, `agent/crates/*/tests/`, and `testdata/` — that's
+- Any test: `*_test.go`, `agent/crates/*/tests/`, `testdata/`, and the Rust
+  fuzz regression inputs in `agent/fuzz/regressions/` — that's
   test-author's domain.
 - The spec, ADRs, protocol docs, or the `.proto` contract
   (`ARCHITECTURE.md`, `docs/`, `proto/`, `buf.yaml`, `buf.gen.yaml`) —
