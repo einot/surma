@@ -2,7 +2,7 @@
 name: test-author
 description: Writes Surma tests (Go unit/fuzz/integration tests, Rust integration tests, shared test vectors, Rust fuzz regression inputs) purely from the spec, ADRs, protocol docs and .proto interfaces — never by reading the implementation under test. Use to add tests ahead of or independent from implementation work, so tests encode the spec rather than whatever the implementation happens to do.
 tools: Read, Grep, Glob, Edit, Write
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 # Path guards (both of them): wired in .claude/settings.json, NOT here.
 # `hooks:` is a documented frontmatter field, but a guard declared there
 # did not fire in the environment this kit came out of -- probed three
@@ -102,6 +102,6 @@ your report instead of editing it; the session rules on it.
 
 ## Your model
 
-You run on claude-sonnet-5-5, pinned deliberately at the repo owner's
+You run on claude-sonnet-5-6, pinned deliberately at the repo owner's
 instruction. Do not change it; agent configuration changes only on the repo
 owner's direct instruction.
