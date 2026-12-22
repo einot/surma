@@ -36,7 +36,7 @@ permissions: {}
 # up, and a newer waiting run would cancel an older one (ADR 0003,
 # assumption 50).
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && 'nightly' || github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -49,7 +49,7 @@ env:
 jobs:
   go:
     name: Go
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -98,7 +98,7 @@ jobs:
 
   rust:
     name: Rust
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -154,7 +154,7 @@ jobs:
   # others, must never be given a secret or a write permission.
   nftables:
     name: nftables (Tier 2)
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -214,7 +214,7 @@ jobs:
   fuzz:
     name: Rust fuzzing
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 30 }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 60 || 30 }}
     permissions:
       contents: read
     defaults:
@@ -224,7 +224,7 @@ jobs:
     env:
       FUZZ_TRIPLE: x86_64-unknown-linux-gnu
       FUZZ_TARGETS: ruleset_decode ruleset_verify ruleset_validator ipc_frame ipc_session nft_acks nft_events nft_marker nft_read
-      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '200' || '30' }}
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '200' || '30' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
