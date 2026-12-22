@@ -210,6 +210,16 @@ The tool rejects a directory under `regressions/` that is not a target name
 and a file that is not a valid `<name>.hex`, so an input cannot silently
 stop being replayed.
 
+In this repository the `test-author` agent writes regression input files:
+the user decided on 2026-12-22 to extend its guard to allow writing to
+`agent/fuzz/regressions/` (ADR 0003, assumption 22). The rest is the
+session's convention: the session gives `test-author` the exact hex,
+`test-author` adds a `#` comment line saying what the input is and why it
+is kept, and the session commits the file with the fix. The guard admits
+`agent/fuzz/regressions/*/*.hex` for writing and no reads under
+`agent/fuzz/regressions/`, so `test-author` writes each file whole. The
+guard also admits deeper `.hex` paths; use only `<target>/<name>.hex`.
+
 ### Checks
 
 CI also runs, in `agent/fuzz/`:
