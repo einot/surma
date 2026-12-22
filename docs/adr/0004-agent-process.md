@@ -1,6 +1,9 @@
 # ADR 0004: Single-process agent: bootstrap inputs, event loop, restore and readiness
 
-- Status: Proposed
+- Status: Proposed, with the user's decisions made. Decisions U1-U7 were
+  **accepted by the user on 2026-12-22**, all as recommended: U1, U2 with
+  all three rustix features (`event`, `process`, `rand`), U3, U4, U5, U6
+  and U7 ("User decisions").
 - Date: 2026-12-22
 - Issues: einot/surma#28, #17, #26
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
@@ -57,7 +60,7 @@ It does not contain:
 
 ### D2. Crates and dependencies
 
-Two new workspace members (pending user decision U1):
+Two new workspace members (user decision U1, accepted on 2026-12-22):
 
 - `agent/crates/surma-agent-core`:
   - `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`,
@@ -216,7 +219,7 @@ whole.
   - A second section of the same name is `DuplicateSection`.
   - A second key of the same name in a section is `DuplicateKey`.
   - A section or key not in `AGENT_CONF_KEYS` is `UnknownSection` or
-    `UnknownKey` (pending decision U4).
+    `UnknownKey` (user decision U4, accepted on 2026-12-22).
 - **Known keys** (from ARCHITECTURE.md §25.1):
   - `[controller]`: `endpoint`, `stream_port`, `enrollment_port`,
     `addresses`, `ca_cert`;
@@ -567,7 +570,7 @@ pub enum Exit {
 - Code 0 is never used, and code 1 is left to the Rust runtime.
 - A panic aborts (`panic = "abort"`, §35).
 - SIGTERM, SIGINT and SIGHUP keep their default disposition, so the process
-  ends at once (pending U6):
+  ends at once (U6, accepted on 2026-12-22):
   - every nftables change is one atomic batch, so nothing is left half
     done;
   - systemd counts SIGTERM, SIGINT, SIGHUP and SIGPIPE as a clean exit;
@@ -676,7 +679,7 @@ expression and chain type the plans use. On the baseline kernels (Linux
 
 **The packaged file.** `agent/packaging/modules-load.d/surma.conf`
 (installed as `/usr/lib/modules-load.d/surma.conf`) is, exactly (pinned;
-the `nft_counter` line is pending U3):
+the `nft_counter` line by U3, accepted on 2026-12-22):
 
 ```
 # Surma: modules the Firewall Helper's startup probe needs (spec §39).
@@ -816,7 +819,7 @@ Each path is a user decision for #29.
     target is required before release.
   - `saved_ruleset` covers `SavedRuleset::new`: it accepts exactly when the
     length rule holds, and the messages concatenate back to the input.
-  - Both belong to a follow-up unit (pending U5). They need the harness to
+  - Both belong to a follow-up unit (U5, accepted on 2026-12-22). They need the harness to
     depend on `surma-agent-core`, which changes `agent/fuzz/Cargo.lock`.
     They also need new coverage floors in `ci.yml`, which is a CI change
     that the senior auditor must audit, and an amendment to ADR 0003 D4.
@@ -1092,7 +1095,7 @@ spec or an earlier ADR.
   - the length limits come from the 108-byte `sun_path`.
 - **A8.** The `agent.conf` line grammar of D4: comments anywhere, the size
   limits, lowercase names, LF only, empty values allowed.
-- **A9.** Unknown sections and keys are errors (pending U4).
+- **A9.** Unknown sections and keys are errors (U4, accepted on 2026-12-22).
 - **A10.** The known-key list is copied from ARCHITECTURE.md §25.1.
   `endpoint`, `ca_cert` and the rest are not interpreted here.
 - **A11.** The address rules: at most 16 addresses, no leading zeros, no
@@ -1161,17 +1164,17 @@ spec or an earlier ADR.
   an exit.
 - **A22.** The client checks `CommitResult` against its own file's
   generation and digest.
-- **A23.** Signals keep their default disposition (pending U6).
+- **A23.** Signals keep their default disposition (U6, accepted on 2026-12-22).
 - **A24.** The logging format of D10.
 - **A25.** The module mapping is derived from the kernel Makefiles of 5.15,
   5.16, 5.17 and 6.1, and of CentOS Stream 9's development branch. Each
-  RHEL 9 release is assumed to match CentOS Stream 9. Listing `nft_counter`
-  is pending U3.
+  RHEL 9 release is assumed to match CentOS Stream 9. `nft_counter` is
+  listed (U3, accepted on 2026-12-22).
 - **A26.** `After=systemd-modules-load.service` is added to the unit.
 - **A27.** A later schema is treated as outdated (D11). Nobody needs
   downgrade detection.
 - **A28.** #101 is left open.
-- **A29.** Fuzz targets are deferred to a follow-up unit (pending U5).
+- **A29.** Fuzz targets are deferred to a follow-up unit (U5, accepted on 2026-12-22).
 - **A30.** The control buffer is `cmsg_space!(ScmRights(8))` bytes: at
   least 8 descriptors, and up to 10 on a 64-bit target because of rustix's
   alignment slack. The exact number does not matter. The peer is the
@@ -1192,7 +1195,7 @@ spec or an earlier ADR.
 - **A34.** The helper and the client use `DEFAULT_LIMITS`;
   `MAX_SAVED_RULESET` is computed from them.
 - **A35.** No build tripwire stops the single-process binary being shipped.
-  A merge-order rule and the absence of packaging do (pending U7). The
+  A merge-order rule and the absence of packaging do (U7, accepted on 2026-12-22). The
   fork questions of D14 are left to #29.
 - **A36.** Up to 16 key IDs are allowed, although ARCHITECTURE.md §10.6
   expects at most two to be active.
@@ -1233,15 +1236,19 @@ spec or an earlier ADR.
   fail-open at boot). The host runs without Surma's rules until the
   configuration is fixed; the journal shows why.
 
-## Pending user decisions
+## User decisions
 
-Nothing in this ADR merges before the user decides. For each decision, what
-a "no" changes:
+The user accepted all seven decisions on 2026-12-22, as recommended
+("yes to all seven"): U1; U2 with all three features `event`, `process` and
+`rand`; U3; U4; U5; U6; U7. Each entry below keeps, as the recorded
+alternative, what a "no" would have changed.
 
 - **U1.** Accept the two new crates `surma-agent-core` and `surma-agent`.
+  **Accepted on 2026-12-22.**
   - **If no:** this cannot be carried out by deleting text. D2, D15 and the
     Public API need a new design round.
-- **U2.** Accept the rustix features, each on its own:
+- **U2.** Accept the rustix features, each on its own. **All three accepted
+  on 2026-12-22.**
   - `event`:
     - **If no:** #28 has no `poll`; a new design round.
   - `process`:
@@ -1255,7 +1262,8 @@ a "no" changes:
   - `rand`:
     - **If no:** `session_id()` reads 16 bytes from `/dev/urandom` with std.
     - D2's table, D3 step 7 and A19 change.
-- **U3.** List `nft_counter` in the modules-load file.
+- **U3.** List `nft_counter` in the modules-load file. **Accepted on
+  2026-12-22.**
   - **If no**, remove:
     - the `nft_counter` line from D13's pinned file;
     - `` `nft_counter`, `` from spec §39's sentence "The file is therefore
@@ -1266,23 +1274,26 @@ a "no" changes:
   - In D13's tripwire, `counter` then maps to no line of the file, because
     it is loaded on demand.
   - D13's table and A25 stay.
-- **U4.** Reject unknown sections and keys in `agent.conf`.
+- **U4.** Reject unknown sections and keys in `agent.conf`. **Accepted on
+  2026-12-22.**
   - **If no:**
     - D4: such a line is ignored and logged at warning level.
     - `UnknownSection` and `UnknownKey` leave `ParseErrorKind`.
     - A9 changes.
     - In spec §9, "or names an unknown key" is removed.
-- **U5.** Defer the fuzz targets to a follow-up unit.
+- **U5.** Defer the fuzz targets to a follow-up unit. **Accepted on
+  2026-12-22.**
   - **If no:** D15's fuzzing bullet moves into this unit, together with an
     amendment to ADR 0003 D4, coverage floors in `ci.yml`, a change to
     `agent/fuzz/Cargo.lock`, and the senior audit of the CI change.
-- **U6.** Keep the default signal disposition.
+- **U6.** Keep the default signal disposition. **Accepted on 2026-12-22.**
   - **If no:**
     - Spec §54 keeps its original text.
     - The §44 boot test "SIGTERM: the process ends at once, the table stays
       unchanged (§43, §54)" is dropped.
     - D9's last bullet and A23 need a handler design in a new round.
-- **U7.** No controller-facing code merges before #29.
+- **U7.** No controller-facing code merges before #29. **Accepted on
+  2026-12-22.**
   - **If no:** only A35 changes; no document text depends on this decision.
   - The §57 rule that the single-process build is never shipped stands
     either way.
