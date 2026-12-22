@@ -3658,7 +3658,8 @@ service separate from the controller (Open Question 14).
             ip-allow.conf       IPAddressAllow= generated from
                                 agent.conf (spec §39)
         /usr/lib/sysusers.d/surma.conf        firewall-agent user
-        /usr/lib/modules-load.d/surma.conf    nf_tables, nfnetlink
+        /usr/lib/modules-load.d/surma.conf    modules the helper's
+                                              probe needs (spec §39)
 
 There are no nftables ruleset files: the helper builds rules
 through netlink from memory, and restores come from ruleset.bin.

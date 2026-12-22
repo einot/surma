@@ -162,7 +162,7 @@ Description=Surma Firewall Agent
 DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target shutdown.target
-After=local-fs.target systemd-sysusers.service nftables.service
+After=local-fs.target systemd-sysusers.service systemd-modules-load.service nftables.service
 Conflicts=shutdown.target
 RequiresMountsFor=/etc/surma /var/lib/surma
 StartLimitIntervalSec=0
@@ -202,7 +202,7 @@ The Firewall Helper is the service's main process: the bootstrap process continu
 
 The helper reports readiness, not the Network Agent, because the helper is the process that commits and observes the kernel ruleset. `NotifyAccess=main` means the Network Agent cannot send systemd any notification at all (`READY=1`, `WATCHDOG=1`, `MAINPID=`). The bootstrap also removes `NOTIFY_SOCKET` and `WATCHDOG_USEC` from the Network Agent's environment (§9).
 
-The helper connects a datagram socket to `$NOTIFY_SOCKET` during initialization, before Landlock and seccomp are applied, and keeps the descriptor (§15). Afterwards it only writes to that socket; it never creates sockets or resolves paths (§27, §32).
+The helper connects a datagram socket to `$NOTIFY_SOCKET` during initialization, before Landlock and seccomp are applied, and keeps the descriptor (§15). Afterwards it only writes to that socket; it never creates sockets or resolves paths (§27, §32). If `NOTIFY_SOCKET` is unset, the helper sends no notification. If it is set but empty, does not name an absolute path or an abstract socket (`@`), or is too long for a Unix socket address, the service does not start (ADR 0004, D8).
 
 ### Startup timeout
 
@@ -227,6 +227,7 @@ The unit follows the pattern of the distributions' own `nftables.service`: no de
 * `After=nftables.service`: if the distribution's `nftables.service` is enabled, its `flush ruleset` runs before Surma restores its table, not after. The helper repairs later flushes once it has evidence of them, which a flush normally gives by an event that names the table (§42, with its limits).
 * firewalld is not supported alongside Surma. The package declares a conflict with it, and the agent reports its presence. The unit does not use `Conflicts=firewalld.service`, which would silently stop an administrator's firewall when Surma is installed.
 * `After=local-fs.target` and `RequiresMountsFor=` are needed because `DefaultDependencies=no` removes the implicit ordering after local filesystems, and the restore reads `/var/lib/surma`.
+* `After=systemd-modules-load.service`: the modules that the restore needs (§39) are loaded before the helper's startup probe, rather than on demand.
 * The Network Agent retries the controller connection until the network is available (ARCHITECTURE.md §8.4).
 
 ### Stopping
@@ -348,7 +349,7 @@ There is no root process.
 
 The bootstrap phase SHALL be intentionally small. It runs in the service's main process before `fork()` and is responsible for:
 
-1. validating the startup environment, including the kernel features in §1 and Landlock availability (§31);
+1. validating the startup environment, including Landlock availability (§31); the kernel features in §1 are checked by the helper's startup probe (§25 Kernel features) during its initialization after `fork()`, and a probe the kernel refuses stops the service (ADR 0004, D3);
 2. verifying the capability state;
 3. reading the helper's local inputs (below);
 4. creating the IPC socketpair;
@@ -375,9 +376,11 @@ From /var/lib/surma:
 
 The parser SHALL be small and hand-written for exactly these keys, not a general configuration library (§49). The host ID file is writable by the service user; §56 describes what this allows a compromised Network Agent to do.
 
+The files and their grammar are in ADR 0004, D4: `agent.conf` (its `[controller]` keys `addresses`, `stream_port` and `enrollment_port`), `failsafe.conf` and `ruleset-keys/<id>.pub` in `/etc/surma`, and `host-id` in `/var/lib/surma`. Each is checked for type, owner and mode before it is read, and read with a size limit. The bootstrap reads all of `agent.conf` and rejects it whole if any line is malformed or names an unknown key, but interprets only those three keys. Any error in a file from `/etc/surma` stops the service. A missing or malformed host ID does not: the helper then has the all-zero host ID, which no ruleset may carry (§20), so every ruleset is rejected with `bad_host_id` until the file is repaired and the service restarted. A startup error would hand whoever can write the file a restart loop (§35).
+
 Whether a failsafe policy is configured is one value, read once. The IPC state machine's check (§19, `UNSUPPORTED`) and the nftables backend's (§25) SHALL both be derived from it: the helper sets the state machine's `failsafe_configured` from the backend's parsed host configuration (`Host::has_failsafe`, ADR 0002), never from a second reading. If they disagreed anyway, the backend refuses rather than exits (§19 Startup and failsafe).
 
-The Network Agent reads everything else (`agent.conf`, its certificate and private key, the saved ruleset) itself after `fork()`.
+The Network Agent reads everything else itself after `fork()`: its own settings from `agent.conf`, which the bootstrap has also read for the helper's three keys, its certificate and private key, and the saved ruleset.
 
 ### Per-process setup after fork()
 
@@ -2249,7 +2252,23 @@ IPAddressAllow=localhost <controller addresses> <DNS resolvers>
 
 The unit SHALL NOT use `PrivateUsers=`, `PrivateNetwork=` or any other option that creates a user or network namespace. `CAP_NET_ADMIN` would then apply to the new namespace instead of the host, and the helper would configure a firewall that no traffic passes through.
 
-`ProtectKernelModules=` does not prevent nf_tables modules from being loaded on demand, because the kernel loads them itself. The package still ships a `modules-load.d` file for `nf_tables` and `nfnetlink`, so that the early-boot restore does not depend on on-demand loading.
+`ProtectKernelModules=` does not prevent nf_tables modules from being loaded on demand, because the kernel loads them itself. The package still ships a `modules-load.d` file, and the unit is ordered after `systemd-modules-load.service` (§4), so that the early-boot restore does not depend on on-demand loading. The file lists the modules that the expressions and chain types of the helper's startup probe (§25 Kernel features) need on the baseline kernels:
+
+```
+Probe contents                                   Module
+meta, cmp, payload, bitwise, lookup, immediate,  nf_tables (built into it)
+  range; chain type filter; set backends
+netlink transport                                nfnetlink
+counter                                          nft_counter up to Linux 5.16
+                                                   and on RHEL 9; part of
+                                                   nf_tables from 5.17
+ct                                               nft_ct
+limit                                            nft_limit
+log                                              nft_log, and nf_log_syslog
+reject (inet table)                              nft_reject_inet
+```
+
+The file is therefore `nfnetlink`, `nf_tables`, `nft_counter`, `nft_ct`, `nft_limit`, `nft_log`, `nf_log_syslog` and `nft_reject_inet`, one per line. Where a listed name is not a module, as `nft_counter` is not on Linux 5.17 and later, systemd-modules-load logs that it cannot find it and carries on. A Tier 1 test fails when the probe's contents and the file disagree (§44; ADR 0004, D13).
 
 These options must be tested against the nftables backend, because some generic systemd restrictions can interfere with legitimate kernel interfaces.
 
@@ -2360,7 +2379,7 @@ The marker is stored as the comment (userdata) of a rule in a chain that nothing
 
 The ruleset digest in the marker is the full 32-byte value the signature was verified over (`CommitResult.digest`, §19), not a shortened form, because the generation rule compares it (§19, case d). The helper reports the table as present with the current schema only if it has read the whole marker, digest included.
 
-The helper schema version identifies the fixed parts that the helper builds itself: preamble, self-preservation rules and default deny. When an agent upgrade changes them, the marker's schema no longer matches, and the table is rebuilt from the saved ruleset even though the generation has not changed.
+The helper schema version identifies the fixed parts that the helper builds itself: preamble, self-preservation rules and default deny. When an agent upgrade changes them, the marker's schema no longer matches, and the table is rebuilt from the saved ruleset even though the generation has not changed. A marker of a later schema, written by a newer helper before an agent downgrade, is treated in exactly the same way, deliberately: the helper cannot know what the later fixed parts do, so it reports the table as schema-outdated with the marker's generation and digest, does not report readiness for it at startup (§4), and rebuilds it with its own fixed parts from the saved ruleset, which passes the generation rule (§19, case b). It neither distinguishes a later schema from an earlier one nor refuses to start (ADR 0004, D11).
 
 A schema change changes the fixed parts, never the marker's encoding. Every helper schema encodes the generation, the full digest, the enforcement mode, the failsafe flag and the schema version in the same way; a later schema may add fields after them but never changes theirs. A helper can therefore read the generation and the digest from a marker that an earlier helper wrote, and does so for the failsafe batch (below). A marker that does not have this form, or that cannot be read in full, for example one damaged by another tool, is unreadable. A table whose marker is unreadable is reported as schema-outdated with generation 0, never as present with the current schema (above). The helper therefore does not report readiness for it at startup (§4), the Network Agent restores its saved ruleset over it or sends `STARTUP_COMPLETE` (§19), and any correctly signed ruleset for this host passes the generation rule for it (case b), an older one included. Only a process with `CAP_NET_ADMIN` can damage a marker, and such a process could as well delete the table, which opens the same window (case a, §56).
 
@@ -2599,6 +2618,19 @@ service restart with the table present and the reload refused or not
     ruleset_digest and enforcement_mode 0 (ENFORCE if the failsafe is
     active) until a commit succeeds
 helper schema upgrade → table rebuilt from the saved ruleset
+marker written by a later helper schema (agent downgrade) → viewed as
+    schema-outdated with the marker's generation and digest, no readiness
+    at startup; the saved ruleset at that generation is committed (case b)
+    and the helper reports readiness
+FAILSAFE_ENTER at startup before STARTUP_COMPLETE, table absent, failsafe
+    configured → OK, no readiness; STARTUP_COMPLETE → BAD_STATE, still no
+    readiness; a SYNC_COMMIT → OK, readiness, failsafe inactive (Tier 1,
+    the state machine with the backend over a fake kernel)
+FAILSAFE_ENTER with a committed ruleset after another tool deleted the
+    table and the re-apply was refused → the failsafe batch's marker
+    carries the committed generation and digest, not generation 0 (Tier 1)
+probe batch's expressions and chain types → map to exactly the modules of
+    the modules-load.d file (§39; Tier 1)
 batch refused by the kernel, in any state (no table, no target, a committed
     or a failsafe table) → APPLY_FAILED with its errno, nothing changed
 batch refused by the kernel over a committed table → in addition, the read
@@ -2660,6 +2692,44 @@ set membership at the first and last address of a merged interval, of a
 every packet above a LOG_DROP rule's log rate is dropped (Tier 3)
 ```
 
+### Agent process tests (ADR 0004)
+
+```
+agent.conf, failsafe.conf, key files and host-id → every grammar rule of
+    ADR 0004 D4 accepted and rejected at its boundary (Tier 1)
+an input in /etc/surma, or /etc/surma itself, that is a symlink, not of its
+    type, of the wrong owner, group- or world-writable, or one byte over
+    its limit → the service does not start (Tier 2)
+the same for host-id, ruleset.bin or /var/lib/surma, or either file a FIFO
+    → the service starts with no host ID, or sends STARTUP_COMPLETE
+    RULESET_INVALID; logged; the start is not held up (Tier 2)
+host-id missing or malformed → the service starts; every ruleset, the
+    saved one included, is rejected with bad_host_id
+saved ruleset missing → STARTUP_COMPLETE NO_RULESET; shorter or longer than
+    its header announces, or its header invalid → STARTUP_COMPLETE
+    RULESET_INVALID and none of it sent
+table absent or schema outdated, saved ruleset valid → restored; READY=1
+    only after the SYNC_COMMIT; CommitResult checked against the file's
+    generation and digest
+saved ruleset rejected or refused by the kernel → STARTUP_COMPLETE
+    RULESET_INVALID → READY=1
+table present with the current schema → READY=1 before the reload; reload
+    rejected → no STARTUP_COMPLETE
+message with SCM_RIGHTS → every descriptor closed before the response,
+    BAD_MESSAGE ANCILLARY_DATA (Tier 2, /proc/self/fd)
+message longer than MAX_IPC_MESSAGE → BAD_MESSAGE TRUNCATED (Tier 2)
+peer closed → the survivor exits; a response the peer does not read
+    (EAGAIN) → the helper exits (Tier 2)
+no HELLO within HEARTBEAT_TIMEOUT of loop entry, or silence after it → the
+    helper exits; WATCHDOG=1 every 10 s until then
+a response missing for HEARTBEAT_TIMEOUT, or failing a check of §17 → the
+    Network Agent exits
+backend broken invariant while handling a message → exit, no response
+NOTIFY_SOCKET unset → no notification; a path or an abstract name →
+    exactly the datagrams READY=1 and WATCHDOG=1; empty, relative, vsock:
+    or too long → the service does not start
+```
+
 ### Boot and service tests (in virtual machines)
 
 ```
@@ -2669,6 +2739,8 @@ no saved ruleset, or a corrupted one: STARTUP_COMPLETE; boot continues
 restore hangs: boot continues after TimeoutStartSec
 helper hangs: the watchdog restarts the unit
 repeated crashes: the unit keeps restarting
+every module of the modules-load.d file loaded before the unit starts (§39)
+SIGTERM: the process ends at once, the table stays unchanged (§43, §54)
 nftables.service enabled at boot: Surma's table is present afterwards
 service restart while the failsafe is active, reload refused → the
     controller resends its ruleset (active generation 0), whose commit
@@ -3021,16 +3093,7 @@ The Network Agent has at most one request outstanding (§16), so a request waits
 
 The helper should have a minimal signal surface.
 
-SIGTERM should result in:
-
-```
-stop accepting new operations
-optionally finish current operation
-close IPC
-exit cleanly
-```
-
-SIGINT can be treated similarly.
+SIGTERM, SIGINT and SIGHUP keep their default disposition: the process ends at once, and the helper installs no signal handler. No handler is needed to stop safely. Every change to the kernel ruleset is one atomic batch (§42), so no operation can be left half done; the kernel closes the IPC socket; and systemd counts an exit by SIGTERM, SIGINT, SIGHUP or SIGPIPE as clean. Stopping does not change firewall state (§4 Stopping, §43). SIGPIPE is ignored by the Rust runtime, and every send uses `MSG_NOSIGNAL` (ADR 0004, D9).
 
 Unexpected signals should not be converted into complex recovery behaviour.
 
@@ -3140,7 +3203,7 @@ The implementation SHOULD proceed in this order:
 1. IPC and ruleset record formats (§17, §19, §20), with test vectors shared with the Go controller, including signatures.
 2. IPC parser and state machine, with fuzz targets.
 3. nftables backend (typed operations to netlink batches), tested in the namespace harness (§25, §44; ADR 0002).
-4. Single-process agent: bootstrap inputs, helper loop, restore, readiness notification.
+4. Single-process agent: bootstrap inputs, helper loop, restore, readiness notification (ADR 0004). Its binary runs the Network Agent's code in the helper's process with `CAP_NET_ADMIN`, and SHALL NOT be shipped or run on a production host before step 5 is complete.
 5. `fork()` process separation, capability verification and dropping.
 6. systemd unit (§4), FD hygiene and resource limits.
 7. Landlock for both processes.
