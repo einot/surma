@@ -510,15 +510,17 @@ it merges.
 
 ## Tier 2 tests (real kernel)
 
-The Firewall Helper's netlink code is tested against a real Linux kernel
-(`docs/linux-agent-security-spec.md` §44, ADR 0002 section 10). These tests
+The Firewall Helper's netlink code and the agent's Linux I/O are tested
+against a real Linux kernel (`docs/linux-agent-security-spec.md` §44,
+ADR 0002 section 10, ADR 0004 D15). These tests
 are marked ignored, so a plain `cargo test` skips them. Run them before
 opening a pull request that touches `agent/`. On macOS that takes a virtual
 machine.
 
 ### Check the Linux-only code on macOS
 
-`surma-nlsock` is empty on macOS, so check it for the Linux targets. This
+`surma-nlsock` and the Linux part of `surma-agent` are empty on macOS, so
+check them for the Linux targets. This
 needs no linker and no virtual machine:
 
 ```bash
@@ -612,14 +614,14 @@ export CARGO_TARGET_DIR="$HOME/surma-target"
 ```
 
 ```bash
-cargo test --locked --no-run -p surma-nlsock
+cargo test --locked --no-run -p surma-nlsock -p surma-agent
 ```
 
 ```bash
 sudo unshare -n -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
   --inh-caps=+net_admin --ambient-caps=+net_admin -- \
   env "PATH=$PATH" "HOME=$HOME" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-  cargo test --locked --offline -p surma-nlsock -- --include-ignored
+  cargo test --locked --offline -p surma-nlsock -p surma-agent -- --include-ignored
 ```
 
 `unshare -n` creates a private network namespace as root. `setpriv` then
@@ -633,11 +635,14 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
 
 ### What the tests need from the host
 
-- **Only `lo` in a new network namespace.** Every test refuses to run if it
-  sees another interface, because the tests flush the nftables ruleset. If a
-  tunnel module (`ipip`, `sit`, `ip_gre`, `ip6_tunnel`) is loaded on the host,
-  the kernel adds a fallback device to each new namespace, and every test
-  fails. Do not weaken the check; fix the host.
+- **Only `lo` in a new network namespace.** Every test that touches nftables
+  refuses to run if it sees another interface, because those tests flush the
+  ruleset. If a tunnel module (`ipip`, `sit`, `ip_gre`, `ip6_tunnel`) is
+  loaded on the host, the kernel adds a fallback device to each new
+  namespace, and every such test fails. Do not weaken the check; fix the
+  host.
+- **A non-root user and no `/etc/surma`** for `missing_config_exits_11`.
+- **The `mkfifo` command** for the file tests.
 - **The nf_tables modules, and `nf_log_syslog`.** The helper's startup probe
   uses `log`, which needs a log backend. In the virtual machine the kernel
   loaded all of them itself. If one is missing, the probe is refused and most

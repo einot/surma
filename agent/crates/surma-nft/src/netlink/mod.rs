@@ -99,6 +99,12 @@ impl<C: Socket, E: EventSocket> NetlinkKernel<C, E> {
         }
     }
 
+    /// The socket that receives nf_tables events, for poll() in the
+    /// agent's loop (ADR 0004 D2, D6).
+    pub fn event_socket(&self) -> &E {
+        &self.events
+    }
+
     /// Encodes a batch into the send buffer. A batch that cannot be encoded is
     /// never sent. Returns the first sequence number and what was encoded.
     fn encode(

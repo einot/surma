@@ -19,7 +19,9 @@ use std::collections::VecDeque;
 
 use common::*;
 use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, Limits, Mode, Prefix};
-use surma_ipc::{ApplyError, Backend, StartupReason, Status, TableState};
+use surma_ipc::{
+    ApplyError, Backend, MAX_IPC_MESSAGE, Machine, StartupReason, Status, TableState, Transport,
+};
 use surma_nft::{
     ApplyFailure, BaseChain, Batch, CHAINS, ChainName, ConfigError, Events, Expr, Fatal, Hook,
     Host, IcmpList, InitError, Kernel, Marker, Millis, NftBackend, Observed, ObservedChain,
@@ -3549,4 +3551,119 @@ fn a_fatal_outcome_ends_the_repeat() {
     assert_eq!(b.fatal(), Some(Fatal::TargetMismatch));
     assert!(b.kernel().calls.is_empty(), "{:?}", b.kernel().calls);
     assert_eq!(b.next_deadline(), None);
+}
+
+// ---------------------------------------------------------------------------
+// ADR 0004 D11 and D12: a `Machine` over this backend
+// ---------------------------------------------------------------------------
+
+/// One request through the machine; the response, whole.
+fn send(m: &mut Machine, b: &mut B, op: u8, id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut buf = [0u8; MAX_IPC_MESSAGE];
+    let out = m.handle(&wire_rq(op, id, payload), Transport::default(), b, &mut buf);
+    buf[..out.len].to_vec()
+}
+
+fn hello(m: &mut Machine, b: &mut B, id: u64) -> Vec<u8> {
+    let mut buf = [0u8; MAX_IPC_MESSAGE];
+    let out = m.handle(&wire_hello(id), Transport::default(), b, &mut buf);
+    buf[..out.len].to_vec()
+}
+
+/// The SYNC_* sequence of `minimal` (spec §19), request IDs `first_id..`; every
+/// step before the commit must be OK. Returns the response to SYNC_COMMIT.
+fn sync_minimal(m: &mut Machine, b: &mut B, first_id: u64) -> Vec<u8> {
+    sync_minimal_records(m, b, first_id);
+    send(
+        m,
+        b,
+        OP_SYNC_COMMIT,
+        first_id + 4,
+        &vector_signature("minimal"),
+    )
+}
+
+/// The four record messages of `minimal`, each of which must be OK.
+fn sync_minimal_records(m: &mut Machine, b: &mut B, first_id: u64) {
+    for (id, (op, payload)) in (first_id..).zip(minimal_records()) {
+        let r = send(m, b, op, id, &payload);
+        assert_eq!(r[30], ST_OK, "op {op:#x}: {r:?}");
+    }
+}
+
+/// D11: a table of a later schema whose generation is the saved ruleset's is
+/// rebuilt by a commit at that generation (spec §19 case b).
+#[test]
+fn a_later_schema_table_is_rebuilt_by_a_commit_at_its_generation() {
+    let mut b = start(marked(&marker_text(42, 2, 'e', 0, &[0x59; 32])));
+    let mut m = Machine::new(machine_config());
+
+    let (state, generation, _, _) = view_of(&mut b);
+    assert_eq!(state, TableState::SchemaOutdated);
+    assert_eq!(generation, 42);
+    assert!(!b.ready(), "not ready before the commit");
+
+    let r = hello(&mut m, &mut b, 1);
+    assert_eq!(r[30], ST_OK, "HELLO: {r:?}");
+    sync_minimal_records(&mut m, &mut b, 2);
+    assert!(!b.ready(), "not ready before SYNC_COMMIT");
+    let (state, generation, _, _) = view_of(&mut b);
+    assert_eq!(state, TableState::SchemaOutdated);
+    assert_eq!(generation, 42);
+
+    let r = send(
+        &mut m,
+        &mut b,
+        OP_SYNC_COMMIT,
+        6,
+        &vector_signature("minimal"),
+    );
+    assert_eq!(r[30], ST_OK, "SYNC_COMMIT: {r:?}");
+
+    assert!(b.ready());
+    assert_eq!(b.table().state, TableState::Present);
+}
+
+/// D12 (b): a failsafe batch before STARTUP_COMPLETE does not make the helper
+/// ready, STARTUP_COMPLETE is then out of state, and a commit makes it ready.
+#[test]
+fn failsafe_enter_before_startup_complete_keeps_readiness_for_a_commit() {
+    let mut b = start(absent());
+    let mut m = Machine::new(machine_config());
+
+    let r = hello(&mut m, &mut b, 1);
+    assert_eq!(r[30], ST_OK, "HELLO: {r:?}");
+
+    let r = send(&mut m, &mut b, OP_FAILSAFE_ENTER, 2, &[]);
+    assert_eq!(r[30], ST_OK, "FAILSAFE_ENTER: {r:?}");
+    assert!(!b.ready());
+
+    let r = send(&mut m, &mut b, OP_STARTUP_COMPLETE, 3, &[1]);
+    assert_eq!(r[30], ST_BAD_STATE, "STARTUP_COMPLETE: {r:?}");
+    assert!(!b.ready());
+
+    let r = sync_minimal(&mut m, &mut b, 4);
+    assert_eq!(r[30], ST_OK, "SYNC_COMMIT: {r:?}");
+    assert!(b.ready());
+    assert!(!b.table().failsafe_active);
+}
+
+/// D12 (c): after another tool deleted the table and the re-apply was refused,
+/// the failsafe batch's marker still carries the committed generation and
+/// digest, not generation 0.
+#[test]
+fn failsafe_marker_after_the_table_was_deleted_carries_the_committed_values() {
+    let mut b = start(absent());
+    let rs = Rs::vector("minimal");
+    b.commit(&rs.view()).unwrap();
+
+    b.kernel_mut().table = Ok(absent());
+    b.kernel_mut().applies.push_back(Err(refused(1)));
+    notify(&mut b, 10_000, Some(&rs));
+
+    assert_eq!(b.table().state, TableState::Absent);
+    assert_eq!(
+        entered_marker(&mut b),
+        failsafe_marker(42, vector_digest("minimal"))
+    );
 }

@@ -19,10 +19,10 @@
 
 use std::fmt::Write as _;
 
-use surma_ipc::RulesetView;
 use surma_ipc::ruleset::{
-    DEFAULT_LIMITS, Family, Header, Prefix, Rule, SetDecl, SetElement, decode,
+    DEFAULT_LIMITS, Family, Header, Prefix, PublicKey, Rule, SetDecl, SetElement, decode,
 };
+use surma_ipc::{Config, RulesetView};
 use surma_nft::{Address, ChainName, Expr, Host, HostConfig, PlanRule};
 
 // ---------------------------------------------------------------------------
@@ -67,6 +67,90 @@ pub fn vector_bytes(name: &str) -> Vec<u8> {
 
 pub fn vector_digest(name: &str) -> [u8; 32] {
     hex(vector_field(name, "digest")).try_into().unwrap()
+}
+
+/// The `signature` line of a vector (spec §19 SYNC_COMMIT payload).
+pub fn vector_signature(name: &str) -> Vec<u8> {
+    hex(vector_field(name, "signature"))
+}
+
+/// The `key <id>` line of the vector file.
+pub fn vector_key(id: u8) -> [u8; 32] {
+    let prefix = format!("key {id} ");
+    let line = VECTORS
+        .lines()
+        .find_map(|l| l.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no key {id}"));
+    hex(line).try_into().unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// IPC requests (spec §17, §19), for tests that drive a `Machine`
+// ---------------------------------------------------------------------------
+
+/// Session ID S of spec §24.
+pub const SESSION: [u8; 16] = [
+    0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+];
+/// Host ID of vector `minimal` (spec §24 "Common setup").
+pub const HOST_ID: [u8; 16] = [
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+];
+
+pub const OP_HELLO: u8 = 0x01;
+pub const OP_SYNC_BEGIN: u8 = 0x10;
+pub const OP_SYNC_SET: u8 = 0x11;
+pub const OP_SYNC_ELEMENT: u8 = 0x12;
+pub const OP_SYNC_RULE: u8 = 0x13;
+pub const OP_SYNC_COMMIT: u8 = 0x14;
+pub const OP_STARTUP_COMPLETE: u8 = 0x20;
+pub const OP_FAILSAFE_ENTER: u8 = 0x21;
+
+pub const ST_OK: u8 = 0;
+pub const ST_BAD_STATE: u8 = 7;
+
+/// A well-framed request in session S: version 1, flags 0 (spec §17).
+pub fn wire_rq(op: u8, id: u64, payload: &[u8]) -> Vec<u8> {
+    wire_msg(op, SESSION, id, payload)
+}
+
+pub fn wire_msg(op: u8, session: [u8; 16], id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut v = vec![1, op, 0, 0];
+    v.extend_from_slice(&session);
+    v.extend_from_slice(&id.to_le_bytes());
+    v.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_le_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+/// HELLO as in spec §24 E1: zero header session, payload (1, S).
+pub fn wire_hello(id: u64) -> Vec<u8> {
+    let mut payload = 1u16.to_le_bytes().to_vec();
+    payload.extend_from_slice(&SESSION);
+    wire_msg(OP_HELLO, [0; 16], id, &payload)
+}
+
+/// The records of vector `minimal`, cut at the spec §19 sizes: header 46, set
+/// 35, element 20, rule 122.
+pub fn minimal_records() -> [(u8, Vec<u8>); 4] {
+    let b = vector_bytes("minimal");
+    [
+        (OP_SYNC_BEGIN, b[0..46].to_vec()),
+        (OP_SYNC_SET, b[46..81].to_vec()),
+        (OP_SYNC_ELEMENT, b[81..101].to_vec()),
+        (OP_SYNC_RULE, b[101..223].to_vec()),
+    ]
+}
+
+/// The `surma_ipc::Machine` configuration of spec §24 "Common setup", with a
+/// failsafe as `host()` has.
+pub fn machine_config() -> Config {
+    Config {
+        host_id: HOST_ID,
+        keys: vec![(1, PublicKey::from_bytes(&vector_key(1)).unwrap())],
+        limits: DEFAULT_LIMITS,
+        failsafe_configured: host().has_failsafe(),
+    }
 }
 
 // ---------------------------------------------------------------------------
