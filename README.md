@@ -162,8 +162,8 @@ automatically.
 
 ## Development process
 
-Work is done by delegated AI agents (architect, coder, test-author,
-reviewer, security auditors and a supervisor) under the rules in
+Work is done by delegated AI agents (architect, coder, junior coder,
+test-author, reviewer, security auditors and a supervisor) under the rules in
 [`CLAUDE.md`](CLAUDE.md), with each agent limited to its own part of the
 repository. Every significant change is made on a feature branch and
 reaches `main` only through a pull request.
