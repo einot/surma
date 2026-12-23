@@ -4,7 +4,7 @@
 
 ## 1. Scope
 
-This specification defines the Linux security architecture and Rust implementation requirements for a firewall agent consisting of two processes:
+This specification defines the Linux security architecture and Rust implementation requirements for a firewall agent consisting of two processes, each a systemd service of its own with its own user (§4; ADR 0005):
 
 1. **Network Agent**
 
@@ -21,7 +21,19 @@ This specification defines the Linux security architecture and Rust implementati
    * Retains only `CAP_NET_ADMIN`.
    * Does not communicate directly with the external network.
 
+A third program, `surma-host-id`, runs once as root to create the host's ID and then ends (§9).
+
 The implementation language is Rust.
+
+### Implementation status
+
+This specification describes the target. Until issue #29 is implemented, the code on `main` is the single process of ADR 0004: it runs both parts in one process, with one user, a socketpair and no separation, reads `agent.conf` and `/var/lib/surma/host-id`, and exits when its channel fails. It SHALL NOT be shipped (§57). ADR 0005 lists what changes.
+
+### Terms
+
+* *Network Agent* (or *agent*) is the program of `surma-agent.service`, and *Firewall Helper* (or *helper*) that of `surma-helper.service`.
+* *Bootstrap* is the start-up phase of a service's process, before its loop (§9).
+* *Service restart*, where this document speaks of what the helper holds or of the table, is a restart of `surma-helper.service`. A restart of the Network Agent alone is a new connection to the same helper (§41).
 
 ### Supported platform baseline
 
@@ -32,11 +44,11 @@ systemd        249 or later
 Reference      Ubuntu 22.04, Debian 12, RHEL 9
 ```
 
-At startup the agent checks for the kernel features it needs (nf_tables with interval sets and rule userdata, the `NFNLGRP_NFTABLES` event group, Landlock), not for version numbers. The nf_tables features are checked by a validation-only batch that the kernel validates and aborts (§25 Kernel features). Landlock availability on the RHEL 9 kernel must be verified. If Landlock is unavailable, the agent refuses to start unless `landlock_required = false` is set (§31).
+At startup the agent checks for the kernel features it needs (nf_tables with interval sets and rule userdata, the `NFNLGRP_NFTABLES` event group, Landlock), not for version numbers. The nf_tables features are checked by a validation-only batch that the kernel validates and aborts (§25 Kernel features). Landlock availability on the RHEL 9 kernel must be verified. If Landlock is unavailable, each service refuses to start unless `landlock_required = false` is set (§31).
 
 The security design emphasizes:
 
-* no UID 0;
+* no UID 0 in any long-running process;
 * capability separation;
 * minimal kernel authority;
 * small privileged codebase;
@@ -60,7 +72,9 @@ The implementation MUST satisfy these primary objectives.
 
 Neither long-running process SHALL run with UID 0.
 
-The dedicated service account SHALL have a non-zero UID.
+Both dedicated service accounts SHALL have a non-zero UID.
+
+This objective covers the two long-running processes. One program does run with UID 0: `surma-host-id`, which systemd starts before the helper until the host has an ID, and never again. It has no capabilities and no network access, and ends immediately (§9; accepted by the user on 2026-12-23, ADR 0005 U3).
 
 ### SO-2: Network Agent has no capabilities
 
@@ -69,10 +83,12 @@ The Network Agent SHALL have:
 ```
 Effective capabilities = 0
 Permitted capabilities = 0
+Inheritable capabilities = 0
 Ambient capabilities = 0
+Capability bounding set = 0
 ```
 
-It SHALL NOT retain `CAP_NET_ADMIN`.
+It SHALL NOT hold `CAP_NET_ADMIN` at any time.
 
 ### SO-3: Firewall Helper has only CAP_NET_ADMIN
 
@@ -84,7 +100,7 @@ CAP_NET_ADMIN
 
 and SHALL NOT retain any other capability.
 
-The capability bounding set SHALL contain only:
+Its capability bounding set SHALL contain only:
 
 ```
 CAP_NET_ADMIN
@@ -123,122 +139,282 @@ No single mechanism SHALL be considered the complete security boundary.
 
 # 3. Linux Security Context
 
-The service uses a dedicated system user:
+Each service uses a dedicated system user with a primary group of the same name:
 
 ```
-User: firewall-agent
+Network Agent:     User: surma-agent     Group: surma-agent
+Firewall Helper:   User: surma-helper    Group: surma-helper
+Both:              supplementary group surma
 ```
 
-The account SHALL:
+The supplementary group `surma` SHALL give read access to what both services must read and neither may change, and nothing else. That is entry to `/etc/surma` and `/etc/surma/identity`, and reading `surma.conf` and `host-id`. §9 lists every file with its owner, mode and readers.
+
+Because the users differ, neither process can signal the other, change its resource limits, or trace it.
+
+Each account SHALL:
 
 * have no interactive login;
 * have no password;
-* have no supplementary groups unless explicitly required;
+* have no supplementary groups other than `surma`;
 * own no sensitive host resources;
 * have no shell access;
 * have no unnecessary filesystem permissions.
 
-The application SHALL not rely on UID 0.
+Neither service SHALL rely on UID 0.
 
 ---
 
 # 4. systemd Service
 
-The service SHALL run under the dedicated system user with this security context:
+Surma runs as two services (ADR 0005). They SHALL run with these security contexts:
 
 ```
-UID                   = firewall-agent
-GID                   = firewall-agent
-CAP_NET_ADMIN         = present
-CapabilityBoundingSet = CAP_NET_ADMIN
-NoNewPrivileges       = yes
+                        surma-helper.service   surma-agent.service
+UID                     surma-helper           surma-agent
+GID                     surma-helper           surma-agent
+Capability              CAP_NET_ADMIN          none
+CapabilityBoundingSet   CAP_NET_ADMIN          empty
+NoNewPrivileges         yes                    yes
 ```
 
-Baseline unit. The sandboxing options in §39 are added to it in production.
+There are five units. They are given here with the sandboxing options that differ between them; the options that all three services share are in §39.
 
 ```
+# surma.target
 [Unit]
-Description=Surma Firewall Agent
+Description=Surma
 DefaultDependencies=no
-Wants=network-pre.target
-Before=network-pre.target shutdown.target
-After=local-fs.target systemd-sysusers.service systemd-modules-load.service nftables.service
 Conflicts=shutdown.target
-RequiresMountsFor=/etc/surma /var/lib/surma
-StartLimitIntervalSec=0
+Before=shutdown.target
+[Install]
+WantedBy=sysinit.target
+```
 
+```
+# surma-helper.socket
+[Unit]
+Description=Surma Firewall Helper socket
+DefaultDependencies=no
+PartOf=surma-helper.service
+After=systemd-sysusers.service
+Conflicts=shutdown.target
+Before=shutdown.target
+StartLimitIntervalSec=0
+[Socket]
+ListenSequentialPacket=/run/surma/helper.sock
+SocketUser=surma-agent
+SocketGroup=surma-agent
+SocketMode=0600
+DirectoryMode=0755
+Accept=no
+Backlog=8
+TriggerLimitIntervalSec=0
+```
+
+```
+# surma-helper.service
+[Unit]
+Description=Surma Firewall Helper
+DefaultDependencies=no
+PartOf=surma.target
+Requires=surma-helper.socket
+Wants=surma-host-id.service network-pre.target
+After=surma-helper.socket surma-host-id.service local-fs.target
+After=systemd-sysusers.service systemd-modules-load.service nftables.service
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/surma
+StartLimitIntervalSec=0
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/lib/surma/surma-agent
-TimeoutStartSec=30s
+ExecStart=/usr/lib/surma/surma-helper
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=45s
 WatchdogSec=30s
 Restart=always
 RestartSec=5s
 KillMode=control-group
-
-User=firewall-agent
-Group=firewall-agent
-StateDirectory=surma
-StateDirectoryMode=0700
-
+User=surma-helper
+Group=surma-helper
+UMask=0077
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=yes
-
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+InaccessiblePaths=-/var/lib/surma
+ProtectProc=invisible
+ProcSubset=pid
 [Install]
-WantedBy=sysinit.target
+WantedBy=surma.target
 ```
+
+```
+# surma-agent.service
+[Unit]
+Description=Surma Network Agent
+DefaultDependencies=no
+PartOf=surma.target
+After=surma-helper.socket surma-host-id.service local-fs.target
+After=systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/surma /var/lib/surma
+StartLimitIntervalSec=0
+[Service]
+Type=exec
+NotifyAccess=none
+ExecStart=/usr/lib/surma/surma-agent
+TimeoutStartSec=30s
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=/run/surma
+Restart=always
+RestartSec=5s
+KillMode=control-group
+User=surma-agent
+Group=surma-agent
+UMask=0077
+StateDirectory=surma
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+SocketBindDeny=any
+ProtectProc=invisible
+[Install]
+WantedBy=surma.target
+```
+
+```
+# surma-host-id.service (§9 Host ID)
+[Unit]
+Description=Create the Surma host ID (first start only)
+DefaultDependencies=no
+After=local-fs.target systemd-sysusers.service
+Before=surma-helper.service surma-agent.service shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/surma /var/lib/surma
+ConditionPathExists=!/etc/surma/identity/host-id
+ConditionPathExists=/etc/surma/bootstrap-token
+ConditionDirectoryNotEmpty=!/var/lib/surma
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/surma/surma-host-id
+TimeoutStartSec=30s
+User=root
+Group=surma
+UMask=0027
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ReadWritePaths=/etc/surma/identity
+InaccessiblePaths=-/etc/surma/bootstrap-token
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+IPAddressDeny=any
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallFilter=@system-service
+SystemCallFilter=~@network-io @aio kill tkill tgkill rt_sigqueueinfo rt_tgsigqueueinfo pidfd_open pidfd_send_signal
+SystemCallErrorNumber=EPERM
+```
+
+```
+# tmpfiles.d/surma.conf
+d /run/surma 0755 root root -
+```
+
+The Network Agent has a `/run` of its own, into which the unit puts only `/run/surma`, so that it cannot reach systemd's sockets or those of other services there (No notifications from the Network Agent, below). In the test, a directory named `systemd` was there as well, and none of the sockets tried could be reached (ADR 0005, G1). `/run/surma` is bound as a directory, because the socket in it is a new file after every restart of the helper. The `tmpfiles.d` file creates the directory at boot, so that the Network Agent can start before the helper ever has; without the directory systemd refuses the start and repeats it.
+
+No unit SHALL set `RuntimeDirectory=surma`. systemd would then give `/run/surma` to the unit's user, who could replace the socket (§16).
+
+The two services have no dependency on each other. The Network Agent has only an ordering on the socket, never `Wants=` or `Requires=`, so that starting it cannot start a helper that was stopped on purpose. The socket is part of the helper's service, so that stopping the helper stops the socket too and no connection can start the helper again. ADR 0005, D3 gives the reasons, and what each `systemctl` command does.
 
 ### Readiness
 
 `Type=notify` makes systemd wait for an explicit readiness message instead of treating the service as started as soon as the process exists. With `Type=simple`, `Before=network-pre.target` would only guarantee that the process had been started before networking, not that any rule was in place.
 
-The Firewall Helper is the service's main process: the bootstrap process continues as the helper after `fork()` (§51). It SHALL send `READY=1` only when the host's starting state is settled, that is, when one of these is true:
+The network waits only for the Firewall Helper. It SHALL send `READY=1` at the first of these. In cases 1 to 3 the host's starting state is settled; in case 4 it is not:
 
 1. At startup, `table inet surma` already exists, its marker matches this helper's schema version (§42), and its table flags are 0 (a dormant table enforces nothing). This is the normal case after a service restart: the rules survived in the kernel.
 2. The first `SYNC_COMMIT` succeeded. At boot, this is the restore of the saved ruleset (§42).
 3. The Network Agent sent `STARTUP_COMPLETE` because nothing can be restored: the host has not enrolled yet, or the saved ruleset is missing or failed validation. `protected` is then 0 in `GET_STATUS`, because the table is absent or its schema is outdated (§19 Status), and the agent reports this to the controller.
+4. The boot wait limit has passed since the helper's process started, whatever the state of the table. It is 30 seconds unless `boot_wait_limit` in `surma.conf` sets another value (Startup timeout, below). The host may then have none of Surma's rules. The helper SHALL log this at error level and show it in its status text (below). `GET_STATUS` reports `protected` as it is, and the Network Agent reports it to the controller.
 
-The helper reports readiness, not the Network Agent, because the helper is the process that commits and observes the kernel ruleset. `NotifyAccess=main` means the Network Agent cannot send systemd any notification at all (`READY=1`, `WATCHDOG=1`, `MAINPID=`). The bootstrap also removes `NOTIFY_SOCKET` and `WATCHDOG_USEC` from the Network Agent's environment (§9).
+The helper judges case 4 only after it has handled a message that was waiting (§53). If it is carrying out a commit when the limit passes, it therefore reports readiness once the kernel has answered. If records of a restore are still arriving, it reports readiness, boot continues, and so does the restore; its commit may then take effect after the network has started.
 
-The helper connects a datagram socket to `$NOTIFY_SOCKET` during initialization, before Landlock and seccomp are applied, and keeps the descriptor (§15). Afterwards it only writes to that socket; it never creates sockets or resolves paths (§27, §32). If `NOTIFY_SOCKET` is unset, the helper sends no notification. If it is set but empty, does not name an absolute path or an abstract socket (`@`), or is too long for a Unix socket address, the service does not start (ADR 0004, D8).
+The helper decides when boot may continue, not the Network Agent, because the helper is the process that commits and observes the kernel ruleset. Nothing is ordered after the Network Agent. With `Type=exec`, its start has succeeded when systemd has executed the program.
+
+The helper connects a datagram socket to `$NOTIFY_SOCKET` during initialization, before Landlock and seccomp are applied, and keeps the descriptor (§15). Afterwards it only writes to that socket; it never creates sockets or resolves paths (§27, §32). If `NOTIFY_SOCKET` is unset, the helper sends no notification. If it is set but empty, does not name an absolute path or an abstract socket (`@`), or is too long for a Unix socket address, the helper does not start (ADR 0004, D8).
+
+### No notifications from the Network Agent
+
+The Network Agent SHALL NOT send systemd any notification, and its unit SHALL give it no way to: none of systemd's sockets in `/run` exists in its view of the file system. `NotifyAccess=none` alone would not be enough. systemd has one notify socket for the whole host, reads every message sent to it, and only then decides whether to ignore it. In a test, a program that sent to this socket without pause stopped systemd from answering for the whole host (ADR 0005, F1). Earlier versions of this document said that the Network Agent cannot notify systemd, but that was true only in effect: systemd ignored what it could nevertheless send.
+
+`/run` is closed as a whole, with one exception, instead of forbidding single sockets, because many services keep theirs there. The Network Agent writes its log to standard error, which systemd has connected to the journal before it starts the program. What this does not close: sockets outside `/run`, and abstract sockets, which have no path and belong to the host's network namespace. Whatever the Network Agent needs from `/run` for name resolution SHALL be added one directory at a time, when that is decided (§26).
+
+The user had allowed the Network Agent to report its own health to systemd (ADR 0005, U8). This section does not use that permission. It is stricter; ADR 0005, U11 records the user's answer and its condition.
+
+### Status text
+
+The helper sends a short, fixed status text (`STATUS=`) when its state changes, which `systemctl status` shows: whether the host is protected, whether it has a host ID, whether the failsafe is active, whether it holds a ruleset with which it can repair the table, and whether the Network Agent is connected or speaks another protocol version. The Network Agent has no status text. If the host is unprotected, the text SHALL always say so first, whatever else is wrong. ADR 0005, D6 has the texts and their order. There are no status files.
 
 ### Startup timeout
 
-If the helper has not reported readiness within `TimeoutStartSec=30s`, systemd marks the start as failed and stops the unit, and `Restart=always` starts it again. `network-pre.target` waits only until the start job has finished, successfully or not, so a failing restore delays network configuration by at most 30 seconds and never blocks boot.
+`network-pre.target` waits until the helper's start job has finished, successfully or not. The helper reports readiness at the boot wait limit at the latest (Readiness, case 4), so a failing or missing restore delays network configuration by at most that time, 30 seconds by default, and never blocks boot.
+
+The limit is `boot_wait_limit` in the `[timers]` section of `surma.conf`, in whole seconds from 10 to 300: decimal digits without a sign, a unit or a leading zero. A missing key means 30. Any other value is an error in `surma.conf` like every other: the file is rejected as a whole, the helper does not start, and at a boot the network then does not wait for it (§9). 0 is not allowed, because the network would then start without waiting for the restore at every boot. With less than 30 seconds, the network may start earlier without rules; with more, a host whose rules cannot be restored is without a network for longer.
+
+`TimeoutStartSec=45s` is longer than the default limit on purpose, so that systemd does not end a helper that is about to report readiness. It applies to a helper that hangs before it can: systemd then marks the start as failed and stops the unit, `Restart=always` starts it again, and boot continues after 45 seconds. If the limit is above 30 seconds, the helper SHALL ask systemd for more time with `EXTEND_TIMEOUT_USEC=`, up to 15 seconds after the limit, so that the administrator sets one value in one place. It sends this once, from its loop, and tries again every 100 ms until it is sent or the helper is ready. A failure SHALL NOT end the process. In systemd 249 the message can only lengthen the start timeout, never shorten it. A helper that hangs afterwards delays boot until 15 seconds after the limit, and one that hangs before that until 45 seconds.
+
+On the start that creates the host's ID, `surma-host-id.service` runs before the helper and may take up to 30 seconds more if the kernel's random generator is not yet seeded. The user accepted both delays and asked for the limit to be configurable (ADR 0005, U10). The name, the bounds and the rest are the architect's; ADR 0005, D6 has the reasons and the cost of each value.
 
 This is a deliberate fail-open at boot. A host whose network never comes up cannot be repaired remotely, and the host receives its ruleset as soon as the agent reaches the controller. The failure is logged and reported to the controller.
 
 ### Watchdog
 
-The helper sends `WATCHDOG=1` every 10 seconds, but only while its IPC heartbeat with the Network Agent is healthy (§41). This closes a gap in shared fate: if the helper hangs, for example inside a netlink call, the Network Agent exits on heartbeat loss, but a hung helper never notices, and systemd would still see the main process alive. With `WatchdogSec=30s`, systemd kills and restarts the unit instead. The watchdog becomes active once the service has reported readiness.
+**Helper.** It sends `WATCHDOG=1` every 10 seconds from its loop, whether or not a Network Agent is connected. If it hangs, for example inside a netlink call, its messages stop, and with `WatchdogSec=30s` systemd kills and restarts the service. The watchdog becomes active once the helper has reported readiness.
+
+Any local program can fill systemd's notify socket. If `WATCHDOG=1` fails with `EAGAIN`, the helper SHALL therefore try again every 100 ms until it is sent. A failed `WATCHDOG=1` never ends the process by itself. This does not help systemd itself, which such a flood harms most (§56).
+
+**Network Agent.** It watches itself, because it has no way to notify systemd (above). Its loop counts up a number at every turn, and turns at least every 10 seconds. A second thread, which does nothing else, looks at the number every second and calls `abort()` when it has not changed 30 times in a row. The process then ends with SIGABRT, and systemd restarts it. This does not repair a process that is stopped as a whole (SIGSTOP), nor a hang before the thread has started. The helper keeps protecting the host in these cases, and its status text shows that the Network Agent is not connected. The thread SHALL be started after Landlock is applied and before seccomp, and the seccomp filter SHALL apply to all threads (`SECCOMP_FILTER_FLAG_TSYNC`). ADR 0005, D6 has the details.
+
+Either watchdog shows only that the loop runs. A helper that is faulty but not hung keeps feeding it, and nothing else restarts such a helper: the end of the connection no longer does (§41; accepted by the user on 2026-12-23, ADR 0005 U5, U8).
 
 ### Restart policy
 
-Shared-fate exits (§41) are routine, so the unit SHALL never stop restarting. `StartLimitIntervalSec=0` disables systemd's default limit of five starts in ten seconds. Without it, a crash loop would leave the unit failed, and after the next reboot the saved ruleset would never be restored. `RestartSec=5s` keeps a crash loop from consuming the host. systemd 254 and later can also grow the delay with `RestartSteps=` and `RestartMaxDelaySec=`; the baseline (systemd 249, §1) does not have them.
+The units SHALL never stop restarting. `StartLimitIntervalSec=0` disables systemd's default limit of five starts in ten seconds. Without it, a crash loop would leave the unit failed, and after the next reboot the saved ruleset would never be restored. `TriggerLimitIntervalSec=0` does the same for the socket. `RestartSec=5s` keeps a crash loop from consuming the host. systemd 254 and later can also grow the delay with `RestartSteps=` and `RestartMaxDelaySec=`; the baseline (systemd 249, §1) does not have them.
 
 The processes SHALL NOT exit because of invalid input (§35). Otherwise, whoever controls the input could hold the unit in a restart loop.
 
+After an upgrade, the package SHALL restart whichever of the two services are running (`systemctl try-restart surma-helper.service surma-agent.service`), and SHALL NOT start one that was stopped. Between the two restarts the programs may be of different versions; §17 (Version) says what then happens.
+
 ### Ordering
 
-The unit follows the pattern of the distributions' own `nftables.service`: no default dependencies, started before `network-pre.target`, stopped at shutdown.
+The helper's unit follows the pattern of the distributions' own `nftables.service`: no default dependencies, started before `network-pre.target`, stopped at shutdown.
 
 * `After=nftables.service`: if the distribution's `nftables.service` is enabled, its `flush ruleset` runs before Surma restores its table, not after. The helper repairs later flushes once it has evidence of them, which a flush normally gives by an event that names the table (§42, with its limits).
 * firewalld is not supported alongside Surma. The package declares a conflict with it, and the agent reports its presence. The unit does not use `Conflicts=firewalld.service`, which would silently stop an administrator's firewall when Surma is installed.
-* `After=local-fs.target` and `RequiresMountsFor=` are needed because `DefaultDependencies=no` removes the implicit ordering after local filesystems, and the restore reads `/var/lib/surma`.
+* `After=local-fs.target` and `RequiresMountsFor=` are needed because `DefaultDependencies=no` removes the implicit ordering after local filesystems, the helper reads `/etc/surma`, and the Network Agent's restore reads `/var/lib/surma`.
+* `surma-agent.service` SHALL NOT be ordered after `surma-helper.service`. At boot the helper is ready only after the Network Agent has restored the ruleset, so each would wait for the other. It is ordered after the socket instead, on which its connection waits until the helper accepts it.
 * `After=systemd-modules-load.service`: the modules that the restore needs (§39) are loaded before the helper's startup probe, rather than on demand.
 * The Network Agent retries the controller connection until the network is available (ARCHITECTURE.md §8.4).
 
 ### Stopping
 
-Stopping the unit, including at shutdown, SHALL NOT change firewall state (§43); the rules stay in the kernel. To remove Surma's rules, an administrator stops the unit and then deletes `table inet surma`.
+Stopping either service, including at shutdown, SHALL NOT change firewall state (§43); the rules stay in the kernel. While the helper is stopped, nothing repairs them. `systemctl stop surma-helper` stops the helper until an administrator starts it or the host boots again; `systemctl stop surma.target` stops both services. To remove Surma's rules, an administrator stops `surma.target` and then deletes `table inet surma`.
 
 `AmbientCapabilities=` is specifically intended for executing a program as a non-privileged user while retaining selected capabilities (§5).
 
 ---
 
 # 5. Why AmbientCapabilities Is Used
+
+This section concerns `surma-helper.service`. The Network Agent is started without any capability, and its unit sets `AmbientCapabilities=` to empty.
 
 The service is deliberately started as a non-root user.
 
@@ -260,7 +436,7 @@ This avoids making the executable itself privileged.
 
 # 6. No File Capabilities
 
-The executable SHALL NOT have file capabilities such as:
+No executable of Surma's SHALL have file capabilities such as:
 
 ```
 cap_net_admin+ep
@@ -292,7 +468,7 @@ This also makes deployment and security review more explicit.
 
 # 7. NoNewPrivileges
 
-The service SHALL use:
+Every service unit of Surma's SHALL use:
 
 ```
 NoNewPrivileges=yes
@@ -302,132 +478,161 @@ This sets Linux `no_new_privs`, which prevents `execve()` from granting privileg
 
 This is particularly valuable because the architecture does not need to use `execve()` to acquire additional privileges.
 
-The initial process already possesses the only required capability.
+The helper's process already possesses the only required capability when it starts. Each long-running process SHALL check at start-up that `no_new_privs` is set.
 
 ---
 
 # 8. Process Topology
 
-The initial process starts as:
+systemd starts both processes, each from its own executable and as its own user, and creates the socket between them:
 
 ```
-UID = firewall-agent
-CAP_NET_ADMIN = present
+                         systemd
+                            │
+        ┌───────────────────┼────────────────────┐
+        ▼                   ▼                    ▼
+surma-agent.service   surma-helper.socket   surma-helper.service
+Network Agent         /run/surma/           Firewall Helper
+UID surma-agent       helper.sock           UID surma-helper
+CAP = 0                                     CAP_NET_ADMIN
+        │                                        ▲
+        └──────── connect() ──── accept() ───────┘
 ```
 
-It creates the IPC channel:
+Neither process starts another. No program of Surma's calls `fork()` or `execve()`.
 
-```
-socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds)
-```
-
-and then forks.
-
-The resulting architecture is:
-
-```
-systemd
-   │
-   ▼
-bootstrap
-   │
-   │ CAP_NET_ADMIN
-   │
-   ├───────────────┐
-   │               │
-   │ fork()        │
-   ▼               ▼
-Network Agent   Firewall Helper
-CAP = 0         CAP_NET_ADMIN
-```
-
-There is no root process.
+There is no long-running root process. `surma-host-id` runs as root only on a host that has no ID yet, and has ended before the helper starts (§9). That is usually the first boot. If the bootstrap token arrives later, it is the next start of the helper, when the network may be up and the Network Agent may be running.
 
 ---
 
 # 9. Bootstrap Responsibilities
 
-The bootstrap phase SHALL be intentionally small. It runs in the service's main process before `fork()` and is responsible for:
+Each service has its own bootstrap phase, which SHALL be intentionally small. It runs in the service's process before its loop and is responsible for:
 
-1. validating the startup environment, including Landlock availability (§31); the kernel features in §1 are checked by the helper's startup probe (§25 Kernel features) during its initialization after `fork()`, and a probe the kernel refuses stops the service (ADR 0004, D3);
-2. verifying the capability state;
-3. reading the helper's local inputs (below);
-4. creating the IPC socketpair;
-5. forking;
-6. establishing the security state of each process;
-7. closing unused file descriptors;
-8. transferring control to the respective process loops.
+1. validating the startup environment, including Landlock availability (§31); the kernel features in §1 are checked by the helper's startup probe (§25 Kernel features), and a probe the kernel refuses stops the helper;
+2. verifying the user and the capability state (§10);
+3. in the helper, checking the listening socket (§16);
+4. reading the process's own local inputs (below);
+5. establishing the process's security state;
+6. closing unused file descriptors (§15);
+7. transferring control to the process's loop.
 
-The bootstrap SHALL NOT process untrusted network data.
+ADR 0005, D7 gives the order for each service. The bootstrap SHALL NOT process untrusted network data, and the helper SHALL NOT accept a connection before its security state is established.
+
+### Files
+
+```
+Path                             Owner:group                Mode  Read by
+/etc/surma/                      root:surma                 0750  both
+/etc/surma/surma.conf            root:surma                 0640  both
+/etc/surma/identity/             root:surma                 0750  both
+/etc/surma/identity/host-id      root:surma                 0640  both
+/etc/surma/failsafe.conf         root:surma-helper          0640  helper
+/etc/surma/ruleset-keys/         root:surma-helper          0750  helper
+/etc/surma/ruleset-keys/*.pub    root:surma-helper          0640  helper
+/etc/surma/ca.pem                root:surma-agent           0640  agent
+/etc/surma/bootstrap-token       root:surma-agent           0640  agent
+/var/lib/surma/                  surma-agent:surma-agent    0700  agent
+  agent-key.pem, agent.pem, ca-chain.pem,
+  ruleset.bin, ruleset.bin.new,
+  ruleset.bin.tmp                surma-agent:surma-agent    0600  agent
+/run/surma/                      root:root                  0755  everyone
+/run/surma/helper.sock           surma-agent:surma-agent    0600  agent connects
+/usr/lib/surma/ and programs     root:root                  0755  everyone
+```
+
+Neither service can write anything in `/etc/surma`. The helper writes no file at all. The user confirmed that all of the agent's configuration is under `/etc/surma` and the controller's under `/etc/surma-controller`; the answer does not mention the places of the socket and the state, which had been proposed with them (ADR 0005, U9). The directory `/etc/surma/identity/` is the architect's choice. `surma.conf` is the file that ADR 0004 and the code on `main` call `agent.conf`.
 
 ### Helper inputs
 
-The Firewall Helper needs a few values that must come neither from the controller nor through the Network Agent. The bootstrap reads them before `fork()`:
+The Firewall Helper needs a few values that must come neither from the controller nor through the Network Agent. It reads them itself at start-up:
 
 ```
-From /etc/surma (root-owned, read-only to the service user):
+From /etc/surma (root-owned):
     controller addresses, stream and enrollment ports   self-preservation rules
     failsafe prefixes, if configured                    failsafe policy
     ruleset verification public keys                    §19
-
-From /var/lib/surma:
     host ID                                             §19
+    boot wait limit, if configured                      §4
+
+From the owner of /run/surma/helper.sock (§16):
+    the Network Agent's UID                             self-preservation rules
 ```
 
-The parser SHALL be small and hand-written for exactly these keys, not a general configuration library (§49). The host ID file is writable by the service user; §56 describes what this allows a compromised Network Agent to do.
+The parser SHALL be small and hand-written for exactly these keys, not a general configuration library (§49).
 
-The files and their grammar are in ADR 0004, D4: `agent.conf` (its `[controller]` keys `addresses`, `stream_port` and `enrollment_port`), `failsafe.conf` and `ruleset-keys/<id>.pub` in `/etc/surma`, and `host-id` in `/var/lib/surma`. Each is checked for type, owner and mode before it is read, and read with a size limit. The bootstrap reads all of `agent.conf` and rejects it whole if any line is malformed or names an unknown key, but interprets only those three keys. Any error in a file from `/etc/surma` stops the service. A missing or malformed host ID does not: the helper then has the all-zero host ID, which no ruleset may carry (§20), so every ruleset is rejected with `bad_host_id` until the file is repaired and the service restarted. A startup error would hand whoever can write the file a restart loop (§35).
+The grammar of the files is in ADR 0004, D4: `surma.conf` (its `[controller]` keys `addresses`, `stream_port` and `enrollment_port`), `failsafe.conf`, `ruleset-keys/<id>.pub` and `identity/host-id`. Each is checked for type, owner and mode before it is read, and read with a size limit. The helper reads all of `surma.conf` and rejects it whole if any line is malformed or names an unknown key, but interprets only those three keys, `[timers] boot_wait_limit` (§4) and `[security] landlock_required` (§31). Any error in `surma.conf`, `failsafe.conf` or `ruleset-keys/` stops the helper. A missing or unusable host ID (malformed, or with a wrong owner or mode) does not: the helper then has the all-zero host ID, which no ruleset may carry (§20), so every ruleset is rejected with `bad_host_id` until the file is repaired and the helper restarted. The helper logs this at error level. It still repairs a failsafe table and reports its state, which a helper that did not start could not.
 
 Whether a failsafe policy is configured is one value, read once. The IPC state machine's check (§19, `UNSUPPORTED`) and the nftables backend's (§25) SHALL both be derived from it: the helper sets the state machine's `failsafe_configured` from the backend's parsed host configuration (`Host::has_failsafe`, ADR 0002), never from a second reading. If they disagreed anyway, the backend refuses rather than exits (§19 Startup and failsafe).
 
-The Network Agent reads everything else itself after `fork()`: its own settings from `agent.conf`, which the bootstrap has also read for the helper's three keys, its certificate and private key, and the saved ruleset.
+The Network Agent reads everything else: its own settings from `surma.conf`, which it also checks as a whole, the pinned CA certificate, the bootstrap token, the host ID, its certificate and private key, and the saved ruleset.
 
-### Per-process setup after fork()
+### Host ID
 
-Network Agent (child):
+The host ID names this installation. The controller signs each ruleset for one host ID, and the helper accepts only rulesets for its own (§19).
 
-* Call `prctl(PR_SET_PDEATHSIG, SIGKILL)`, then check that `getppid()` still returns the helper's PID. If the helper died between `fork()` and `prctl()`, the signal will never arrive, so the agent SHALL exit.
-* Remove `NOTIFY_SOCKET` and `WATCHDOG_USEC` from its environment (§4).
-* Drop all capabilities (§12).
+`surma-host-id.service` (§4) creates it. systemd runs the program only if all of these hold, and evaluates them itself:
 
-Firewall Helper (parent, the service's main process):
+1. `/etc/surma/identity/host-id` does not exist;
+2. `/etc/surma/bootstrap-token` exists, so the host is about to be enrolled;
+3. `/var/lib/surma` is empty or missing, so the host has not been enrolled. The Network Agent SHALL therefore write nothing there before it has read a host ID.
 
+The program first looks whether `host-id` exists, and if so ends without changing anything. Otherwise it draws the ID with blocking `getrandom()`, removes a leftover temporary file, creates a new one in `/etc/surma/identity` (`O_EXCL`), writes and syncs it, gives it its final name with a hard link, which fails if the name exists, and removes the temporary name. A crash therefore leaves no `host-id` or a complete one, and an existing one is never replaced. The leftover SHALL NOT be opened for writing: after a crash between the last two steps it is the same file as `host-id`. A `host-id` supplied in advance is used as it is.
+
+The program is the only one of Surma's that runs with UID 0. It has no capability, and its unit makes the whole file system read-only except `/etc/surma/identity`: it can neither change `surma.conf`, `failsafe.conf` and `ruleset-keys/` nor create one that does not exist. Without a capability, UID 0 could still ask systemd or D-Bus to act for it, or signal other root processes. The unit therefore denies it every socket and the system calls that send signals. It also denies io_uring (`@aio`), through which a process can create and connect sockets without the denied calls.
+
+The helper reads the host ID once, at its start. The Network Agent SHALL read it again before every connection to the helper and before every attempt to enroll, because it can keep running while an administrator repairs the file. Without a usable host ID it SHALL NOT try to enroll.
+
+At enrollment, the Network Agent sends the host ID to the controller, which binds it to the host's inventory record, and then checks that the certificate it receives carries the same ID (ADR 0005, D8). It saves and syncs its private key before the first attempt, after it has read the host ID, and the certificate before it first uses it. It uses the same key for every attempt until it has a certificate. A bootstrap token works exactly once. If the controller's answer is lost, the host needs a new token from an administrator, who replaces the token file; the host ID and the key stay, and nothing has to be removed (ARCHITECTURE.md §10.2; ADR 0005, D8 and Q4).
+
+If `host-id` is missing on an enrolled host, Surma SHALL NOT create a new one (ADR 0005, U4). The Network Agent can still reach the controller, because it uses its certificate. But once the helper has restarted, it refuses every ruleset; it leaves the table in the kernel and no longer repairs it, and after a reboot the host has none of Surma's rules. Both services log the missing file at error level, and the Network Agent reports it. The administrator restores the file from the controller's record and restarts the helper, or enrolls the host again.
+
+### Per-process setup
+
+Every program first turns off core dumps (§35).
+
+Network Agent:
+
+* Verify that it has no capability in any set (§12).
+* Start its watchdog thread, between Landlock and seccomp (§4 Watchdog, §33).
+
+Firewall Helper:
+
+* Verify its capabilities, and clear its inheritable and ambient sets (§10).
+* Check the listening socket (§16).
 * Open its netlink sockets and connect the systemd notification socket (§4, §27).
-* Clear its inheritable and ambient capabilities (§10).
 
-Both then close unneeded descriptors (§15) and apply Landlock and seccomp (§31, §28).
+Each then closes unneeded descriptors (§15) and applies Landlock and seccomp (§31, §28).
 
 ---
 
-# 10. Capability State After fork()
+# 10. Capability State at Start-up
 
-Immediately after `fork()`, both processes initially inherit the parent's capability state.
-
-The Network Agent therefore MUST explicitly drop `CAP_NET_ADMIN`.
-
-The Firewall Helper retains it.
+systemd starts each process with the capabilities of its unit. Neither process receives any from the other, and the Network Agent never has one.
 
 Target state:
 
 ```
 Network Agent:
 
-    UID:            firewall-agent
+    UID:            surma-agent
     Permitted:      empty
     Effective:      empty
     Inheritable:    empty
     Ambient:        empty
+    Bounding:       empty
 
 Firewall Helper:
 
-    UID:            firewall-agent
+    UID:            surma-helper
     Permitted:      CAP_NET_ADMIN
     Effective:      CAP_NET_ADMIN
     Inheritable:    empty
     Ambient:        empty
+    Bounding:       CAP_NET_ADMIN
 ```
 
-The helper never calls `execve()`, so it has no use for the inheritable or ambient sets. It SHALL clear both after fork. systemd needs `AmbientCapabilities=` only to get the capability across the service's initial `execve()`; after that, keeping it in those sets would only let a later `execve()` pass it on.
+The helper never calls `execve()`, so it has no use for the inheritable or ambient sets. It SHALL clear both at start-up. systemd needs `AmbientCapabilities=` only to get the capability across the service's initial `execve()`; after that, keeping it in those sets would only let a later `execve()` pass it on.
 
 The exact capability sets SHALL be verified at runtime rather than assumed.
 
@@ -448,8 +653,8 @@ The Rust implementation should:
 
 1. query current capabilities;
 2. verify the expected startup state;
-3. drop all capabilities in the Network Agent;
-4. verify that the resulting sets are empty;
+3. verify that every set of the Network Agent is empty;
+4. clear the Firewall Helper's inheritable and ambient sets;
 5. verify that the Firewall Helper retains only `CAP_NET_ADMIN`.
 
 A failure to establish the expected capability state SHALL be fatal.
@@ -458,28 +663,25 @@ The application must fail closed rather than continuing with an unexpected privi
 
 ---
 
-# 12. Network Agent Capability Drop
+# 12. Network Agent Capability Check
 
-The Network Agent SHALL execute the following logical sequence immediately after fork:
+The Network Agent has no capability to drop: its unit gives it none (§4). It SHALL verify this rather than assume it, and execute the following logical sequence at start-up:
 
 ```
-close(helper_fd)
-
-drop effective CAP_NET_ADMIN
-drop permitted CAP_NET_ADMIN
-drop inheritable CAP_NET_ADMIN
-clear ambient capabilities
-
 verify:
     effective = empty
     permitted = empty
     inheritable = empty
     ambient = empty
+    bounding = empty
 
-establish seccomp
 close unnecessary FDs
+establish Landlock
+establish seccomp
 enter network-agent loop
 ```
+
+If any set is not empty, the process SHALL exit. It SHALL NOT try to drop the capability and go on: the unit is then not the one Surma ships.
 
 The process SHALL NOT process external management traffic before completing this sequence.
 
@@ -524,12 +726,14 @@ The helper SHALL NOT attempt to acquire additional capabilities.
 Systemd establishes:
 
 ```
-CapabilityBoundingSet=CAP_NET_ADMIN
+surma-helper.service     CapabilityBoundingSet=CAP_NET_ADMIN
+surma-agent.service      CapabilityBoundingSet=      (empty)
+surma-host-id.service    CapabilityBoundingSet=      (empty)
 ```
 
 This is a critical defense because the bounding set limits capabilities that can be gained through future `execve()` operations.
 
-The application SHOULD verify the expected bounding-set state during startup.
+Each long-running process SHALL verify the expected bounding-set state during startup (§10).
 
 The architecture should assume that a compromised helper cannot simply execute another binary and acquire an arbitrary capability.
 
@@ -537,13 +741,13 @@ The architecture should assume that a compromised helper cannot simply execute a
 
 # 15. File Descriptor Policy
 
-After fork, each process SHALL close all descriptors belonging to the other process.
+systemd starts each process with standard input, output and error only. The two processes share no descriptor.
 
 Network Agent:
 
 ```
 retain:
-    IPC socket
+    IPC socket (one connection at a time)
     required network sockets
     required event/timer descriptors
 ```
@@ -552,7 +756,8 @@ Firewall Helper:
 
 ```
 retain:
-    IPC socket
+    listening socket, received as standard input (§16)
+    IPC socket (one connection at a time)
     nftables/netlink descriptors
     systemd notification socket (§4)
     required event/timer descriptors
@@ -565,7 +770,7 @@ The helper SHALL NOT inherit:
 * configuration-file descriptors;
 * writable log descriptors unless explicitly required;
 * directory descriptors;
-* listening sockets;
+* listening sockets, with one exception: the socket of `surma-helper.socket`, which the helper keeps for its whole life, because it accepts a new connection whenever the previous one has ended (accepted by the user on 2026-12-23, ADR 0005 U8);
 * unrelated Unix sockets;
 * TTYs;
 * descriptors referring to privileged resources.
@@ -581,20 +786,37 @@ The IPC transport SHALL be:
 ```
 AF_UNIX
 SOCK_SEQPACKET
-socketpair()
+/run/surma/helper.sock, created by systemd (surma-helper.socket, §4)
 ```
 
-No filesystem pathname is required.
+The socket provides:
 
-The socketpair provides:
-
-* private process-to-process communication;
+* communication between the two services only, enforced by the owner and mode of the socket file;
 * message boundaries;
 * reliable ordered delivery;
 * no network listener;
-* no discoverable Unix socket pathname.
+* the identity of the peer's user, from the kernel.
 
-The IPC socket SHALL NOT be passed to any additional process.
+Neither process SHALL pass the IPC socket to any additional process.
+
+### The socket file
+
+systemd creates `/run/surma` (root:root, 0755) and the socket in it (surma-agent:surma-agent, 0600). Only root can create, remove or rename anything in `/run/surma`, so no other user can put a socket of its own in this place. Connecting needs write permission on the socket file, so only the Network Agent's user and root can connect.
+
+At start-up, the helper SHALL check that its standard input is a listening `AF_UNIX`, `SOCK_SEQPACKET` socket bound to `/run/surma/helper.sock`; that `/run/surma` is a directory owned by root that neither group nor others can write; and that the socket file gives group and others no permission and is owned by neither root nor the helper's own user. If a check fails, the helper SHALL NOT start. The owner of the socket file is the Network Agent's UID, which the helper uses for the peer check below and for the self-preservation rules (§25).
+
+### Accepting and connecting
+
+The helper has at most one connection at a time. While it has none, it accepts one and checks it in this order:
+
+1. The peer's UID (`SO_PEERCRED`) SHALL be the Network Agent's. Otherwise, root included, the helper closes the connection and logs it.
+2. If the peer has already closed the connection, the helper closes it too. The Network Agent gave up on it while the helper was busy.
+
+The helper then accepts no other connection until this one ends (§41). Others wait in the socket's queue. It leaves at least 100 ms (`ACCEPT_INTERVAL`) between two accepts, so a peer that connects again and again costs little.
+
+`SO_PEERCRED` proves which user opened the connection. It proves neither which program did nor which process holds the descriptor now. The peer check is therefore defence in depth: every message is still untrusted (SO-5).
+
+The Network Agent connects without blocking and SHALL check that the peer's UID is 0. On the connecting side the kernel reports the process that made the socket listen, which is systemd. If it cannot connect or the check fails, it tries again after 1 second (`RECONNECT_INTERVAL`).
 
 ### Exchange model
 
@@ -676,7 +898,11 @@ The helper SHALL reject:
 
 The only defined version is 1. A message with any other version is rejected with `BAD_VERSION`.
 
-The Network Agent and the Firewall Helper are one executable, forked from one process (§8, §51), so they cannot disagree about the version or about anything else in this protocol. The version check and the flags rule exist so that a disagreement, however it arose, fails closed. The protocol has no negotiation.
+The Network Agent and the Firewall Helper are separate executables, installed by one package. While an upgrade is under way, or if someone replaces one of the files by hand, the running processes can be of different versions. The version check and the flags rule make such a disagreement fail closed. The protocol has no negotiation.
+
+From the first release on, every change to this protocol, however small, SHALL raise the version. Otherwise two different versions could misunderstand each other.
+
+The first byte of every message and response is the version, in every version of the protocol. The Network Agent treats a response whose first byte is not its own version, or whose status is `BAD_VERSION`, as a version mismatch, before any other check. It SHALL log this at error level and drop the connection, and it tries again after 60 seconds (`VERSION_RETRY_INTERVAL`). It does not exit. The helper keeps its ruleset and the table. Restarting both services ends the mismatch (§4 Restart policy).
 
 ### Flags
 
@@ -794,7 +1020,7 @@ A new rejection code gets the next free number, and numbers are never reused. `t
 
 ### Response checks in the Network Agent
 
-The Network Agent SHALL accept a response only if it is the next message after its request; its length is at least `HEADER_SIZE + 4` and equals `HEADER_SIZE + payload_len`; `version` is 1 and `flags` is 0; `operation` is its request's code `| 0x80`, or `0xFF`; `request_id` is its request's; `session_id` is its session ID when the status is `OK`, and its session ID or all zero otherwise; `status` is a defined value; and, when the status is `OK`, the body has exactly the size given in §19 and every field in it is in range. A response that fails these checks means that the helper or the agent's own encoder is broken; the agent treats this as a broken internal invariant (§35) and the channel as failed (§43).
+The Network Agent SHALL accept a response only if it is the next message after its request; its length is at least `HEADER_SIZE + 4` and equals `HEADER_SIZE + payload_len`; `version` is 1 and `flags` is 0; `operation` is its request's code `| 0x80`, or `0xFF`; `request_id` is its request's; `session_id` is its session ID when the status is `OK`, and its session ID or all zero otherwise; `status` is a defined value; and, when the status is `OK`, the body has exactly the size given in §19 and every field in it is in range. A version mismatch is recognised before these checks (Version, above). Any other response that fails them means that the helper or the agent's own encoder is broken; the agent logs it at error level and treats the channel as failed (§43): it drops the connection and starts again with a new session.
 
 `REJECTED`, `UNSUPPORTED` and `APPLY_FAILED` can be caused by input from the controller, by configuration, or by the kernel. The Network Agent reports them and SHALL NOT exit because of them (§35).
 
@@ -827,7 +1053,7 @@ A length field may determine which part of the fixed buffer is interpreted, but 
 
 At most one request is outstanding (§16), so the helper never queues work.
 
-The helper does not rate-limit IPC requests. Its only peer is the Network Agent, and each request does a bounded amount of work. The costliest are the duplicate-name check of `SYNC_SET` (at most `MAX_SETS` comparisons), signature verification at `SYNC_COMMIT`, and the netlink batches of `SYNC_COMMIT`, `FAILSAFE_ENTER` and `FAILSAFE_LEAVE`. A Network Agent that sends requests as fast as it can only keeps the helper busy, and it can already deny service by withholding rulesets or by exiting (§41, §56). The unit's CPU limits (§40) bound the cost to the host. Re-applies after changes by other tools are rate-limited separately (§42).
+The helper does not rate-limit IPC requests. Its only peer is the Network Agent, and each request does a bounded amount of work. The costliest are the duplicate-name check of `SYNC_SET` (at most `MAX_SETS` comparisons), signature verification at `SYNC_COMMIT`, and the netlink batches of `SYNC_COMMIT`, `FAILSAFE_ENTER` and `FAILSAFE_LEAVE`. A Network Agent that sends requests as fast as it can only keeps the helper busy, and it can already deny service by withholding rulesets (§56). Self-heal passes still take their turn (§53). New connections are limited by `ACCEPT_INTERVAL` (§16). The unit's CPU limits (§40) bound the cost to the host. Re-applies after changes by other tools are rate-limited separately (§42).
 
 ---
 
@@ -1001,7 +1227,7 @@ The failsafe table is the exception: its default deny is always built as in ENFO
 
 Exactly: in IDLE (§23), `STARTUP_COMPLETE` is allowed only if no `STARTUP_COMPLETE` has been accepted yet, this helper process has committed no ruleset, and the helper's current view of the table (§42) is absent or schema-outdated; otherwise it is rejected with `BAD_STATE`. A `STARTUP_COMPLETE` rejected for any reason does not count as the one accepted.
 
-`FAILSAFE_ENTER` is not one of these conditions, but it changes the view they read. A successful `FAILSAFE_ENTER` on an absent or schema-outdated table leaves the table present with the current schema (§42 Failsafe batch), so a `STARTUP_COMPLETE` sent after it is rejected with `BAD_STATE` and the helper does not report readiness for it (§4). The Network Agent therefore sends no `FAILSAFE_ENTER` until its startup sequence has ended (§42 Startup, Failsafe at startup). If a `FAILSAFE_ENTER` comes first anyway, for example from a compromised Network Agent, the helper reports readiness only after a later successful `SYNC_COMMIT` (§4, case 2). Without one, the start times out (`TimeoutStartSec`, §4), systemd restarts the unit, which leaves the kernel's rules as they are (§4 Stopping), and the new helper finds the failsafe table present with the current schema and reports readiness at startup (§4, case 1). A Network Agent that withholds the restore and `STARTUP_COMPLETE` already delays readiness at least as long, so this adds no capability.
+`FAILSAFE_ENTER` is not one of these conditions, but it changes the view they read. A successful `FAILSAFE_ENTER` on an absent or schema-outdated table leaves the table present with the current schema (§42 Failsafe batch), so a `STARTUP_COMPLETE` sent after it is rejected with `BAD_STATE` and the helper does not report readiness for it (§4). The Network Agent therefore sends no `FAILSAFE_ENTER` until its startup sequence has ended (§42 Startup, Failsafe at startup). If a `FAILSAFE_ENTER` comes first anyway, for example from a compromised Network Agent, the helper reports readiness only after a later successful `SYNC_COMMIT` (§4, case 2) or, without one, at the boot wait limit (§4, case 4). A Network Agent that withholds the restore and `STARTUP_COMPLETE` already delays readiness at least as long, so this adds no capability.
 
 `FAILSAFE_ENTER` replaces the layer chains with the local failsafe policy read at bootstrap (§9), in one batch that rebuilds the whole table (§42 Failsafe batch); `FAILSAFE_LEAVE` re-applies the committed ruleset. Neither changes the active generation; the table marker records whether the failsafe is active. While the failsafe is active, the helper restores the failsafe table, never the committed ruleset, if another tool changes or deletes the table (§42 Changes by other tools). A compromised Network Agent can enter the failsafe, but it could already withhold rulesets, so this adds no capability, with two exceptions, both of which cut the host down to the traffic the failsafe policy allows (§56): where the table is absent, `FAILSAFE_ENTER` creates the failsafe table on a host that had none of Surma's rules; and on a host in AUDIT mode, the failsafe's default deny drops instead of logging and accepting (Enforcement mode, above).
 
@@ -1218,14 +1444,14 @@ Requests with an unknown session ID SHALL be rejected.
 
 ### Rules
 
-* The helper starts without a session (NO_SESSION, §23). Until a session exists, the expected session ID is all zero; afterwards it is the stored one. "Unknown" means different from the expected session ID, and is rejected with `BAD_SESSION`. So before `HELLO`, a request with a non-zero `session_id` is rejected; after it, a request with an all-zero or any other `session_id` is rejected.
+* A session belongs to one connection (§16). Every connection starts without a session (NO_SESSION, §23), and its session ends with it (§41). The Network Agent SHALL use a new random session ID for each connection. Until a session exists, the expected session ID is all zero; afterwards it is the stored one. "Unknown" means different from the expected session ID, and is rejected with `BAD_SESSION`. So before `HELLO`, a request with a non-zero `session_id` is rejected; after it, a request with an all-zero or any other `session_id` is rejected.
 * `HELLO` carries an all-zero `session_id` in its header and the new session ID in its payload (§19). The helper accepts it if it passes every check of §24 and its payload is valid: `protocol_version` is 1, and the session ID is not all zero (`BAD_PAYLOAD` otherwise). It then stores the session ID and enters IDLE. The response to `HELLO` carries the new session ID in its header.
 * A `HELLO` rejected for any reason does not establish a session. The helper stays in NO_SESSION and accepts a later valid `HELLO`, which needs a greater request ID (§22).
-* `HELLO` is accepted once per process lifetime. A second `HELLO` carries an all-zero `session_id`, which is no longer the expected one, so it is rejected with `BAD_SESSION`; if it carries the current session ID instead, it is rejected with `BAD_STATE` (§23). There is no way to end or replace a session, and under shared fate (§41) one is never needed.
+* `HELLO` is accepted once per connection. A second `HELLO` carries an all-zero `session_id`, which is no longer the expected one, so it is rejected with `BAD_SESSION`; if it carries the current session ID instead, it is rejected with `BAD_STATE` (§23). No message ends or replaces a session; only the end of the connection does.
 * The helper compares session IDs in constant time: it combines all 16 bytes before deciding, with no early exit and no branch on the data.
 * A response to a message that failed the session check, or any earlier check, carries an all-zero `session_id` (§17).
 
-The session ID is defence in depth, not the main authentication. The socketpair already gives the helper exactly one peer for its whole life (§16), and that peer chose the session ID. The session ID guards against that assumption failing, for example through a descriptor passed on or inherited by mistake. The constant-time comparison keeps a timing difference from revealing the ID to such a sender; with the intended single peer there is no one it could reveal it to, and it costs nothing.
+The session ID is defence in depth, not the main authentication. The socket already gives the helper exactly one peer for the whole of a connection (§16), and that peer chose the session ID. The session ID guards against that assumption failing, for example through a descriptor passed on or inherited by mistake. The constant-time comparison keeps a timing difference from revealing the ID to such a sender; with the intended single peer there is no one it could reveal it to, and it costs nothing.
 
 ---
 
@@ -1250,11 +1476,11 @@ The request ID SHALL NOT itself be used as an authorization mechanism.
 
 ### Rules
 
-* The helper keeps the last consumed request ID, which is 0 when the process starts. A message passes the request-ID check (§24 step 9) only if its `request_id` is strictly greater than the last consumed one. 0 is therefore never valid.
+* The helper keeps the last consumed request ID, which is 0 when a connection starts. An ID used in an earlier connection may be used again: a message of one connection cannot arrive on another, and the session ID differs. A message passes the request-ID check (§24 step 9) only if its `request_id` is strictly greater than the last consumed one. 0 is therefore never valid.
 * A message that passes the check consumes its ID: the last consumed ID becomes its `request_id`, whatever the later checks decide and whether or not the operation succeeds. A message rejected by an earlier check (§24 steps 2-8) consumes nothing.
 * A duplicate or older ID is rejected with `BAD_REQUEST_ID` and consumes nothing.
 * Gaps are allowed. The Network Agent SHOULD start at 1 and add 1 for each request, but the helper requires only that each ID is greater than the last consumed one. In particular, the first request after `HELLO` needs only an ID greater than the one `HELLO` consumed.
-* There is no wraparound. `u64::MAX` (18446744073709551615) is a valid ID. Once it has been consumed, no message can pass the check: every one is rejected with `BAD_REQUEST_ID`, none restarts the heartbeat timer (§41), and the processes exit and restart. Wrapping to 0 or 1 would let an ID be used twice. At one request per microsecond, counting from 1 to `u64::MAX` takes more than 500,000 years, so only a peer that jumps there on purpose reaches it, and that peer could end the service by exiting anyway.
+* There is no wraparound. `u64::MAX` (18446744073709551615) is a valid ID. Once it has been consumed, no message can pass the check: every one is rejected with `BAD_REQUEST_ID`, none restarts the heartbeat timer (§41), and the connection ends. Wrapping to 0 or 1 would let an ID be used twice in one session. At one request per microsecond, counting from 1 to `u64::MAX` takes more than 500,000 years, so only a peer that jumps there on purpose reaches it, and that peer could close the connection anyway.
 
 ---
 
@@ -1280,7 +1506,7 @@ FAILSAFE_LEAVE     —            while failsafe is active   —
 
 No other operation is accepted. A rejected operation during STAGING discards the staged ruleset and returns to IDLE.
 
-`HELLO` is accepted once per process lifetime. Under shared fate (§41), a session never needs to be re-established.
+`HELLO` is accepted once per connection. A new connection needs a new `HELLO` (§21).
 
 Authorization SHALL be implemented inside the helper rather than relying on the Network Agent to enforce policy.
 
@@ -1294,7 +1520,15 @@ IDLE         a session exists; nothing is staged
 STAGING      a ruleset header was accepted; records are being staged
 ```
 
-There is no terminal state. The machine stays in these three states for the life of the process, which ends only through shared fate (§41) or a broken invariant (§35).
+There is no terminal state. When the connection ends, from whatever state, the machine returns to NO_SESSION and waits for the next one:
+
+```
+Reset      session ID (all zero), last consumed request ID (0), the staged
+           ruleset (discarded)
+Kept       the committed ruleset, and that a STARTUP_COMPLETE was accepted
+```
+
+"This helper process has committed" in the generation rule, and "once" for `STARTUP_COMPLETE` (§19), therefore count for the life of the helper's process, over all its connections. A new connection never gives a peer more than the previous one had.
 
 ### State check
 
@@ -1789,6 +2023,8 @@ The layer chains exist even when empty. Each rule below is a list of expressions
  6  jump team_out
 ```
 
+`<agent uid>` is the UID of the Network Agent, `surma-agent`, which the helper takes from the owner of the socket file (§16). It is not the helper's own UID.
+
 Controller addresses are ordered IPv4 before IPv6 and ascending, ports (stream, enrollment) ascending, both without duplicates. At most 16 addresses and 64 failsafe prefixes are accepted at bootstrap, counted as configured, before duplicates are removed. A failsafe prefix of length 0 is refused at bootstrap, like one with host bits set: SSH from every address is not a failsafe policy. A configured but empty failsafe list is accepted; its failsafe table admits no SSH at all.
 
 A `RuleRecord` becomes rules in the chain of its layer and direction, in index order, with these expressions in this order, each only when it applies:
@@ -1887,7 +2123,7 @@ anything else: a lost reply (ENOBUFS), another    ambiguous
 
 A reply is an `NLMSG_ERROR` message: its own header, a signed 32-bit error, and a copy of the header of the request it answers (followed, for a negative error, by the rest of that request). The acknowledgement is the reply whose error is 0, whose own `nlmsg_seq` is the sequence number of the last `NEWRULE`, and whose copied header carries the same sequence number. The helper does not check `nlmsg_pid` in any message it receives: the kernel puts the port ID of the receiving socket there, which is the non-zero ID it assigned at `bind()` (§27), not 0. Nor does it check the reply's `nlmsg_flags`: the kernel sets `NLM_F_CAPPED` on an acknowledgement. That a datagram comes from the kernel is established by its source address instead: the socket layer SHALL pass on only datagrams whose sender's port ID is 0, the kernel's, and SHALL discard every other datagram unread (§27).
 
-A refusal means that nothing changed (§42). An ambiguous outcome means the helper cannot know whether the kernel committed: it is a broken invariant (§35). The helper exits non-zero without sending the response, leaving the kernel's rules as they are, and shared fate restarts the unit (§41), whose new helper reads the table as it is (§42 Startup).
+A refusal means that nothing changed (§42). An ambiguous outcome means the helper cannot know whether the kernel committed: it is a broken invariant (§35). The helper exits non-zero without sending the response, leaving the kernel's rules as they are, and systemd restarts `surma-helper.service` (§4). The new helper reads the table as it is (§42 Startup), and the Network Agent, which keeps running, connects to it.
 
 ### Reading the table
 
@@ -1923,13 +2159,14 @@ AF_NETLINK with NETLINK_ROUTE
 
 ### Per-process enforcement
 
-systemd's `RestrictAddressFamilies=` applies to the whole unit, so the unit sets the union of what the two processes need:
+Each service has its own unit, so systemd's `RestrictAddressFamilies=` gives each process only the families it needs:
 
 ```
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+surma-agent.service     RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+surma-helper.service    RestrictAddressFamilies=AF_UNIX AF_NETLINK
 ```
 
-Each process then narrows this in its own seccomp policy (§30):
+The setting restricts `socket()`, not sockets a process receives, such as the helper's listening socket. Each process then narrows it in its own seccomp policy (§30):
 
 ```
 Network Agent:    socket(domain ∈ {AF_UNIX, AF_INET, AF_INET6})
@@ -1939,7 +2176,9 @@ Firewall Helper:  no socket() or socketpair() after initialization (§27)
 
 For the Network Agent, a `socket()` call outside this list SHALL fail with `EAFNOSUPPORT` (`SECCOMP_RET_ERRNO`) instead of killing the process, so that libraries which probe optional families degrade gracefully.
 
-DNS resolution under the final policy is part of the §29 workloads. Whether the agent uses the system resolver (glibc NSS), an in-process resolver, or IP-literal endpoints is decided together with the toolchain (§49), because the choice changes the seccomp and Landlock policies.
+DNS resolution under the final policy is part of the §29 workloads. Whether the agent uses the system resolver (glibc NSS), an in-process resolver, or IP-literal endpoints is decided together with the toolchain (§49), because the choice changes the seccomp and Landlock policies. It also changes the unit: `/etc/resolv.conf` often points into `/run`, which the Network Agent does not see (§4). ADR 0005, D6 recommends connecting to the configured `addresses`, which needs no name resolution, and checking the certificate against the name in `endpoint`.
+
+A seccomp filter cannot see the address of a `connect()`. Which Unix sockets the Network Agent can reach is therefore limited by its own `/run` (§4), not by this list.
 
 ---
 
@@ -1957,9 +2196,9 @@ NETLINK_NETFILTER socket   joined to NFNLGRP_NFTABLES at bind() (§42);
 AF_UNIX datagram socket    systemd notifications (§4)
 ```
 
-in addition to the inherited IPC socket. Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. The send buffer is set with `SO_SNDBUFFORCE` (with `SO_SNDBUF` only where the forced option is refused with `EPERM`, as in a test harness without `CAP_NET_ADMIN` in the initial user namespace) and read back; if it cannot carry the largest batch, initialization fails (ADR 0002 N4). Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread, at most 64 per receive call, after which the call returns as if nothing were queued (ADR 0002 N5). The bound is a number of datagrams, not a time. (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error.
+in addition to the listening socket it receives from systemd (§16). Both netlink sockets are opened with close-on-exec and bound with port ID 0, so the kernel assigns one. The send buffer is set with `SO_SNDBUFFORCE` (with `SO_SNDBUF` only where the forced option is refused with `EPERM`, as in a test harness without `CAP_NET_ADMIN` in the initial user namespace) and read back; if it cannot carry the largest batch, initialization fails (ADR 0002 N4). Both SHALL receive with the sender's address and SHALL pass on only datagrams whose sender's port ID is 0, the kernel; a datagram from any other sender SHALL be discarded unread, at most 64 per receive call, after which the call returns as if nothing were queued (ADR 0002 N5). The bound is a number of datagrams, not a time. (A process with `CAP_NET_ADMIN` may send to another process's netlink socket and to the nf_tables multicast group; the sender's port ID, which the kernel fills in, is what it cannot forge.) A received datagram without a netlink sender address is a receive error.
 
-The event socket leaves the nf_tables group before each batch that can commit and joins it again afterwards (§25 The batch). Both are a second `bind()` on the same socket, with the port ID the kernel gave it and an empty group mask, or the group's mask. The socket is never closed or reopened, keeps its port ID, and keeps the events already queued, which the next self-heal pass reads. The helper's seccomp policy (§30) therefore allows `bind()` after initialization, and SHALL allow it only for the event socket's descriptor. No other socket operation is added.
+The event socket leaves the nf_tables group before each batch that can commit and joins it again afterwards (§25 The batch). Both are a second `bind()` on the same socket, with the port ID the kernel gave it and an empty group mask, or the group's mask. The socket is never closed or reopened, keeps its port ID, and keeps the events already queued, which the next self-heal pass reads. The helper's seccomp policy (§30) therefore allows `bind()` after initialization, and SHALL allow it only for the event socket's descriptor. For the connections of the Network Agent, the policy allows `accept4()` after initialization, and SHALL allow it only for the listening socket's descriptor. An accepted socket is `AF_UNIX`, so this gives access to no other family. No other socket operation is added; `connect()` and `listen()` stay denied.
 
 After initialization its seccomp policy denies `socket()` and `socketpair()` entirely. This is stricter than an address-family list: the helper cannot open `NETLINK_ROUTE` or any other netlink protocol, so `CAP_NET_ADMIN` cannot be used to change routes or interfaces. The helper builds its own netlink messages (§25), so no library opens sockets on its behalf.
 
@@ -2027,7 +2266,11 @@ Run the complete integration test suite with the seccomp policy active.
 
 The Network Agent and Firewall Helper SHALL have different seccomp policies.
 
-The Network Agent will require networking-related syscalls.
+The Network Agent will require networking-related syscalls. It also needs `socket(AF_UNIX)` and `connect()` for its whole life, because it connects to the helper again whenever a connection has ended (§41). Its filter SHALL be installed after its watchdog thread has started (§4) and for all its threads. Creating further threads SHALL be denied afterwards, unless its networking code is shown to need them.
+
+systemd's `SystemCallFilter=` can now differ between the two units, but it always permits `execve()` and cannot check arguments or be tightened after start-up. The rules of §27 and §48 therefore need a filter of the process's own.
+
+Both policies SHALL deny io_uring (`io_uring_setup`, `io_uring_enter`, `io_uring_register`). A seccomp filter sees the system call but not the operations in a ring, and those include creating, connecting and accepting sockets. A process that can use a ring could get around the socket rules of §26 and §27, whether a filter of its own or systemd's `RestrictAddressFamilies=` enforces them. systemd's `@system-service` set allows io_uring, so it does not suffice alone.
 
 The Firewall Helper will require a much narrower set, but the exact list depends heavily on:
 
@@ -2045,7 +2288,7 @@ The helper's final allowlist should therefore be derived empirically.
 
 # 31. Landlock Strategy
 
-Landlock SHALL be used as an additional restriction for both processes. If the kernel does not support Landlock, the agent SHALL refuse to start unless `landlock_required = false` is set in `agent.conf`.
+Landlock SHALL be used as an additional restriction for both processes. If the kernel does not support Landlock, each service SHALL refuse to start unless `landlock_required = false` is set in the `[security]` section of `surma.conf`. Each service reads this key itself, the helper as one of the five keys it interprets (§9). A missing key means `true`; a value other than `true` or `false` is an error that stops the service.
 
 The Network Agent's policy allows read-only access to `/etc/surma`, read-write access to `/var/lib/surma`, and read access to whatever its TLS stack and resolver need (for example `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf` and the NSS libraries when glibc is used). Like the seccomp policy, the exact list is derived from the real implementation.
 
@@ -2068,7 +2311,7 @@ enforce Landlock
     ↓
 install final seccomp restrictions
     ↓
-enter IPC loop
+enter the loop and accept the first connection
 ```
 
 Landlock restrictions are additive and can restrict filesystem operations for the process and its future children. Open file descriptors obtained before sandboxing require particular attention because Landlock does not retroactively subject them to the filesystem restrictions.
@@ -2099,7 +2342,7 @@ Landlock does not restrict every possible file-related operation, so it must not
 
 # 33. Threading Model
 
-The Firewall Helper SHALL be single-threaded. `PR_SET_PDEATHSIG` fires when the parent *thread* exits, so a multi-threaded helper would also break the Network Agent's death detection (§9).
+The Firewall Helper SHALL be single-threaded.
 
 This simplifies:
 
@@ -2115,6 +2358,8 @@ This simplifies:
 If concurrency is required later, it should be introduced deliberately.
 
 Capability state is per-thread, and Landlock has explicit considerations for multi-threaded enforcement. Modern Landlock provides mechanisms to enforce rules across threads, but the simpler design is to avoid unnecessary helper threading.
+
+The Network Agent has a second thread, its watchdog (§4). It inherits the Landlock rules, because it is started after them, and has no capability, because the process has none.
 
 ---
 
@@ -2152,11 +2397,17 @@ The Firewall Helper SHALL NOT rely on panic recovery for security.
 
 Invalid input is never a reason to exit. An IPC message, a ruleset from the controller or a saved ruleset that fails validation is rejected and reported, and the process continues in its current state. A process that exits on bad input can be held in a restart loop by whoever controls the input.
 
-A broken internal invariant results in controlled termination. Under shared fate (§41), both processes then exit, and systemd restarts the unit (§4).
+A broken internal invariant results in controlled termination of the process in which it occurs, and systemd restarts that service (§4). The other service keeps running (§41). A failed channel is not a broken invariant of either process: it ends the connection (§43).
 
 From the moment the Firewall Helper's nftables backend has recorded a broken invariant, whatever its cause, it makes no further nf_tables call until the process exits: it sends no batch, reads no table and receives no event. For a batch already being sent, steps 3 and 4 of §25 (The batch), up to and including the attempt to rejoin the event group, are completed before its outcome is recorded; step 5, the read, does not follow.
 
 Release builds SHALL use `panic = "abort"`, so that a panic terminates the process immediately instead of unwinding through partially updated state.
+
+### Core dumps
+
+A panic and both watchdogs (§4) end a process with SIGABRT, which by default writes its memory to disk. The Network Agent's memory holds its private key and the enrollment token. All three programs, `surma-host-id` included, SHALL therefore make themselves non-dumpable (`PR_SET_DUMPABLE` 0) before they read any file, and SHALL NOT start if that fails. Their units SHALL also set `LimitCORE=0` (§39). The limit alone is not enough: the kernel does not apply it where `core_pattern` names a program such as apport or systemd-coredump. For a non-dumpable process it does not start such a program at all.
+
+No other process, even of the same user, can trace a non-dumpable process or read its memory without `CAP_SYS_PTRACE`. Its files in `/proc/<pid>` belong to root; those that everyone may read, such as `status` (§45), stay readable. ADR 0005, D7 has the details.
 
 ---
 
@@ -2180,9 +2431,9 @@ Particularly sensitive data such as raw IPC payloads should not be logged by def
 
 # 37. Environment
 
-The service SHOULD use a minimal environment.
+Each service SHOULD use a minimal environment. Of the variables systemd sets, the helper reads only `NOTIFY_SOCKET` (§4), and the other programs read none.
 
-It should not rely on:
+They should not rely on:
 
 ```
 PATH
@@ -2192,7 +2443,7 @@ shell aliases
 user-specific configuration
 ```
 
-The systemd unit should define a predictable environment.
+The systemd units should define a predictable environment.
 
 Where practical:
 
@@ -2207,12 +2458,14 @@ should be used to avoid accidental influence from the service manager environmen
 
 # 38. Executable and Library Integrity
 
-The executable and required libraries should be installed in root-owned, non-writable locations.
+The executables and required libraries should be installed in root-owned, non-writable locations.
 
-The `firewall-agent` user SHALL NOT be able to modify:
+Neither `surma-agent` nor `surma-helper` SHALL be able to modify:
 
 ```
-/usr/bin/firewall-agent
+/usr/lib/surma/surma-agent
+/usr/lib/surma/surma-helper
+/usr/lib/surma/surma-host-id
 required shared libraries
 systemd unit files
 configuration directories
@@ -2226,7 +2479,7 @@ However, static linking does not remove the need for kernel-level restrictions.
 
 # 39. systemd Sandboxing
 
-The production unit SHALL add:
+`surma-helper.service`, `surma-agent.service` and `surma-host-id.service` SHALL each add to the settings of §4:
 
 ```
 ProtectSystem=strict
@@ -2244,15 +2497,20 @@ RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-IPAddressDeny=any
+LimitCORE=0
+```
+
+and `surma-agent.service` SHALL also have:
+
+```
 IPAddressAllow=localhost <controller addresses> <DNS resolvers>
 ```
 
-`IPAddressDeny=` and `IPAddressAllow=` are enforced by the kernel for the whole unit's cgroup. They limit where a compromised Network Agent can connect, independently of seccomp. The package generates the allow list from `agent.conf` as a drop-in.
+Every service unit sets `IPAddressDeny=any` (§4). `IPAddressDeny=` and `IPAddressAllow=` are enforced by the kernel for the whole unit's cgroup. They limit where a compromised Network Agent can connect, independently of seccomp, and they leave the helper no address at all. systemd ignores them on a system that does not support them, so they SHALL NOT be the only restriction relied on. The package generates the allow list from `surma.conf` as a drop-in.
 
-The unit SHALL NOT use `PrivateUsers=`, `PrivateNetwork=` or any other option that creates a user or network namespace. `CAP_NET_ADMIN` would then apply to the new namespace instead of the host, and the helper would configure a firewall that no traffic passes through.
+`surma-helper.service` and `surma-agent.service` SHALL NOT use `PrivateUsers=`, `PrivateNetwork=` or any other option that creates a user or network namespace. In a namespace of its own, the helper's `CAP_NET_ADMIN` would apply to that namespace instead of the host, and the helper would configure a firewall that no traffic passes through; the Network Agent would not reach the controller. `surma-host-id.service` needs no network and uses `PrivateNetwork=yes`.
 
-`ProtectKernelModules=` does not prevent nf_tables modules from being loaded on demand, because the kernel loads them itself. The package still ships a `modules-load.d` file, and the unit is ordered after `systemd-modules-load.service` (§4), so that the early-boot restore does not depend on on-demand loading. The file lists the modules that the expressions and chain types of the helper's startup probe (§25 Kernel features) need on the baseline kernels:
+`ProtectKernelModules=` does not prevent nf_tables modules from being loaded on demand, because the kernel loads them itself. The package still ships a `modules-load.d` file, and the helper's unit is ordered after `systemd-modules-load.service` (§4), so that the early-boot restore does not depend on on-demand loading. The file lists the modules that the expressions and chain types of the helper's startup probe (§25 Kernel features) need on the baseline kernels:
 
 ```
 Probe contents                                   Module
@@ -2280,7 +2538,7 @@ The principle is:
 
 # 40. Resource Limits
 
-The systemd unit SHOULD define:
+Each of the two services' units SHOULD define, with values of its own:
 
 ```
 LimitNOFILE=
@@ -2292,9 +2550,9 @@ CPUQuota=
 
 as appropriate.
 
-The values should be derived from measured application requirements rather than arbitrary small numbers.
+The values should be derived from measured application requirements rather than arbitrary small numbers. They are not what keeps the Network Agent from flooding systemd's notify socket; that is its own `/run` (§4).
 
-The largest single demand of the Firewall Helper's own memory is its netlink batch. At the limits of §20 and the largest host configuration, the bound of §25 (The batch) is 14,630,532 bytes, about 14.6 MB. About 86% of it is the assumption that every record is a `LOG_DROP`, which gives each record two kernel rules, each at its longest; ordinary rulesets are far smaller. The helper reserves a send buffer of that capacity at initialization, which it touches only as far as a batch fills it, and the command socket's send buffer is forced to the same size (§27); the kernel copies each batch into one buffer of the batch's length when it is sent. `MemoryMax=` SHALL NOT be set below what the resource test of §44 (maximum ruleset size) measures for the whole unit at the configured limits, the kernel's copy of the batch included where the kernel charges it to the unit; until that measurement exists, no `MemoryMax=` is set. (The measurement below is of the host's memory, not of the unit's, so it does not settle this.) The same test measures the worst-case commit time that `HEARTBEAT_TIMEOUT` must exceed (§41).
+The largest single demand of the Firewall Helper's own memory is its netlink batch. At the limits of §20 and the largest host configuration, the bound of §25 (The batch) is 14,630,532 bytes, about 14.6 MB. About 86% of it is the assumption that every record is a `LOG_DROP`, which gives each record two kernel rules, each at its longest; ordinary rulesets are far smaller. The helper reserves a send buffer of that capacity at initialization, which it touches only as far as a batch fills it, and the command socket's send buffer is forced to the same size (§27); the kernel copies each batch into one buffer of the batch's length when it is sent. `MemoryMax=` of `surma-helper.service` SHALL NOT be set below what the resource test of §44 (maximum ruleset size) measures for that unit at the configured limits, the kernel's copy of the batch included where the kernel charges it to the unit; until that measurement exists, no `MemoryMax=` is set. (The measurement below is of the host's memory, not of the unit's, so it does not settle this.) The same test measures the worst-case commit time that `HEARTBEAT_TIMEOUT` must exceed (§41).
 
 The kernel's own cost of a batch can be far larger than the batch. On 2026-12-13 the worst-case batch at the first limits (65536 set elements, no limit on ICMP types) ran for about three minutes inside `sendmsg()` on Linux 6.8 and then exhausted the memory of a 6 GiB virtual machine. Two costs are known from the kernel source and were measured separately on Linux 6.8 (ADR 0002, T2 and T4):
 
@@ -2340,24 +2598,36 @@ maximum firewall transaction size
 
 # 41. Restart Semantics
 
-The two processes share one fate: **if either one fails, both exit and systemd restarts the whole service.** Neither process tries to recover or reconnect to the other. The IPC socketpair cannot be re-created once one end is gone, and a single restart path is easier to reason about than partial recovery.
+Each service lives on its own: **if one of them ends or hangs, the other keeps running, and only the connection between them ends** (the user's decision of 2026-12-23, ADR 0005 U5). It replaces the shared fate of earlier versions of this document, under which both processes exited together. systemd restarts each service by itself (§4).
 
-Failure is detected in three ways:
+* When the Network Agent goes away, the helper keeps its committed ruleset, keeps repairing the table (§42), and waits for the next connection.
+* When the helper goes away, the Network Agent keeps running. It closes its stream to the controller and opens a new one, on which it reports that the helper is missing (`docs/controller-recovery-design.md`, The helper is missing), and it connects to the helper again as soon as it can.
 
-* **Death.** If one process exits, its end of the socketpair closes, and the survivor sees EOF or `ECONNRESET` immediately. The Network Agent also sets `PR_SET_PDEATHSIG` and checks `getppid()` afterwards (§9).
-* **Hang of either process.** The Network Agent sends `PING` every `HEARTBEAT_INTERVAL` (e.g. 1 s), and the helper answers `PONG`. If either side hears nothing from the other for `HEARTBEAT_TIMEOUT` (e.g. 5 s), measured on the monotonic clock, it treats the peer as dead. Any valid message resets the timer, not just `PING` and `PONG`. Exactly:
-  * The helper's timer starts when it enters its IPC loop. It restarts each time the helper has sent the response to a message that passed checks 1-9 of §24 (framing, version, operation, flags, session and a fresh request ID), whatever the rest of the checks decided, provided that a session exists once the message has been handled. Before a session exists, therefore, only the `HELLO` that establishes it restarts the timer; any other message that passes checks 1-9 before then consumes its request ID (§22) but does not restart the timer. Nothing else restarts it: a peer that sends only malformed messages, or does not establish a session within `HEARTBEAT_TIMEOUT` of the helper entering its IPC loop, is treated as dead. The Network Agent sends `HELLO` as its first request (§42 Startup). Because the timer restarts after the response has been sent, the time the helper spends carrying out a request, such as a commit, does not count against the peer.
+The end of a connection is detected in two ways:
+
+* **Death.** If one process exits, its end of the connection closes, and the other sees EOF or `ECONNRESET` immediately.
+* **Hang of either process.** The Network Agent sends `PING` every `HEARTBEAT_INTERVAL` (e.g. 1 s), and the helper answers `PONG`. If either side hears nothing from the other for `HEARTBEAT_TIMEOUT` (e.g. 5 s), measured on the monotonic clock, it treats the peer as dead and closes the connection. Any valid message resets the timer, not just `PING` and `PONG`. Exactly:
+  * The helper's timer exists only while a connection does. It starts when the helper has accepted the connection (§16). It restarts each time the helper has sent the response to a message that passed checks 1-9 of §24 (framing, version, operation, flags, session and a fresh request ID), whatever the rest of the checks decided, provided that a session exists once the message has been handled. Before a session exists, therefore, only the `HELLO` that establishes it restarts the timer; any other message that passes checks 1-9 before then consumes its request ID (§22) but does not restart the timer. Nothing else restarts it: a peer that sends only malformed messages, or does not establish a session within `HEARTBEAT_TIMEOUT` of being accepted, is treated as dead. The Network Agent sends `HELLO` as its first request (§42 Startup). Because the timer restarts after the response has been sent, the time the helper spends carrying out a request, such as a commit, does not count against the peer.
   * The Network Agent sends `PING` whenever it has sent no request for `HEARTBEAT_INTERVAL`. It treats the helper as dead if its outstanding request has not been answered within `HEARTBEAT_TIMEOUT`. Any response that passes its response checks (§17) counts, whatever its status.
-* **Hang of the helper.** A stuck helper cannot notice that the agent has gone. The helper feeds the systemd watchdog only while the heartbeat is healthy, so systemd restarts the unit (§4).
 
-The survivor SHALL exit immediately with a non-zero status and SHALL NOT change firewall state while exiting. The unit uses `Restart=always`, `StartLimitIntervalSec=0` and `KillMode=control-group` (§4), so the whole service is torn down and started fresh.
+A process that hangs is ended by its own watchdog, systemd's for the helper and a thread of its own for the Network Agent (§4), not by the other process. systemd then restarts it.
+
+### When a connection ends
+
+The helper closes the descriptor, discards a staged ruleset, and returns to NO_SESSION (§23 States). It SHALL keep everything that describes the table rather than the conversation: the committed ruleset, the reconciliation target and the failsafe state (§42), its view of the table, `restore_count`, the drift flag and readiness. It SHALL NOT change firewall state because a connection ended. A message that had arrived before the peer closed the connection is still handled. A commit can therefore succeed although its response cannot be delivered.
+
+The Network Agent closes its descriptor and connects again after `RECONNECT_INTERVAL` (§16), with a new session ID.
+
+If a process exits for a reason of its own (§35), it SHALL do so with a non-zero status and SHALL NOT change firewall state while exiting. Its unit uses `Restart=always`, `StartLimitIntervalSec=0` and `KillMode=control-group` (§4).
+
+### Heartbeat and long operations
 
 A long nftables commit or self-heal pass must not trip the heartbeat on either side. Below, a *pass* is one self-heal pass at its longest (four reads of the table and one batch), at the configured limits. `HEARTBEAT_TIMEOUT` SHALL be larger than both of these:
 
 * For the Network Agent's wait for an answer: the worst-case measured commit time plus one pass, which can come before the commit (§53).
 * For the helper's timer: `HEARTBEAT_INTERVAL` plus one pass. The timer restarts when the helper sends a response; the Network Agent sends its next request, at the latest a `PING`, within `HEARTBEAT_INTERVAL` of that; and the helper may be in a pass when it arrives. The helper handles that request before it judges its timer (§53), so the pass does not count against the Network Agent. The margin for it is required anyway, so that a configuration can be checked without relying on the order of work inside the loop.
 
-With the example values, 5 s is larger than both: about 1.7 s and about 2.2 s, calculated from §40 and §53. At the first limits the worst case ran for three minutes without finishing (§40), far beyond the example timeout of 5 s; at the present ones the longest commit measured took 0.49 s, on one machine (§40, which also says what has not been measured). It follows from the rules above, but has not been tested, that a commit which outlasts the timeout restarts the service, and that the reload of the same ruleset can restart it again.
+With the example values, 5 s is larger than both: about 1.7 s and about 2.2 s, calculated from §40 and §53. At the first limits the worst case ran for three minutes without finishing (§40), far beyond the example timeout of 5 s; at the present ones the longest commit measured took 0.49 s, on one machine (§40, which also says what has not been measured). It follows from the rules above, but has not been tested, that a commit which outlasts the timeout makes the Network Agent drop the connection, that the helper nevertheless completes the commit and keeps the ruleset, and that the Network Agent learns this from `GET_STATUS` when it has connected again.
 
 The Network Agent must never assume that an operation was applied merely because it was sent.
 
@@ -2393,9 +2663,15 @@ Helper starts and reads the marker
     │     does not count, and STARTUP_COMPLETE is refused for a table
     │     present with the current schema (§4, §19, §42 Milestone 1a
     │     comparison)
-    └─ table absent or schema outdated → wait for the Network Agent
-HELLO
+    └─ table absent or schema outdated → wait for the Network Agent; READY=1
+          at the boot wait limit in any case (§4, case 4)
+Network Agent connects (at boot, or again at any later time): HELLO
 Network Agent: GET_STATUS
+    ├─ active_generation is not 0: the helper already holds a ruleset
+    │     → nothing is sent (New connection, below)
+    │  otherwise, if a newer ruleset is pending (Reboots, below):
+    │     → it is sent first, once per connection; if it is refused or no
+    │       attempt is left, one of these follows:
     ├─ restore needed and saved ruleset present
     │     → SYNC_BEGIN ... SYNC_COMMIT → helper sends READY=1 on success
     ├─ nothing restorable, or the restore was rejected
@@ -2408,11 +2684,15 @@ Network Agent connects to the controller and reports the active
 Controller sends a newer signed ruleset if its desired generation is higher
 ```
 
-Reload. After a service restart the rules are still in the kernel, but the new helper process holds no ruleset in memory. Until it holds one, it cannot restore the ruleset after another tool changes the table (Changes by other tools, below) and cannot perform `FAILSAFE_LEAVE` (§19); unless a `FAILSAFE_ENTER` has succeeded in the meantime, it can only detect and report the change. The Network Agent therefore sends its saved ruleset even though the table is present. If that ruleset is the one the marker records, with the same generation and digest, the helper accepts it (§19, generation rule case d), replaces the table with it in one batch, and holds it from then on. The replacement changes no policy. Like every commit it re-creates the table, so the rules' counters start again from zero, and it ends the failsafe if the failsafe was active (§19). If the saved ruleset is not the one the marker records, for example because the Network Agent exited between a commit and saving the file, the helper rejects it with `bad_generation`, the table stays as it is, and the helper holds no ruleset until the controller's ruleset is committed (Resend, below).
+Reading the saved ruleset. The Network Agent SHALL read the saved ruleset from disk anew before every connection, after any repair that is due (Reboots, below), and SHALL NOT offer a copy it read earlier. It can outlive many helper processes. With an old copy it would offer a restarted helper an outdated ruleset, which the helper accepts where the table is absent (§19, generation rule case a), and the host would return to an older policy.
 
-Failsafe at startup. The Network Agent sends `FAILSAFE_ENTER` only after the branch it took above has ended: after a successful `SYNC_COMMIT`, after an accepted `STARTUP_COMPLETE`, or, on the branch for a present table, after the reload has been answered, whatever its status. The helper does not enforce this order. A `FAILSAFE_ENTER` accepted while the helper is still waiting for the Network Agent (table absent or schema outdated, nothing committed, no `STARTUP_COMPLETE` accepted) builds the failsafe table (Failsafe batch, below). The table is then present with the current schema, so `STARTUP_COMPLETE` is rejected with `BAD_STATE`, and readiness waits for a successful `SYNC_COMMIT` or, failing that, for the start timeout and the restart that follows, after which the new helper finds the failsafe table and reports readiness at startup (§4, §19).
+New connection. A Network Agent that connects to a helper which already holds a ruleset, for example after a restart of `surma-agent.service` alone, SHALL send neither its saved ruleset nor `STARTUP_COMPLETE`. The helper would refuse both: the generation is not greater than the one it holds, and it has committed. If the failsafe is active, it stays active until the Network Agent has reached the controller. The Network Agent then sends `FAILSAFE_LEAVE`, or a newer ruleset's `SYNC_COMMIT` ends the failsafe.
 
-Resend. A helper that holds no committed ruleset reports `active_generation` 0, whatever the marker records (§19 Status), and the Network Agent reports that value to the controller unchanged. The controller SHALL send its desired ruleset whenever the reported active generation is lower than its desired generation, so it also sends it to a helper that holds nothing: after a service restart whose reload was refused or could not be sent, including while the failsafe is active. The rest of the controller's procedure (what it does with the outcome: outcome attribution, streams, resend limits, recompile, alert, recovery and controller state) was moved to `docs/controller-recovery-design.md` on 2026-10-05.
+Reload. After a service restart the rules are still in the kernel, but the new helper process holds no ruleset in memory. Until it holds one, it cannot restore the ruleset after another tool changes the table (Changes by other tools, below) and cannot perform `FAILSAFE_LEAVE` (§19); unless a `FAILSAFE_ENTER` has succeeded in the meantime, it can only detect and report the change. The Network Agent therefore sends its saved ruleset even though the table is present. If that ruleset is the one the marker records, with the same generation and digest, the helper accepts it (§19, generation rule case d), replaces the table with it in one batch, and holds it from then on. The replacement changes no policy. Like every commit it re-creates the table, so the rules' counters start again from zero, and it ends the failsafe if the failsafe was active (§19). If the saved ruleset is not the one the marker records, for example because `ruleset.bin.new` could not be written before the commit (Reboots, below), the helper rejects it with `bad_generation`, the table stays as it is, and the helper holds no ruleset until the controller's ruleset is committed (Resend, below).
+
+Failsafe at startup. The Network Agent sends `FAILSAFE_ENTER` only after the branch it took above has ended: after a successful `SYNC_COMMIT`, after an accepted `STARTUP_COMPLETE`, or, on the branch for a present table, after the reload has been answered, whatever its status. The helper does not enforce this order. A `FAILSAFE_ENTER` accepted while the helper is still waiting for the Network Agent (table absent or schema outdated, nothing committed, no `STARTUP_COMPLETE` accepted) builds the failsafe table (Failsafe batch, below). The table is then present with the current schema, so `STARTUP_COMPLETE` is rejected with `BAD_STATE`, and readiness waits for a successful `SYNC_COMMIT` or, failing that, for the boot wait limit (§4, case 4).
+
+Resend. A helper that holds no committed ruleset reports `active_generation` 0, whatever the marker records (§19 Status), and the Network Agent reports that value to the controller unchanged. The controller SHALL send its desired ruleset whenever the reported active generation is lower than its desired generation, so it also sends it to a helper that holds nothing: after a service restart whose reload was refused or could not be sent, including while the failsafe is active. The one exception is a ruleset that it has sent several times in a row without learning the outcome, for example because it makes the helper fail: it then stops and alerts an operator (`docs/controller-recovery-design.md`, Sends without an outcome; added 2026-12-23, confirmed by the user, ADR 0005, U12). The rest of the controller's procedure (what it does with the outcome: outcome attribution, streams, resend limits, recompile, alert, recovery and controller state) was moved to `docs/controller-recovery-design.md` on 2026-10-05.
 
 ### Generations
 
@@ -2422,7 +2702,13 @@ The helper SHALL reject a ruleset whose generation is not greater than the activ
 
 Kernel rules do not survive a reboot. So that fail-static also holds when a host reboots while the controller is unreachable:
 
-* After every successful commit, the Network Agent writes the canonical ruleset and its signature to `/var/lib/surma/ruleset.bin` (write a temporary file, `fsync`, rename).
+* The Network Agent keeps the canonical ruleset and its signature in `/var/lib/surma/ruleset.bin`. Before it sends a new ruleset to the helper, it saves it as `ruleset.bin.new`. After a successful `SYNC_COMMIT` it renames that file to `ruleset.bin` and syncs the directory. To save a file means to write `ruleset.bin.tmp`, sync it, rename it and sync the directory, so that a failure never damages the file that is there. The Network Agent SHALL sync the directory after every renaming, and for `ruleset.bin.new` before it sends `SYNC_BEGIN`; otherwise a power failure just after the commit could lose the file.
+* Otherwise the file stays, and the ruleset in it is *pending*: either the answer to `SYNC_COMMIT` was lost, so that the Network Agent does not know whether the ruleset was committed, or the ruleset was refused. A refusal SHALL NOT delete it, because the cause may lie elsewhere and pass, for example a kernel without memory, a missing host ID or a key that is not installed yet. It is deleted only if it is malformed, or if `ruleset.bin` is valid and its generation is not smaller. That the helper holds a newer ruleset is not enough: until that one is saved, the pending ruleset is the newest on the disk. Otherwise the Network Agent decides after every `GET_STATUS`:
+  * The helper holds a ruleset (`active_generation` is not 0). If its digest (`ruleset_digest`) is that of the pending file, the file is renamed, otherwise it is kept. Without the renaming, a helper that committed the ruleset and kept running would report its generation, the controller would send nothing, and the next boot would restore the older ruleset.
+  * The helper holds none: the Network Agent SHALL send the pending ruleset first, once per connection, through the normal `SYNC_*` sequence. It may be the ruleset in force and the only copy on the host. After `OK` it is renamed. After `REJECTED` or `APPLY_FAILED` it is kept, and the Network Agent goes on with `ruleset.bin` as in Startup. After two connections lost while this ruleset was being sent, it is kept but not sent again before the Network Agent restarts, so that it cannot prevent the restore of the older one.
+* **An older policy can still return** if the pending ruleset is not accepted at such a start and the table is absent, as after a reboot, or its marker records generation 0. The helper then accepts `ruleset.bin` (§19, generation rule cases a, b and c), although the pending ruleset may have been in force before. The older policy stays until the controller is reachable or the pending ruleset is accepted at a later start. The alternative would be a host with none of Surma's rules. The Network Agent SHALL report it. A pending ruleset is also lost if a newer one replaces it in `ruleset.bin.new` and is refused as well. And if the newest ruleset was committed but could not be saved, for example because the disk was full, and the host goes down before a repair succeeds, the newest one that was saved returns (ADR 0005, D9).
+* If `ruleset.bin.new` cannot be written, the Network Agent reports the error and sends the ruleset anyway.
+* As long as the helper holds a ruleset whose digest is not that of `ruleset.bin`, the saved copy is stale. The Network Agent SHALL repair it at every `GET_STATUS` poll and before it overwrites `ruleset.bin.new`, and SHALL report the stale copy to the controller. For this it keeps the ruleset last answered with `OK` in memory, separately from one it is sending. It SHALL save a ruleset as `ruleset.bin` only if its digest equals the `ruleset_digest` that `GET_STATUS` reports, so that one that was refused never takes the place of the one in force. If the repair fails and `ruleset.bin.new` holds the ruleset in force, a new ruleset SHALL NOT overwrite that file; it is committed without having been saved, and saved afterwards. After a restart of its own the Network Agent may no longer have the ruleset, and can then only report.
 * At boot, the Network Agent reads the file and sends it through the normal `SYNC_*` sequence. The helper verifies the signature, host ID and format as it would for any ruleset, so a tampered file is rejected.
 * The helper never reads the file; it has no filesystem access (§32).
 
@@ -2432,6 +2718,7 @@ If the saved ruleset is missing or rejected, the agent sends `STARTUP_COMPLETE`,
 
 Any process with `CAP_NET_ADMIN` can change or delete `table inet surma`. The most common cause is the distribution's `nftables.service`, whose configuration usually starts with `flush ruleset`. Restoring the table SHALL NOT depend on the controller:
 
+* The helper restores the table whether or not a Network Agent is connected (§41).
 * The helper keeps the committed ruleset in its preallocated staging buffers. After a service restart it has one only from the reload (Startup, above) or a newer commit onwards.
 * It keeps a **reconciliation target**: the table that the last batch it applied built. After a successful `SYNC_COMMIT` (the reload included) or `FAILSAFE_LEAVE`, the target is the committed ruleset; after a successful `FAILSAFE_ENTER`, it is the failsafe table (Failsafe batch, below), which needs no committed ruleset. The target changes in the same step in which the kernel accepts the batch, before the helper handles another event. A batch the kernel refuses leaves the target unchanged, and so does a re-apply. A helper process that has applied no batch has no target: after a service restart, until the reload, another commit or a `FAILSAFE_ENTER` succeeds.
 * It subscribes to the `NFNLGRP_NFTABLES` netlink group before it first reads the table at startup, and receives an event after every ruleset change in its network namespace, except while it sends a batch of its own (§25 The batch).
@@ -2443,15 +2730,15 @@ Any process with `CAP_NET_ADMIN` can change or delete `table inet surma`. The mo
 * While reads are inconclusive, the view, and so `table_state`, and `drift_detected` stay as they were, except that an event that names the table sets `drift_detected`. `protected` stays as it was at first. An inconclusive read whose pass starts 10 seconds or more after the pass of the first inconclusive read since the last accepted batch or consistent read sets `protected` to 0; the next accepted batch or consistent read sets it as usual (§19 Status). A refused batch does not restart the 10 seconds. Readiness is not affected.
 * A helper without a target re-applies nothing. It detects and reports the change (`table_state`, `drift_detected`, the logs) and leaves the table as it is. In particular, a restarted helper whose table's marker records the failsafe as active neither restores the failsafe table nor ends the failsafe until it has a target (§19).
 * Re-applies are rate-limited to at most one per second, counted from the start of the pass that sent the last one, so the helper and another tool cannot fight at full speed. (Where a pass itself takes longer than a second, the limit has no effect; what then keeps the helper answering is the order of work in §53.) The count and the logs make such a conflict visible.
-* To remove Surma's rules deliberately, stop the unit first (§4).
+* To remove Surma's rules deliberately, stop `surma.target` first (§4 Stopping).
 
 The helper's current view of the table, which §19 uses, is the table's state and marker as the helper last saw them: updated by every batch the kernel accepts and by every event the helper handles. Events are handled between messages, never while a message is being handled. The one exception is the failsafe flag, which follows the target while there is one (§19 Startup and failsafe). While there is no target, the failsafe flag is part of the view like the rest: it is the flag of the marker the helper last read, and false for an absent table or an unreadable marker. An inconclusive read (above) leaves the view as it was.
 
 Before it handles anything else, each self-heal pass checks that, while the target is a committed ruleset, the ruleset the helper's state machine holds committed is that ruleset, with the same generation and digest. A mismatch, or no committed ruleset, is a broken invariant (§35) whether or not the pass would re-apply anything, and the helper makes no further kernel call.
 
-The helper also counts base chains from other tables on Surma's hooks, because their drops affect Surma's policy (ARCHITECTURE.md §4.2). The helper's single-threaded loop waits on the IPC socket, the event socket and its timers with `poll()` (§53).
+The helper also counts base chains from other tables on Surma's hooks, because their drops affect Surma's policy (ARCHITECTURE.md §4.2). The helper's single-threaded loop waits on the IPC socket or, while it has no connection, the listening socket, on the event socket and on its timers with `poll()` (§53).
 
-Milestone 1a compares with the target: the table's presence and its flags (which must be 0; a dormant table enforces nothing), the marker exactly, each base chain's hook, priority and policy, and the object counts: the set of chain names, the number of rules in each chain, the named sets, the shared ICMP sets (§25) included, and the number of intervals in each, and the number of anonymous sets. A helper that has no target compares with the table as it read it at startup, and reports a difference in `drift_detected` without re-applying anything. A helper that has no target and found no table at startup has nothing to compare with and makes no comparison: `drift_detected` stays 0 until it has a target, whatever table appears and whatever that table's flags are. `table_state` and `protected` report such a table. Wherever a comparison is made, the table flags are compared with 0, never with the reference's flags, so a table found with non-zero flags at startup is reported as drift from initialization on, the host is reported unprotected while the flags are not 0 (§19 Status), and the table does not make the helper ready (§4). Readiness, once reached, is never withdrawn; it is reached at startup (table present, current schema, flags 0), by the first successful `SYNC_COMMIT` (the reload included), or by an accepted `STARTUP_COMPLETE` (possible only while the view is absent or schema-outdated, §19), and never by a failsafe batch or a re-apply alone. `drift_detected` is set by a check that finds a difference, and by an event that names the table if the read it causes is inconclusive, and stays set until a batch succeeds or a later consistent read finds no difference. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
+Milestone 1a compares with the target: the table's presence and its flags (which must be 0; a dormant table enforces nothing), the marker exactly, each base chain's hook, priority and policy, and the object counts: the set of chain names, the number of rules in each chain, the named sets, the shared ICMP sets (§25) included, and the number of intervals in each, and the number of anonymous sets. A helper that has no target compares with the table as it read it at startup, and reports a difference in `drift_detected` without re-applying anything. A helper that has no target and found no table at startup has nothing to compare with and makes no comparison: `drift_detected` stays 0 until it has a target, whatever table appears and whatever that table's flags are. `table_state` and `protected` report such a table. Wherever a comparison is made, the table flags are compared with 0, never with the reference's flags, so a table found with non-zero flags at startup is reported as drift from initialization on, the host is reported unprotected while the flags are not 0 (§19 Status), and the table does not make the helper ready (§4). Readiness, once reached, is never withdrawn; it is reached at startup (table present, current schema, flags 0), by the first successful `SYNC_COMMIT` (the reload included), by an accepted `STARTUP_COMPLETE` (possible only while the view is absent or schema-outdated, §19), or at the boot wait limit in any state (§4, case 4), and never by a failsafe batch or a re-apply alone. `drift_detected` is set by a check that finds a difference, and by an event that names the table if the read it causes is inconclusive, and stays set until a batch succeeds or a later consistent read finds no difference. Milestone 1b adds a rule-by-rule comparison: the helper re-encodes each of the target's rules' netlink attributes and compares them with the kernel's dump, instead of decoding the kernel's rules.
 
 ### Commit batch
 
@@ -2492,17 +2779,20 @@ The failsafe marker's mode is never carried forward. The next successful `SYNC_C
 
 # 43. IPC Failure Semantics
 
-If the IPC channel closes or the heartbeat times out, **both** processes SHALL:
+If the IPC channel closes or the heartbeat times out, each process SHALL:
 
 ```
-stop processing requests
+stop processing requests of that connection
+close the descriptor and forget the session
 leave the kernel firewall state untouched
-exit with a non-zero status
+keep running (§41)
 ```
 
-and systemd restarts the service (§41). No idle state or in-process recovery path exists.
+The helper then waits for the next connection, and the Network Agent connects again. Neither process exits because of it.
 
 The channel counts as closed when `recvmsg()` returns 0 or fails with an error other than `EINTR` or `EAGAIN`, or when a response cannot be sent (§16). For the Network Agent, a response that fails its response checks (§17) also counts as a channel failure.
+
+If the helper's *listening* socket fails, no connection is possible any more, and only systemd can create another socket. The helper then exits with a non-zero status, and systemd restarts it with a new one. A lack of descriptors or memory while accepting is not such a failure: the helper logs it and tries again.
 
 The exact fail-safe policy for firewall rules while the controller is unreachable must be a product requirement. See ARCHITECTURE.md.
 
@@ -2517,10 +2807,14 @@ The implementation SHALL include the following tests.
 ```
 Network Agent:
     no effective, permitted, inheritable or ambient capabilities
+    bounding set empty
 
 Firewall Helper:
     exactly CAP_NET_ADMIN in effective and permitted
     inheritable and ambient empty
+
+Either service with any other capability state, as UID 0, or without
+    no_new_privs: does not start
 ```
 
 ### IPC tests
@@ -2692,18 +2986,22 @@ set membership at the first and last address of a merged interval, of a
 every packet above a LOG_DROP rule's log rate is dropped (Tier 3)
 ```
 
-### Agent process tests (ADR 0004)
+### Agent process tests (ADR 0004, ADR 0005)
+
+These entries describe the two services. Where an entry differs from the single process of ADR 0004 (exits on a failed channel, the location of `host-id`), the tests on `main` still check the single process until issue #29 is implemented.
 
 ```
-agent.conf, failsafe.conf, key files and host-id → every grammar rule of
+surma.conf, failsafe.conf, key files and host-id → every grammar rule of
     ADR 0004 D4 accepted and rejected at its boundary (Tier 1)
-an input in /etc/surma, or /etc/surma itself, that is a symlink, not of its
-    type, of the wrong owner, group- or world-writable, or one byte over
-    its limit → the service does not start (Tier 2)
-the same for host-id, ruleset.bin or /var/lib/surma, or either file a FIFO
-    → the service starts with no host ID, or sends STARTUP_COMPLETE
-    RULESET_INVALID; logged; the start is not held up (Tier 2)
-host-id missing or malformed → the service starts; every ruleset, the
+surma.conf, failsafe.conf, ruleset-keys/ or a key file, or /etc/surma
+    itself, that is a symlink, not of its type, of the wrong owner, group-
+    or world-writable, or one byte over its limit → the helper does not
+    start (Tier 2)
+the same for host-id or identity/, or host-id a FIFO → the helper starts
+    with no host ID; for ruleset.bin or /var/lib/surma, or ruleset.bin a
+    FIFO → the Network Agent sends STARTUP_COMPLETE RULESET_INVALID; both
+    logged; neither start is held up (Tier 2)
+host-id missing or malformed → the helper starts; every ruleset, the
     saved one included, is rejected with bad_host_id
 saved ruleset missing → STARTUP_COMPLETE NO_RULESET; shorter or longer than
     its header announces, or its header invalid → STARTUP_COMPLETE
@@ -2718,16 +3016,77 @@ table present with the current schema → READY=1 before the reload; reload
 message with SCM_RIGHTS → every descriptor closed before the response,
     BAD_MESSAGE ANCILLARY_DATA (Tier 2, /proc/self/fd)
 message longer than MAX_IPC_MESSAGE → BAD_MESSAGE TRUNCATED (Tier 2)
-peer closed → the survivor exits; a response the peer does not read
-    (EAGAIN) → the helper exits (Tier 2)
-no HELLO within HEARTBEAT_TIMEOUT of loop entry, or silence after it → the
-    helper exits; WATCHDOG=1 every 10 s until then
+peer closed, or a response the peer does not read (EAGAIN) → the helper
+    drops the connection, keeps running and accepts the next (Tier 2)
+no HELLO within HEARTBEAT_TIMEOUT of the accept, or silence after it → the
+    helper drops the connection; WATCHDOG=1 every 10 s throughout, also
+    with no connection
 a response missing for HEARTBEAT_TIMEOUT, or failing a check of §17 → the
-    Network Agent exits
+    Network Agent drops the connection and connects again
+connection ended in each state of §23 → session ID, request ID and staged
+    ruleset reset; committed ruleset, target, failsafe, restore_count and
+    readiness kept; HELLO with request ID 1 accepted on the next connection
+commit, connection ended, table deleted by another tool → restored with no
+    connection; on the next connection an equal or smaller generation is
+    refused, also while the table is absent
+commit received, peer gone before the response → committed; the next
+    GET_STATUS shows it
+Network Agent connects to a helper with active_generation not 0 → sends
+    neither the saved ruleset nor STARTUP_COMPLETE; an active failsafe
+    stays
+connection from another UID, root included → closed, the next one accepted;
+    from a peer that has already hung up → closed; a second connection
+    while one is open → not accepted until the first ends (Tier 2)
+listening socket of another type, name, owner or mode → the helper does
+    not start (Tier 2)
+peer of the Network Agent's connection not UID 0 → connection dropped
+    (Tier 2)
+response with another version, or BAD_VERSION → logged as a version
+    mismatch; retried after 60 s; no exit
+nothing restored → READY=1 at the boot wait limit, not before; a commit
+    waiting at that moment is handled first
+boot_wait_limit missing → 30 s; 10 and 300 → accepted; 9, 301, 0, a sign, a
+    unit, a leading zero, empty → surma.conf is rejected
+boot_wait_limit above 30 → EXTEND_TIMEOUT_USEC= is sent once with the time
+    left until 15 s after the limit; EAGAIN → repeated every 100 ms, no exit;
+    30 or less, or already ready → not sent
+commit G2, restart the helper while the Network Agent keeps running → the
+    reload sends G2, not the ruleset read earlier
+ruleset.bin.new left behind, helper holds a ruleset → renamed if it has the
+    file's digest; otherwise kept until ruleset.bin is valid with a
+    generation that is not smaller, also while the helper holds a newer one
+    that could not be saved
+every renaming of a saved ruleset → followed by a sync of the directory, for
+    ruleset.bin.new before SYNC_BEGIN is sent
+ruleset.bin.new left behind, helper holds none → tried before ruleset.bin
+    if it is newer or ruleset.bin is unusable: accepted (table absent, or
+    its marker) → renamed; refused for any reason → kept, ruleset.bin
+    follows, tried again on the next connection to a helper that holds
+    none; two connections lost → kept, ruleset.bin follows, no third
+    attempt before the Network Agent restarts. Not newer → deleted
+write or renaming of the saved ruleset fails → repeated until the file has
+    the digest the helper reports; the stale copy is reported; a newer
+    ruleset that arrives and is refused meanwhile is never saved as
+    ruleset.bin
+host-id replaced while the Network Agent runs → used from its next
+    connection and its next attempt to enroll
+WATCHDOG=1 fails with EAGAIN → repeated every 100 ms, no exit
+Network Agent's loop stands still for 30 looks of its watchdog → the process
+    ends; for fewer → it does not
+unprotected → the status text begins with UNPROTECTED, also with no host ID
 backend broken invariant while handling a message → exit, no response
 NOTIFY_SOCKET unset → no notification; a path or an abstract name →
-    exactly the datagrams READY=1 and WATCHDOG=1; empty, relative, vsock:
-    or too long → the service does not start
+    exactly the datagrams READY=1, WATCHDOG=1, EXTEND_TIMEOUT_USEC= (§4,
+    Startup timeout) and the fixed STATUS= texts; empty, relative, vsock: or too long → the helper does not start; the
+    Network Agent ignores the variable and sends nothing
+surma-host-id → a complete host-id, mode 0640; an existing one unchanged;
+    interrupted at any step → no host-id or a complete one; a leftover
+    temporary name of the same file as host-id → host-id unchanged (Tier 2)
+core dumps turned off → PR_GET_DUMPABLE is 0, also after the capability sets
+    were cleared and in every thread; the parent of the process, with the
+    same user and without CAP_SYS_PTRACE, can open its /proc/<pid>/mem
+    before the call and no longer after it (Tier 2)
+surma-helper's dependencies → only those of a fixed list (Tier 1)
 ```
 
 ### Boot and service tests (in virtual machines)
@@ -2736,16 +3095,45 @@ NOTIFY_SOCKET unset → no notification; a path or an abstract name →
 reboot with the controller unreachable: ruleset restored and READY=1
     sent before network-pre.target
 no saved ruleset, or a corrupted one: STARTUP_COMPLETE; boot continues
-restore hangs: boot continues after TimeoutStartSec
-helper hangs: the watchdog restarts the unit
-repeated crashes: the unit keeps restarting
-every module of the modules-load.d file loaded before the unit starts (§39)
+Network Agent disabled or not restoring: READY=1 at the boot wait limit (10,
+    30 and 60 s), boot continues, the helper is not restarted and reports the
+    host as unprotected
+helper hangs before it is ready: boot continues after TimeoutStartSec, or
+    15 s after a boot wait limit above 30 s if it hangs in its loop
+helper hangs: its watchdog restarts it; the Network Agent keeps running
+Network Agent's loop hangs: its own watchdog ends it, systemd restarts it;
+    the helper keeps running
+Network Agent starts at boot, and also when the helper has never started; it
+    connects again after the helper, and with it the socket, was restarted
+repeated crashes of either: it keeps restarting, and the socket stays usable
+systemctl stop surma-helper: stays stopped while the Network Agent tries to
+    connect and is restarted; start and restart work; the same commands
+    for surma-agent and surma.target (ADR 0005, D3)
+package upgrade: both running services restarted, a stopped one not started
+owner and mode of /run/surma and the socket; neither service user can
+    replace the socket; other users cannot connect
+surma-host-id: runs only with a token, without a host-id and with an empty
+    /var/lib/surma; cannot change or create any other file in /etc/surma,
+    open a socket, set up io_uring, or signal another process; read-only
+    /etc → reported
+either service ended with SIGABRT, on a system with apport and on one with
+    systemd-coredump → no core dump anywhere
+hostile program in place of surma-agent → finds no socket in /run but
+    /run/surma/helper.sock; cannot connect to systemd's notify and private
+    sockets, the journal's sockets, /dev/log, D-Bus or udev; systemctl keeps
+    answering
+systemd's notify socket flooded by a program outside Surma → the kernel's
+    rules stay; what happens to the helper is recorded
+host-id deleted on an enrolled host → not created again
+every module of the modules-load.d file loaded before the helper starts (§39)
 SIGTERM: the process ends at once, the table stays unchanged (§43, §54)
 nftables.service enabled at boot: Surma's table is present afterwards
 service restart while the failsafe is active, reload refused → the
     controller resends its ruleset (active generation 0), whose commit
     ends the failsafe
 ```
+
+First results with stand-in programs, on one system only, are in ADR 0005 (Virtual machine results so far). They do not replace these tests.
 
 The controller-side test entries (recompile, alert, attribution, resend limits, streams, controller state) were moved to `docs/controller-recovery-design.md` on 2026-10-05.
 
@@ -2796,35 +3184,32 @@ CapEff = 0
 CapPrm = 0
 CapInh = 0
 CapAmb = 0
-CapBnd = CAP_NET_ADMIN   (expected; see §46)
+CapBnd = 0               (§46)
 ```
 
 ---
 
 # 46. Important Capability-Dropping Detail
 
-The Network Agent should not merely clear `CAP_NET_ADMIN` from its effective set.
+An empty effective set alone would not be enough for the Network Agent: a capability could still be present in another set.
 
-That would leave the capability potentially present in other capability sets.
-
-The security requirement is:
+The security requirement is therefore:
 
 ```
 Effective = 0
 Permitted = 0
 Ambient = 0
 Inheritable = 0
+Bounding = 0
 ```
 
-This ensures the Network Agent cannot later regain `CAP_NET_ADMIN` through its existing capability state.
+This ensures the Network Agent cannot gain `CAP_NET_ADMIN` through its capability state.
 
-### Bounding set is intentionally left alone
+### Bounding set
 
-The Network Agent **cannot** empty its bounding set. `prctl(PR_CAPBSET_DROP)` requires `CAP_SETPCAP` in the effective set, and the unit's bounding set (`CAP_NET_ADMIN` only) means the process never has it.
+systemd empties the Network Agent's bounding set before it starts the program (`CapabilityBoundingSet=`, §4). The Network Agent could not do so itself: `prctl(PR_CAPBSET_DROP)` requires `CAP_SETPCAP`, which it never has. While both parts were started from one unit, the Network Agent's bounding set still held `CAP_NET_ADMIN`; that is no longer so.
 
-It also doesn't need to. With `NoNewPrivileges=yes` and empty permitted, inheritable and ambient sets, no `execve()` can give it `CAP_NET_ADMIN`: a file capability or set-user-ID binary would be the only route, and `no_new_privs` blocks both. The bounding set only caps what could be gained, and nothing can be gained here.
-
-Tests SHALL therefore expect `CapBnd = CAP_NET_ADMIN` for the Network Agent, and the implementation SHALL NOT treat a failed bounding-set drop as an error.
+Tests SHALL therefore expect `CapBnd = 0` for the Network Agent.
 
 Linux explicitly prevents a process from adding a capability to its permitted set if it does not already possess it, while the capability bounding set constrains capabilities that can be acquired through `execve()`.
 
@@ -2832,9 +3217,9 @@ Linux explicitly prevents a process from adding a capability to its permitted se
 
 # 47. Firewall Helper Capability Lockdown
 
-The helper SHALL retain only `CAP_NET_ADMIN` and SHALL clear its inheritable and ambient sets after `fork()` (§10).
+The helper SHALL retain only `CAP_NET_ADMIN` and SHALL clear its inheritable and ambient sets at start-up (§10).
 
-It SHALL NOT attempt to set securebits. `prctl(PR_SET_SECUREBITS)` requires `CAP_SETPCAP`, which the helper can never have (§46), so bits such as `SECBIT_NO_CAP_AMBIENT_RAISE` cannot be set.
+It SHALL NOT attempt to set securebits. `prctl(PR_SET_SECUREBITS)` requires `CAP_SETPCAP`, which the helper can never have, because its bounding set holds only `CAP_NET_ADMIN`, so bits such as `SECBIT_NO_CAP_AMBIENT_RAISE` cannot be set.
 
 Clearing the sets is not permanent by itself: a thread may move a capability from its permitted set back into its inheritable set and then raise it as ambient. The ambient set, however, only matters across `execve()`, and the helper's seccomp policy denies `execve()` (§48). The primary restrictions remain the bounding set from systemd and `no_new_privs`:
 
@@ -2914,6 +3299,8 @@ linux-raw-sys  0.12.1   transitive, through rustix
 
 Each is pinned to that exact version with its checksum in `Cargo.lock`; ADR 0002 records the checksums. `Cargo.lock` also holds `errno` 0.3.15, `windows-sys` 0.61.2 and `windows-link` 0.2.1, because Cargo locks the dependencies of every platform; the user approved these entries on 2026-12-13 (ADR 0002 N2). They are not built for the two targets Surma ships (x86_64 and aarch64 Linux). Any other crate, version or feature for this purpose needs a new decision by the user.
 
+The services themselves use further features of the same version of rustix: `event`, `process` and `rand` (accepted by the user on 2026-12-22, ADR 0004 U2), and `std` and `thread` (accepted on 2026-12-23, ADR 0005 D11). They add no package.
+
 `cargo-deny` checks only those two targets, so it does not check these three entries. A build for another target, under Miri, or with `--cfg=rustix_use_libc` would compile `errno` unchecked. Surma SHALL NOT ship such a build, and a change that introduces one, for tests included, SHALL first extend the targets or the check in `agent/deny.toml`.
 
 Options rejected (ADR 0002 gives the details): `nftnl` 0.9.4 over the C libraries libnftnl and libmnl (C code in the privileged process, pinned only by the distribution, and not buildable on a host without them); `nix` 0.31.4 (the same role as rustix through libc, with more crates); `libc` alone (our own `unsafe` FFI, needing an exception to `unsafe_code = "forbid"`).
@@ -2922,61 +3309,39 @@ Options rejected (ADR 0002 gives the details): `nftnl` 0.9.4 over the C librarie
 
 # 50. Recommended Rust Architecture
 
-The binary can be structured approximately as:
+There are three executables, each built from its own crate in `agent/crates/` (ADR 0005, D11):
 
 ```
-src/
-    main.rs
-
-    bootstrap/
-        mod.rs
-        capabilities.rs
-        process.rs
-        fd.rs
-
-    ipc/
-        mod.rs
-        protocol.rs
-        transport.rs
-        parser.rs
-
-    network/
-        mod.rs
-        client.rs
-
-    firewall/
-        mod.rs
-        nftables.rs
-
-    sandbox/
-        mod.rs
-        seccomp.rs
-        landlock.rs
-
-    security/
-        capabilities.rs
-        limits.rs
+surma-helper       the Firewall Helper
+surma-agent        the Network Agent
+surma-host-id      creates the host ID (§9)
 ```
 
-The Firewall Helper should depend only on:
+They share libraries:
 
 ```
-ipc
-firewall
-sandbox
-security
+surma-agent-core   parsers, the helper's loop, the Network Agent's IPC client;
+                   no I/O
+surma-agent-io     Linux I/O that both services use: channel, file checks,
+                   notifications, clock, logging, capability queries
+surma-ipc          IPC parser and state machine (§24)
+surma-ruleset      ruleset format (§20)
+surma-nft          nftables translation, codec and backend (§25)
+surma-nlsock       the helper's netlink sockets (§25)
 ```
 
-It should not depend on:
+Only `surma-helper` uses `surma-nlsock`.
+
+`surma-helper` SHALL NOT depend on:
 
 ```
-network
+the controller protocol (gRPC, protobuf)
 TLS
-external management protocol
+any crate only the Network Agent needs
 large configuration parser
 ```
 
-This keeps the privileged codebase small.
+This keeps the privileged codebase small. A test SHALL compare its dependencies with a fixed list, and each executable SHALL be built by itself, so that a feature one of them enables in a shared dependency is not enabled in another.
 
 ---
 
@@ -2985,38 +3350,33 @@ This keeps the privileged codebase small.
 Conceptually:
 
 ```
+// surma-helper
 fn main() -> Result<()> {
-    security::verify_startup_state()?;
-
+    security::disable_core_dumps()?;                 // §35
+    security::verify_helper_state()?;                // §10, §13
+    security::clear_inheritable_and_ambient()?;      // §10
+    let listener = ipc::listener_from_stdin()?;      // §16
+    let agent_uid = ipc::socket_owner()?;            // §16
     let inputs = bootstrap::read_helper_inputs()?;   // §9
-    let ipc = ipc::create_socketpair()?;
+    let backend = firewall::init(inputs, agent_uid)?; // §25, §27
+    sandbox::install_helper_landlock()?;             // §32
+    sandbox::install_helper_seccomp()?;              // §30
+    firewall::run(listener, backend)                 // §53
+}
 
-    match unsafe { fork()? } {
-        Child => {
-            ipc.close_parent();
-
-            security::drop_all_capabilities()?;
-            security::close_unneeded_fds()?;
-            sandbox::install_network_seccomp()?;
-
-            network::run(ipc.child)
-        }
-
-        Parent => {
-            ipc.close_child();
-
-            security::verify_firewall_capability()?;
-            security::close_unneeded_fds()?;
-            sandbox::install_firewall_landlock()?;
-            sandbox::install_firewall_seccomp()?;
-
-            firewall::run(ipc.parent)
-        }
-    }
+// surma-agent
+fn main() -> Result<()> {
+    security::disable_core_dumps()?;                 // §35
+    security::verify_no_capabilities()?;             // §12
+    let config = bootstrap::read_agent_inputs()?;    // §9
+    sandbox::install_agent_landlock()?;              // §31
+    watchdog::start()?;                              // §4, §33
+    sandbox::install_agent_seccomp()?;               // §30, all threads
+    network::run(config)      // connects to the helper, again and again (§41)
 }
 ```
 
-This is intentionally pseudocode. The final implementation must carefully account for Rust runtime initialization, allocator behaviour, threads, signal handling, and async runtimes.
+This is intentionally pseudocode. ADR 0005, D7 gives the exact order. The final implementation must carefully account for Rust runtime initialization, allocator behaviour, threads, signal handling, and async runtimes. Neither program needs `unsafe`.
 
 ---
 
@@ -3079,11 +3439,12 @@ response
 
 No worker pool is required unless measurements demonstrate a need for concurrency.
 
-The loop waits with `poll()` on the IPC socket, the nftables event socket (§42) and a timer for the heartbeat and watchdog (§4, §41). It remains single-threaded. Messages and self-heal passes take turns:
+The loop waits with `poll()` on the IPC socket or, while there is no connection, on the listening socket (§16); on the nftables event socket (§42); and on a timer for the heartbeat, the watchdog and the readiness limit (§4, §41). It remains single-threaded. Without a connection it does everything below except receive messages and judge the heartbeat, and between two passes it accepts at most one connection. It SHALL poll the listening socket only while it may accept: with a connection open, or in the pause after an accept (§16), a waiting connection would otherwise end every `poll()` at once. Messages and self-heal passes take turns:
 
 * After every request it has answered, and before it receives the next one, the loop runs the self-heal pass if one is due. One is due at once after every batch (§42 Read after a batch), so a Network Agent that sends requests without pause cannot delay it.
 * After every pass, whatever its reason and whatever it did, and before the next pass, the loop SHALL look at the IPC socket and handle one message if one is waiting. This holds also when the next pass is due at once, as it is after a re-apply.
 * The loop SHALL judge its heartbeat timer (§41) only after it has looked at the IPC socket and handled a message that was waiting. A message that arrived while a pass ran is therefore heard before the timer is judged, and the time the helper spends in its own passes does not count against the Network Agent.
+* The loop SHALL judge the readiness limit (§4, case 4) in the same place, after the waiting message, so that a commit that has just arrived still counts.
 
 The Network Agent has at most one request outstanding (§16), so a request waits for at most one pass before it is handled. A pass makes at most four reads of the table and sends at most one batch. With the figures of §40 (172 ms for a read, 488 ms for the longest batch) that is about 1.2 s for the pass, and about 1.7 s until the answer if the request is itself a commit at the limits. These are calculated from one measurement on one machine, not measured and not guaranteed: a slower host takes longer, and the time to wait for another program's nftables transaction, to read queued events and to repeat an interrupted count of foreign base chains is not included. §41 requires `HEARTBEAT_TIMEOUT` to allow for it.
 
@@ -3093,7 +3454,7 @@ The Network Agent has at most one request outstanding (§16), so a request waits
 
 The helper should have a minimal signal surface.
 
-SIGTERM, SIGINT and SIGHUP keep their default disposition: the process ends at once, and the helper installs no signal handler. No handler is needed to stop safely. Every change to the kernel ruleset is one atomic batch (§42), so no operation can be left half done; the kernel closes the IPC socket; and systemd counts an exit by SIGTERM, SIGINT, SIGHUP or SIGPIPE as clean. Stopping does not change firewall state (§4 Stopping, §43). SIGPIPE is ignored by the Rust runtime, and every send uses `MSG_NOSIGNAL` (ADR 0004, D9).
+SIGTERM, SIGINT and SIGHUP keep their default disposition in both services: the process ends at once, and neither installs a signal handler. No handler is needed to stop safely. Every change to the kernel ruleset is one atomic batch (§42), so no operation can be left half done; the kernel closes the IPC socket; and systemd counts an exit by SIGTERM, SIGINT, SIGHUP or SIGPIPE as clean. Stopping does not change firewall state (§4 Stopping, §43). SIGPIPE is ignored by the Rust runtime, and every send uses `MSG_NOSIGNAL` (ADR 0004, D9).
 
 Unexpected signals should not be converted into complex recovery behaviour.
 
@@ -3112,17 +3473,20 @@ External Network
 ┌─────────────────────┐
 │ Network Agent       │
 │                     │
+│ own service, user   │
 │ Rust memory safety  │
 │ CAP = none          │
 │ seccomp             │
 │ resource limits     │
 └──────────┬──────────┘
            │
-           │ untrusted structured IPC
+           │ untrusted structured IPC,
+           │ over a socket systemd owns
            ▼
 ┌─────────────────────┐
 │ Firewall Helper     │
 │                     │
+│ own service, user   │
 │ non-root            │
 │ CAP_NET_ADMIN       │
 │ seccomp             │
@@ -3155,6 +3519,10 @@ CAP_NET_ADMIN
 nftables access outside table inet surma
 arbitrary filesystem access
 the ability to install a ruleset the controller did not sign
+the ability to install a ruleset signed for another host
+the ability to signal, trace or limit the Firewall Helper
+a known means to restart the Firewall Helper
+access to systemd's, D-Bus's or udev's sockets in /run
 ```
 
 Within `table inet surma`, the attacker can:
@@ -3162,10 +3530,12 @@ Within `table inet surma`, the attacker can:
 * withhold updates, leaving the current ruleset in place;
 * enter the local failsafe policy, which the helper then restores against other tools' changes until a successful `SYNC_COMMIT` or `FAILSAFE_LEAVE` (§42); where the table is absent, this creates the failsafe table, cutting a host that had none of Surma's rules down to what the failsafe policy allows, and on a host in AUDIT mode it does the same, because the failsafe's default deny always drops (§19). The failsafe table also stays in the kernel across service restarts, until a `SYNC_COMMIT` of an acceptable ruleset (the reload at startup, or the controller's ruleset, §42 Startup) or, where its conditions hold, a `FAILSAFE_LEAVE`;
 * report false status to the controller, including a false `active_generation` and false refusals. The controller therefore bases no limit on these reports (`docs/controller-recovery-design.md`, moved there on 2026-10-05);
-* while this helper process has committed no ruleset and the table is absent or its marker records generation 0, restore an older ruleset signed for this host (§19, generation rule cases a, b and c): at boot; after a service restart if another tool deleted the table, or damaged its marker, before the reload (an unreadable marker counts as generation 0, §42 Table marker); or after a `FAILSAFE_ENTER` on such a table, whose failsafe marker records generation 0 (§42 Failsafe batch);
-* change `/var/lib/surma/host-id`, which the service user can write, so that after the next restart the helper accepts rulesets signed for a different host.
+* while this helper process has committed no ruleset and the table is absent or its marker records generation 0, restore an older ruleset signed for this host (§19, generation rule cases a, b and c): at boot; after a restart of the helper if another tool deleted the table, or damaged its marker, before the reload (an unreadable marker counts as generation 0, §42 Table marker); or after a `FAILSAFE_ENTER` on such a table, whose failsafe marker records generation 0 (§42 Failsafe batch). Once the helper has committed a ruleset, the attacker can open this window again only by causing a restart of the helper, for which no way is known; a new connection does not count as a new process (§23). After a start of the helper, the attacker can keep the window open by sending no ruleset;
+* connect to the helper again and again, and hold the one connection there is (§16). Each connection has only the rights listed here.
 
-Every ruleset the attacker can install was signed by the controller. The attacker can also use whatever the Network Agent itself can do: outbound connections allowed by `IPAddressAllow=`, and files in `/var/lib/surma`.
+Every ruleset the attacker can install was signed by the controller for this host. The host ID is a root-owned file that the Network Agent can read but not write (§9). While the Network Agent's user could write it, an attacker could make the helper accept rulesets signed for a different host; this is no longer possible. At enrollment, the attacker could send the controller another host ID; the helper then refuses the rulesets signed for it, which equals withholding updates. An attacker that holds an unused enrollment token could enroll under another host's name, and the controller then signs that host's policy for this one. The controller prevents this by checking the connection's source address or, where it cannot, by accepting only a token that names its host (ADR 0005, U7).
+
+The attacker can keep the Network Agent's own watchdog quiet (§4), and can write to the journal through standard error. The attacker can also connect to Unix sockets outside `/run` and to abstract ones, if their owners let any user connect, and use whatever the Network Agent itself can do: outbound connections allowed by `IPAddressAllow=`, and files in `/var/lib/surma`.
 
 ### Compromise of the Firewall Helper
 
@@ -3175,7 +3545,7 @@ The attacker remains constrained by:
 
 ```
 CAP_NET_ADMIN
-seccomp (no new sockets, no execve)
+seccomp (no new sockets except accepted Unix connections, no execve)
 Landlock
 resource limits
 FD restrictions
@@ -3183,6 +3553,16 @@ no-new-privileges
 ```
 
 `CAP_NET_ADMIN` remains a significant privilege. With the socket restrictions, the helper can use it only through its `NETLINK_NETFILTER` sockets, but those still allow changes to any nftables table on the host.
+
+The attacker also has the helper's connection to systemd's notify socket, and can flood it.
+
+### A flood of systemd's notify socket
+
+systemd has one notify socket for all services, and every local program can send to it. In a test, a program doing so without pause stopped systemd from answering for the whole host until the machine was shut down: no service could be started, stopped or restarted (ADR 0005, F1). The weakness is systemd's and existed before the separation into two services. Surma closes it for the Network Agent (§4), which is its process most exposed to the network. It remains for the helper, which needs the socket, and for every program outside Surma. The kernel's rules stay in place during such a flood. A helper whose `WATCHDOG=1` fails for the whole of `WatchdogSec=`, or its `READY=1` for 5 seconds, can be restarted, and the new process then holds no ruleset. In a test with a flood of 50 seconds, the helper's retry every 100 ms (§4 Watchdog) prevented this: without it the helper was restarted at the end of the flood, with it not (ADR 0005, G5). Longer floods have not been tested with it.
+
+### A fault in the host-ID program
+
+`surma-host-id` runs as root, until the host has an ID, and ends before the helper starts (§9). Usually that is at the first boot, before the network is configured. If the token arrives later, the network can be up and the Network Agent, a compromised one included, can be running at the same time. The program reads no file's content, and the Network Agent can write nothing in the directory it uses. The Network Agent can influence only whether the program is started, through the contents of `/var/lib/surma`: by writing a file there it can prevent the creation of an ID, and by emptying the directory it can cause a new one, but only on a host whose `host-id` an administrator has deleted and whose token is still in place. Such an ID fits no ruleset the controller has signed, so the helper refuses them all, as it does without an ID. If the program or its unit were faulty, the fault would act with UID 0, limited by the unit's settings: no capability, one writable directory, no socket, and no signal to other processes.
 
 ### Compromise of the controller
 
@@ -3203,9 +3583,9 @@ The implementation SHOULD proceed in this order:
 1. IPC and ruleset record formats (§17, §19, §20), with test vectors shared with the Go controller, including signatures.
 2. IPC parser and state machine, with fuzz targets.
 3. nftables backend (typed operations to netlink batches), tested in the namespace harness (§25, §44; ADR 0002).
-4. Single-process agent: bootstrap inputs, helper loop, restore, readiness notification (ADR 0004). Its binary runs the Network Agent's code in the helper's process with `CAP_NET_ADMIN`, and SHALL NOT be shipped or run on a production host before step 5 is complete.
-5. `fork()` process separation, capability verification and dropping.
-6. systemd unit (§4), FD hygiene and resource limits.
+4. Single-process agent: bootstrap inputs, helper loop, restore, readiness notification (ADR 0004). Its binary runs the Network Agent's code in the helper's process with `CAP_NET_ADMIN`, and SHALL NOT be shipped or run on a production host. This is the state of `main` until step 5 replaces it.
+5. Separation into two services (ADR 0005, issue #29): the executables `surma-helper` and `surma-agent`, the listening socket, connections that end and begin again, and capability verification. This step ends the shared fate and removes the combined loop. `surma-host-id` and the new place of `host-id` belong to it.
+6. The systemd units, users and groups (§3, §4), file ownership (§9), FD hygiene and resource limits. The code of step 5 can be tested without them, by passing it a socket the test created, but is not separated in production until they are in place.
 7. Landlock for both processes.
 8. seccomp in logging mode; allowlists derived from real workloads (§29).
 9. seccomp enforcement.
@@ -3223,7 +3603,9 @@ Milestone 1a ships only after all of these steps. It ships with seccomp enforcin
 The implementation is considered security-architecture compliant only if all of the following are true.
 
 ```
-[ ] No application process has UID 0.
+[ ] No long-running application process has UID 0. The only program that runs with UID 0 is surma-host-id, once, without capabilities, sockets or write access outside /etc/surma/identity.
+
+[ ] The Network Agent and the Firewall Helper run as different users, and only the Network Agent's user (and root) can connect to the helper's socket.
 
 [ ] Network Agent has zero capabilities.
 
@@ -3253,19 +3635,29 @@ The implementation is considered security-architecture compliant only if all of 
 
 [ ] Systemd sandboxing is tested.
 
-[ ] Death or heartbeat loss of either process exits both, and systemd restarts the unit.
+[ ] Death or heartbeat loss of either process ends only their connection. The other process keeps running, systemd restarts the one that ended, and they connect again.
+
+[ ] The helper keeps its committed ruleset and repairs its table while no Network Agent is connected.
+
+[ ] A stopped helper is not started again by the Network Agent.
 
 [ ] Kernel firewall state survives a service restart and is reconciled by generation.
 
 [ ] After a reboot, the saved ruleset is applied before the network comes up.
 
-[ ] The unit reports ready only once the host's starting state is settled (§4): the table was present at startup with the current schema and table flags 0, the first `SYNC_COMMIT` succeeded, or the agent reported that nothing can be restored.
+[ ] The helper reports ready only once the host's starting state is settled (§4): the table was present at startup with the current schema and table flags 0, the first `SYNC_COMMIT` succeeded, or the agent reported that nothing can be restored. The one accepted exception is that it reports ready at the boot wait limit (30 seconds unless configured) in any case, and then says that the host is unprotected if it is.
+
+[ ] A missing host ID on an enrolled host is reported and never replaced by a new one.
 
 [ ] The helper rejects rulesets with an invalid signature, another host's ID, an older generation, or unknown required features. The one accepted exception for an older generation is the window of §56: nothing committed yet by this helper process, and the table absent or its marker at generation 0.
 
 [ ] If another tool deletes or changes table inet surma and the helper has evidence of it (an event that names the table, or a consistent read; §42), the helper restores it from memory without the controller: the committed ruleset, or the failsafe table while the failsafe is active. While reads stay inconclusive and nothing names the table, it does not restore the table, and it reports `protected` 0 after 10 seconds (§42 Inconclusive reads).
 
-[ ] A hung helper is restarted by the systemd watchdog.
+[ ] A hung helper is restarted by its systemd watchdog. A Network Agent whose loop hangs ends itself, and systemd restarts it.
+
+[ ] The Network Agent cannot reach any of systemd's sockets.
+
+[ ] No program of Surma's leaves a core dump.
 
 [ ] Each process's seccomp policy restricts socket() to its own address families.
 
@@ -3284,7 +3676,9 @@ The implementation is considered security-architecture compliant only if all of 
 
 The fundamental design decision is:
 
-> **The application never needs root. Systemd starts the service under a dedicated non-root account with only `CAP_NET_ADMIN`. The process then forks into two security domains: the Network Agent permanently drops all capabilities, while the Firewall Helper retains only `CAP_NET_ADMIN`. Both processes are subsequently restricted with independent kernel-level sandboxing and resource controls.**
+> **Neither long-running service needs root. Systemd starts two services under separate dedicated non-root accounts: the Network Agent without any capability, and the Firewall Helper with only `CAP_NET_ADMIN`. They share nothing but a socket that systemd creates and protects. Each is restricted with its own kernel-level sandboxing and resource controls, and each lives and restarts on its own.**
+
+The one program that runs as root creates the host ID once and ends (§9). It has root's UID because the file must belong to root, so that the Network Agent cannot change it.
 
 This gives the system a privilege hierarchy of:
 
@@ -3299,8 +3693,8 @@ CAP_NET_ADMIN
 
 root
     ↓
-never required
+only surma-host-id, once; no capabilities
 ```
 
-The resulting architecture minimizes the amount of code that needs meaningful kernel privilege while avoiding the complexity and security risks of a root-based bootstrap.
+The resulting architecture minimizes the amount of code that needs meaningful kernel privilege while avoiding the complexity and security risks of a root-based bootstrap of the services.
 

@@ -8,6 +8,16 @@
   parts of the amendments of 2026-10-04 and 2026-10-05) and
   ARCHITECTURE.md §8.4 step 3, on 2026-10-05 (ADR 0001, Amendment of
   2026-10-05, third round). The move changed no rule.
+- Amended 2026-12-23 for the two services of ADR 0005: the Network Agent
+  now keeps running while the Firewall Helper is missing. New sections "The
+  helper is missing" and "Sends without an outcome"; changes in Outcome
+  attribution, Recompile, Recovery from the alert, Controller state, the
+  defaults, the interface facts and the tests; dated notes at the moved
+  clauses and at assumptions 61, 63, 65 and 67. They are the architect's
+  judgement calls. They follow from the user's decision that the services
+  are independent (ADR 0005, U5), except "Sends without an outcome", which
+  adds a cause for the alert. The user's decisions D1 and D3 are unchanged:
+  outcomes are attributed without any new proto field.
 
 ## Why this is a separate document
 
@@ -48,9 +58,16 @@ approval; it has not been made.
 - The Network Agent reports that value to the controller unchanged, and
   the controller SHALL send its desired ruleset whenever the reported
   active generation is lower than its desired generation (§42 Startup,
-  Resend).
+  Resend), within the limits of this note.
 - `AgentError.code` in `proto/surma/agent/v1/agent.proto` is a string;
-  no proto change is made for this procedure.
+  no proto change is made for outcome attribution.
+- `AgentStatus.helper_state` says whether the Network Agent is connected to
+  the helper (added 2026-12-23). What the status says about the helper is
+  current only while it is `HELPER_STATE_CONNECTED`. In every other state,
+  the unset one included, the values are the last known ones and
+  `host_protected` is false. The controller uses the field to show the host's
+  state and to send nothing while the helper is missing, never to attribute
+  an outcome.
 - The Network Agent can report false status, including a false
   `active_generation` and false refusals; the controller bases no limit
   on these reports (§56).
@@ -89,6 +106,8 @@ settings.
 - Recompile window: 24 hours (assumption 58, within D1).
 - Outcome timeout: 5 minutes (assumption 63).
 - Resend interval: 60 seconds (assumption 64).
+- Sends without an outcome before the alert: 3 (Sends without an outcome,
+  added 2026-12-23).
 
 ## Procedure (moved from spec §42 Startup)
 
@@ -116,7 +135,28 @@ ruleset.ipc_error         the helper answered any other non-OK status
                           during the SYNC_* sequence
 ```
 
-The codes are strings in `AgentError.code` (`proto/surma/agent/v1/agent.proto`), and no other code is an outcome. A channel failure during the sequence ends both processes (§41, §43), so the stream ends instead. The controller recognizes the outcome only positively, from an `AgentStatus` received on the same stream after the send. If `active_generation` equals the snapshot's generation, the snapshot was committed. If the status carries an outcome code that was not in the last `AgentStatus` received before the send (compared by code, time and message), the snapshot was refused with that code. Any other `AgentStatus` is not an outcome. That covers a status already in flight when the snapshot was sent, and the refusal of the startup reload, which happens before the Network Agent connects and is therefore already in the stream's first `AgentStatus`, before the controller sends anything. If the stream ends, or the outcome timeout passes, before an outcome arrives, the outcome is unattributed. The controller then counts it as nothing: it does not recompile and raises no alert, and it resends the same snapshot after the next connection, within the resend limits above.
+The codes are strings in `AgentError.code` (`proto/surma/agent/v1/agent.proto`), and no other code is an outcome. If the connection to the helper ends during the sequence, there is no outcome code: the Network Agent closes the stream (The helper is missing, below). The controller recognizes the outcome only positively, from an `AgentStatus` received on the same stream after the send. If `active_generation` equals the snapshot's generation, the snapshot was committed. If the status carries an outcome code that was not in the last `AgentStatus` received before the send (compared by code, time and message), the snapshot was refused with that code. Any other `AgentStatus` is not an outcome. That covers a status already in flight when the snapshot was sent, and the refusal of a reload or restore. The Network Agent may be connected to the controller while it reloads, but it reports `HELPER_STATE_CONNECTED` only afterwards, and the controller sends nothing before that. The refusal is therefore in a status the controller has received before the send. If the stream ends, or the outcome timeout passes, before an outcome arrives, the outcome is unattributed. When the timeout passes, the controller SHALL close the stream. The Network Agent then opens a new one, so that the snapshot can be sent again; on the old stream it could not be, because of the limit of one send per stream for each active generation. The controller does not take an unattributed outcome for a refusal: it does not recompile, and it resends the same snapshot after the next connection, within the resend limits above and at most as often as "Sends without an outcome" allows.
+
+### The helper is missing
+
+Added 2026-12-23 (ADR 0005). The Network Agent and the helper are separate services. When the helper stops, restarts or hangs, or the connection between the two ends for another reason, the Network Agent keeps running. To the controller it behaves as if it had restarted, so that the rules for streams above and below apply without a change:
+
+* **When a connection to the helper ends that it has reported as `HELPER_STATE_CONNECTED`, the Network Agent SHALL close its stream and open a new one,** with its usual backoff (ARCHITECTURE.md §8.4), whether or not the helper is back. A snapshot outstanding on the old stream is thereby unattributed. The new stream's first `AgentStatus` says that the helper is not connected, or, if it is back and settled, what it holds.
+* The Network Agent sends an `AgentStatus` at once whenever `helper_state` changes on an open stream. It reports `HELPER_STATE_CONNECTED` only after the helper has answered `GET_STATUS` and the restore, the reload or the pending ruleset of §42 has been settled. A refusal of one of these is thus in that status, or in an earlier one.
+* The controller sends a `PolicySnapshot` only if the last `AgentStatus` on the stream reports `HELPER_STATE_CONNECTED`. Then the usual rules decide: if `active_generation` is the desired generation, the snapshot was committed and nothing is sent; if it is lower, the controller sends its desired ruleset, within the resend limits. It shows the protection of a host in any other state as unknown, not as protected.
+* A `PolicySnapshot` that arrives while the helper is not connected is not queued and not reported as an outcome. The Network Agent closes the stream.
+* A helper that stays missing raises no alert of this procedure. The controller SHALL show it on the host, with the time since which it has been missing.
+
+### Sends without an outcome
+
+Added 2026-12-23. A ruleset that makes the helper fail never has an outcome. Without a limit, the controller would send it again and again, and each time the host would lose its helper for some seconds, unnoticed by any operator.
+
+* The controller counts, for each host, how many sends in a row of one snapshot have ended unattributed, for whatever reason: the stream ended, or the outcome timeout passed. It does not try to find out whether the helper was lost, because only the Network Agent could tell it, and that could be false. It does not count a send that ended because the controller itself stopped or restarted.
+* The count starts again from zero when that snapshot has an outcome, or when an `AgentStatus` shows its generation as active, for example after a commit whose report was lost.
+* When the count reaches the limit, a controller setting whose default is 3, the controller stops sending that snapshot to that host and raises the "needs attention" alert, or adds to the open one, with this cause. A lost connection to the controller right after a send is rare, because a commit takes less than a second; three in a row are not chance.
+* A snapshot of a greater generation, compiled because the policy or the inventory changed, is sent as usual and has a count of its own. This is not the recompile below, which an unattributed outcome never causes.
+* When an operator closes the alert, the count starts again from zero, and the controller may send the snapshot again.
+* The host meanwhile keeps the ruleset it has. If it has none, for example after a reboot at which its saved ruleset could not be restored, it stays without one until an operator acts or a newer ruleset arrives, and the alert SHALL say so. This limits a rule that had no such limit before; the user confirmed it (ADR 0005, U12).
 
 ### Streams
 
@@ -126,7 +166,7 @@ Streams. A host has at most one stream. When a host opens a new stream, the cont
 
 Recompile. On an attributed `ruleset.bad_generation` refusal of a snapshot that is not itself a recompile, the controller compiles the same policy again under a new, greater generation (ARCHITECTURE.md §16.5) and sends it. It makes at most one such recompile per host per recompile window, a controller setting whose default is 24 hours. The window is anchored at the time of the last recompile, and nothing else resets it, closing an alert included. The controller keeps this bound from its own record of the recompiles it has made, never from anything the Network Agent reports: a compromised Network Agent can report any active generation and any refusal, true or false (§56).
 
-The controller raises a "needs attention" alert on the host, visible to operators, in two cases. The first is an attributed refusal of a recompiled snapshot, with any outcome code, whenever it arrives: the window limits recompiles, not this check. The second is an attributed `ruleset.bad_generation` refusal that would call for a recompile within the window. While the alert is open, the controller makes no recompile for that host. Further attributed refusals are absorbed into the open alert: they increment one counter on it and raise no new event or audit record. Only an operator closes the alert, after the recovery below, and the alert is the terminal state of this procedure. The guarantee is therefore this: per host, at most one recompile per window, and every attributed refusal of a recompile ends in the alert. A Network Agent that never reports the outcome of a recompiled snapshot leaves every send of it unattributed. It raises no alert, but it gets no further recompile either, because a recompile needs an attributed refusal of a snapshot that is not a recompile. The controller sees such a host only as one that does not reach its desired generation.
+The controller raises a "needs attention" alert on the host, visible to operators, in two cases (and in a third since 2026-12-23: Sends without an outcome, above). The first is an attributed refusal of a recompiled snapshot, with any outcome code, whenever it arrives: the window limits recompiles, not this check. The second is an attributed `ruleset.bad_generation` refusal that would call for a recompile within the window. While the alert is open, the controller makes no recompile for that host. Further attributed refusals are absorbed into the open alert: they increment one counter on it and raise no new event or audit record. Only an operator closes the alert, after the recovery below, and the alert is the terminal state of this procedure. The guarantee is therefore this: per host, at most one recompile per window, and every attributed refusal of a recompile ends in the alert. A Network Agent that never reports the outcome of a recompiled snapshot leaves every send of it unattributed. It gets no further recompile, because a recompile needs an attributed refusal of a snapshot that is not a recompile, and after three such sends the alert is raised (Sends without an outcome, above). An agent that receives no snapshot, for example because it reports the helper as missing, raises no alert; the controller sees it only as a host that does not reach its desired generation.
 
 A recompile is not a new rollback point: the controller records it against the stored ruleset it repeats, which keeps its place among the last N rulesets kept per host for rollback (ARCHITECTURE.md §16.5) and gains the new generation, so recompiles never displace earlier policies from the rollback history.
 
@@ -134,16 +174,21 @@ A recompile is not a new rollback point: the controller records it against the s
 
 Recovery from the alert. The operator finds the cause from the host's reported `table_state` and drift and from the controller's own generation history, and then:
 
-* if another tool wrote the marker, with a generation the controller's ruleset does not exceed or a digest that does not match: stop the unit on the host, delete `table inet surma`, and start the unit again (§4 Stopping; §42 Changes by other tools). The table is then absent, so the saved ruleset is restored under case a, or the controller's next resend passes case a;
-* if the controller's generations went backwards, for example after it was restored from an older backup: advance the controller's generation counter above the highest generation it has ever issued and any host has reported, so that the next ruleset passes case c. Re-enrolling the host does not help. Re-enrolment resets the generation the controller records for the host, but the marker in the kernel is unchanged.
+* if another tool wrote the marker, with a generation the controller's ruleset does not exceed or a digest that does not match: stop `surma.target` on the host, delete `table inet surma`, and start the target again (§4 Stopping; §42 Changes by other tools). The table is then absent, so the saved ruleset is restored under case a, or the controller's next resend passes case a;
+* if the controller's generations went backwards, for example after it was restored from an older backup: advance the controller's generation counter above the highest generation it has ever issued and any host has reported, so that the next ruleset passes case c. Re-enrolling the host does not help. Re-enrolment resets the generation the controller records for the host, but the marker in the kernel is unchanged;
+* if the ruleset was sent without an outcome (added 2026-12-23): look in the host's journal for the reason why the helper or the connection ended, and correct the policy or the software. Changing the policy gives a greater generation, which is sent at once.
 
 The operator then closes the alert. Closing it does not reset the recompile window, so it cannot give an attacker another recompile within the window.
 
 ### Controller state
 
-Controller state. The controller persists these records, so that they survive its restart: the per-host recompile record (the time and generation of the last recompile, and which snapshot is a recompile), the open alert with its counter, and the outstanding snapshot (its generation and send time). A controller restart therefore re-arms no recompile and loses no alert. A snapshot that was outstanding when the controller restarted is unattributed, because its stream has ended, and it stays marked as a recompile if it was one.
+Controller state. The controller persists these records, so that they survive its restart: the per-host recompile record (the time and generation of the last recompile, and which snapshot is a recompile), the open alert with its counter and causes, the outstanding snapshot (its generation and send time), and the count of its sends without an outcome. A controller restart therefore re-arms no recompile and loses no alert. A snapshot that was outstanding when the controller restarted is unattributed, because its stream has ended, and it stays marked as a recompile if it was one.
 
 ### Moved clauses from other spec sections
+
+These are quoted as they were moved on 2026-10-05. Since 2026-12-23, an
+agent that withholds outcomes does raise the alert, after three sends (Sends
+without an outcome, above).
 
 - From §42 Failsafe batch, the paragraph on leaving the failsafe after a
   service restart, after "the controller's ruleset ends the failsafe
@@ -194,7 +239,13 @@ delayed report: the refusal of a recompiled ruleset reported after the
     window has passed → the alert is still raised, and no second
     recompile is made
 outcome timeout: no outcome within the timeout → unattributed, no
-    recompile, no alert; the ruleset is resent after the next connection
+    recompile; the controller closes the stream, and the ruleset is resent
+    after the next connection
+sends without an outcome (added 2026-12-23): three in a row of one snapshot,
+    by a lost helper, a lost stream or the timeout → no fourth send, alert;
+    its generation reported as active in between → the count starts again;
+    a controller restart → the count is kept and not increased; a greater
+    generation → sent; alert closed → sent again
 resend limits: an agent that reconnects as fast as it can, or keeps
     reporting a lower generation → at most one resend per stream per
     reported generation, and none more often than the resend interval
@@ -219,6 +270,17 @@ outcome codes: the agent's own header check refuses a ruleset, the
     outstanding
 second stream from the same host → the controller closes the first; a
     ruleset outstanding on it is unattributed
+helper missing (added 2026-12-23): helper_state not CONNECTED, or unset →
+    no ruleset sent, protection shown as unknown; helper lost after a send →
+    the agent closes the stream and opens a new one; unattributed, no
+    recompile; helper back with the desired generation → nothing sent; back
+    with a lower one → sent again, not before the resend interval has
+    passed; helper_state changing without pause on one stream → no second
+    send on it for the same active generation
+reload refused while the stream is open → in an AgentStatus before the
+    first that reports CONNECTED, or in it; not taken as an outcome
+ruleset arrives while the helper is missing → the agent does not apply or
+    keep it, and closes the stream
 ```
 
 The end-to-end entry "service restart while the failsafe is active,
@@ -265,7 +327,8 @@ The resend bullet of assumption 58 stays in ADR 0001. These parts moved:
   generation of a policy the controller signed per window. An
   attributed refusal of that recompile raises the alert. An agent
   that withholds outcomes raises no alert, but gets no further
-  recompile either (assumption 63).
+  recompile either (assumption 63). (Note of 2026-12-23: it now does
+  raise the alert, after three sends.)
 - **Architect's judgement calls within D1:**
   - the default window of 24 hours, a controller setting. It is long
     enough that a host repeatedly refusing new generations reaches the
@@ -314,6 +377,15 @@ The resend bullet of assumption 58 stays in ADR 0001. These parts moved:
     - A dishonest agent can mis-attribute anything it likes, which is why
       the bound of assumption 58 does not depend on attribution.
 
+    *Note of 2026-12-23:* D3 stands as decided: attribution uses no new
+    proto field. `AgentStatus.helper_state` was added for another purpose, to
+    show that the helper is missing and to send it nothing meanwhile
+    (ADR 0005). The Network Agent closes its stream when it loses the helper,
+    so "if the stream ends first" covers that case. The startup reload no
+    longer always happens before the agent connects to the controller; its
+    refusal is still in a status received before any send ("The helper is
+    missing").
+
 ### Assumptions 63-67
 
 Assumptions 63-67 were added by the second round of 2026-10-05. They
@@ -342,6 +414,10 @@ only restates D1 or D3.
       outcomes raises no alert, but it gets no further recompile.
     - That the alert is the terminal state, and that the bound does not
       depend on agent reports, only restates D1 and D3.
+    - *Note of 2026-12-23:* after the outcome timeout the controller now
+      closes the stream, because the snapshot could otherwise not be sent
+      again. An agent that withholds outcomes now does raise the alert,
+      after three sends ("Sends without an outcome").
 64. **Resend limits, and an open alert absorbs refusals** (finding G2).
     - The controller resends a given snapshot to a host at most once per
       stream for each active generation the host reports, and at most
@@ -363,6 +439,10 @@ only restates D1 or D3.
     A channel failure mid-sequence ends both processes, so the stream
     ends and the outcome is unattributed. Reusing the rejection names adds
     no vocabulary; only the two codes for non-REJECTED outcomes are new.
+
+    *Note of 2026-12-23:* a channel failure no longer ends both processes
+    (ADR 0005). The Network Agent closes the stream itself instead, so the
+    outcome is unattributed as before ("The helper is missing").
 66. **A host has one stream; a new stream from the host replaces the
     old one** (finding G3).
     - The controller closes the older stream, and a snapshot outstanding
@@ -378,7 +458,8 @@ only restates D1 or D3.
 67. **Recovery steps, window anchoring and persistence** (finding G4).
     - **Recovery for a foreign marker:** stop the unit, delete
       `table inet surma` and start the unit; case a then admits the saved
-      or the controller's ruleset.
+      or the controller's ruleset. (Note of 2026-12-23: the unit is now
+      `surma.target`, which stops and starts both services, ADR 0005.)
     - **Recovery when the controller's generations went backwards:**
       advance the controller's generation counter above the highest
       generation it has issued and any host has reported. Re-enrolment

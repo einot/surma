@@ -38,8 +38,14 @@ type EnrollRequest struct {
 	KernelVersion     string   `protobuf:"bytes,7,opt,name=kernel_version,json=kernelVersion,proto3" json:"kernel_version,omitempty"`
 	NftablesVersion   string   `protobuf:"bytes,8,opt,name=nftables_version,json=nftablesVersion,proto3" json:"nftables_version,omitempty"`
 	AgentVersion      string   `protobuf:"bytes,9,opt,name=agent_version,json=agentVersion,proto3" json:"agent_version,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// The host ID of this installation, 16 bytes, not all zero. It is created on
+	// the host (spec §9 Host ID), and the Firewall Helper accepts only rulesets
+	// signed for it. The controller refuses a request without a valid host ID,
+	// or with one that another host has or has had, and otherwise binds it to
+	// the inventory record of the host that the token is for (ADR 0005, D8).
+	HostId        []byte `protobuf:"bytes,10,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EnrollRequest) Reset() {
@@ -135,9 +141,18 @@ func (x *EnrollRequest) GetAgentVersion() string {
 	return ""
 }
 
+func (x *EnrollRequest) GetHostId() []byte {
+	if x != nil {
+		return x.HostId
+	}
+	return nil
+}
+
 type EnrollResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Host UUID, 16 bytes. Also the certificate's CN and URI SAN.
+	// The host ID from the request, unchanged, 16 bytes. Also the certificate's
+	// CN and URI SAN. The controller never chooses it. The agent rejects the
+	// response if this or the certificate carries another ID than it sent.
 	HostId []byte `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	// Client certificate, DER.
 	Certificate []byte `protobuf:"bytes,2,opt,name=certificate,proto3" json:"certificate,omitempty"`
@@ -203,7 +218,7 @@ var File_surma_agent_v1_enrollment_proto protoreflect.FileDescriptor
 
 const file_surma_agent_v1_enrollment_proto_rawDesc = "" +
 	"\n" +
-	"\x1fsurma/agent/v1/enrollment.proto\x12\x0esurma.agent.v1\"\xb9\x02\n" +
+	"\x1fsurma/agent/v1/enrollment.proto\x12\x0esurma.agent.v1\"\xd2\x02\n" +
 	"\rEnrollRequest\x12'\n" +
 	"\x0fbootstrap_token\x18\x01 \x01(\tR\x0ebootstrapToken\x12\x10\n" +
 	"\x03csr\x18\x02 \x01(\fR\x03csr\x12\x1a\n" +
@@ -213,7 +228,9 @@ const file_surma_agent_v1_enrollment_proto_rawDesc = "" +
 	"\aos_info\x18\x06 \x01(\tR\x06osInfo\x12%\n" +
 	"\x0ekernel_version\x18\a \x01(\tR\rkernelVersion\x12)\n" +
 	"\x10nftables_version\x18\b \x01(\tR\x0fnftablesVersion\x12#\n" +
-	"\ragent_version\x18\t \x01(\tR\fagentVersion\"f\n" +
+	"\ragent_version\x18\t \x01(\tR\fagentVersion\x12\x17\n" +
+	"\ahost_id\x18\n" +
+	" \x01(\fR\x06hostId\"f\n" +
 	"\x0eEnrollResponse\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\fR\x06hostId\x12 \n" +
 	"\vcertificate\x18\x02 \x01(\fR\vcertificate\x12\x19\n" +

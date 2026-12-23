@@ -11,6 +11,14 @@
   (A45-A47).
 - Amended 2026-12-23: D15 *Fuzzing*, A29 and U5 point to the design of the
   two fuzz targets in ADR 0003, D4. No decision changes.
+- **Partly superseded on 2026-12-23 by ADR 0005** (two services). The text
+  below is unchanged, except for a note in D14, and describes the code on
+  `main` until issue #29 is implemented. ADR 0005, "What this ADR supersedes", has the exact list. In
+  short: D2, D3 and D14 (one program, the start order, the fork split), D6
+  (the combined loop), the exits of D5, D7 and D9 for a lost connection,
+  the notices of D8 (only the helper sends them), some log lines of D10, and in D4 the name
+  `agent.conf` and the place and owner of `host-id`. The grammars and file
+  checks of D4, the order of work in D5, D11-D13, D15 and U3-U7 stay.
 - Date: 2026-12-22
 - Issues: einot/surma#28, #17, #26
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
@@ -889,6 +897,9 @@ Open for #29, not decided here (A35):
   `CAP_NET_ADMIN` across `execve` until it drops it.
 
 Each path is a user decision for #29.
+
+*Note of 2026-12-23:* the user decided on two services with separate users
+instead (ADR 0005, U1). There is no `fork()` and no re-exec.
 
 ### D15. Testing tiers and fuzzing
 

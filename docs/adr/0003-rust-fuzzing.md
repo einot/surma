@@ -2,6 +2,17 @@
 
 - Status: Proposed
 - Date: 2026-12-16
+- Affected by ADR 0005 (two services), noted on 2026-12-23. The text below
+  is unchanged and describes the targets as they are. With issue #29:
+  - the IPC target also ends and restarts the connection between messages,
+    and checks that the committed ruleset stays and nothing of the session
+    does;
+  - `host-id` is created by root and read by the helper from
+    `/etc/surma/identity/`, so no unprivileged user can write it any more.
+    The `agent_inputs` target stays, and stays required before the first
+    release;
+  - `agent.conf` is called `surma.conf` (ADR 0005, U9). Its grammar does not
+    change; the parser interprets one key more, `[timers] boot_wait_limit`.
 - Scope: Milestone 1a; the fuzz targets that
   `docs/linux-agent-security-spec.md` §57 step 2 and §44 "Test harness"
   call for, and that ADR 0001 (Consequences) deferred until a pinned

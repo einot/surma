@@ -20,7 +20,22 @@
   `docs/controller-recovery-design.md` (Amendment of 2026-10-05, third
   round, below); the design is closed for this pull request (Open items
   for Milestone 1b, below); 2026-12-17, adding `max_icmp_types` to
-  `Status` for issue einot/surma#106 (Amendment of 2026-12-17, below)
+  `Status` for issue einot/surma#106 (Amendment of 2026-12-17, below);
+  2026-12-23, notes for the two services of ADR 0005 (next item)
+- **Partly superseded on 2026-12-23 by ADR 0005** (two services). The text
+  below is unchanged apart from notes with that date. The wire format, the
+  generation rule and all codes stay. What differs once ADR 0005 is
+  implemented (issue #29):
+  - HELLO is sent once per connection, not once per process, and request
+    IDs start again with each connection (decision 5; assumption 18);
+  - a failed channel, a missed heartbeat or a bad response ends the
+    connection, not the process (decision 1; assumptions 28-30 and 40);
+    the helper keeps its committed ruleset;
+  - the helper's timer starts when it accepts a connection, not when it
+    enters its loop (assumption 40);
+  - the two sides are separate programs, so their versions can differ, and
+    from the first release on every change to the IPC format raises
+    `PROTOCOL_VERSION` (assumptions 14 and 71).
 - Scope: Milestone 1a, implementation step 2 of
   `docs/linux-agent-security-spec.md` §57 ("IPC parser and state machine,
   with fuzz targets")
@@ -86,6 +101,7 @@ The spec sections above now define the wire format completely. In summary:
    before HELLO and the stored one after; constant-time comparison;
    HELLO once per process. Request IDs strictly increase, with gaps
    allowed, no wraparound, and consumption at the request-ID check.
+   (2026-12-23: once per connection, ADR 0005 D5.)
 6. **State machine (§23).** NO_SESSION, IDLE, STAGING; no terminal state;
    an explicit state-check table and transition table; any non-OK response
    in STAGING discards the staged ruleset; record order is enforced by the
@@ -461,6 +477,9 @@ judgement call open to challenge.
 14. **Flags are all must-understand, and there is no negotiation.** This
     rests on the observation that both processes are one executable
     (§8, §51), so a version or flag skew can only come from a bug.
+    (2026-12-23: they are now two programs. Flags stay must-understand and
+    there is still no negotiation; ADR 0005, D5 has the rule for a version
+    mismatch.)
 15. **Request IDs: strictly increasing with gaps allowed, starting above
     0, no wraparound.** Consecutive IDs were rejected: they would add a
     way for the two sides to fall out of step without a security benefit,
@@ -530,7 +549,8 @@ judgement call open to challenge.
     `HEARTBEAT_INTERVAL` and `HEARTBEAT_TIMEOUT` are not decided here; they
     remain examples in §41 until measured.
 30. **No terminal state.** Request-ID exhaustion behaves like one (every
-    request is rejected), and shared fate ends the process.
+    request is rejected), and shared fate ends the process. (2026-12-23:
+    the end of the connection now resets it, ADR 0005 D5.)
 31. **The crate's API shape**: a `Backend` trait called from within
     `handle`, rather than `handle` returning an action for the caller to
     perform and a second call to report the result. The trait keeps a
@@ -985,6 +1005,8 @@ type limit in `Status`).
       "before the first release"). A disagreement, however it arose,
       still fails closed: the Network Agent accepts an `OK` body only of
       exactly the §19 size (§17 Response checks).
+      (2026-12-23: "one executable" no longer holds, ADR 0005. The version
+      stays 1 because nothing has been released.)
     - The helper schema (`HELPER_SCHEMA` in `surma-nft`) identifies the
       fixed parts of the kernel table (§42 Table marker), none of which
       change.

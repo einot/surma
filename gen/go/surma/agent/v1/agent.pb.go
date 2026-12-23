@@ -123,6 +123,65 @@ func (EnforcementMode) EnumDescriptor() ([]byte, []int) {
 	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{1}
 }
 
+// Whether the Network Agent has a working connection to the Firewall Helper.
+// The two are separate services, and each can run without the other (spec §41).
+type HelperState int32
+
+const (
+	// Not reported. The controller treats it as HELPER_STATE_NOT_CONNECTED.
+	HelperState_HELPER_STATE_UNSPECIFIED HelperState = 0
+	// Connected, and the exchange that opens the connection has ended: GET_STATUS
+	// and, where needed, the restore or reload (spec §42 Startup).
+	HelperState_HELPER_STATE_CONNECTED HelperState = 1
+	// Not connected. The kernel may still hold Surma's rules.
+	HelperState_HELPER_STATE_NOT_CONNECTED HelperState = 2
+	// Not usable: the helper speaks another version of the IPC protocol.
+	HelperState_HELPER_STATE_VERSION_MISMATCH HelperState = 3
+)
+
+// Enum value maps for HelperState.
+var (
+	HelperState_name = map[int32]string{
+		0: "HELPER_STATE_UNSPECIFIED",
+		1: "HELPER_STATE_CONNECTED",
+		2: "HELPER_STATE_NOT_CONNECTED",
+		3: "HELPER_STATE_VERSION_MISMATCH",
+	}
+	HelperState_value = map[string]int32{
+		"HELPER_STATE_UNSPECIFIED":      0,
+		"HELPER_STATE_CONNECTED":        1,
+		"HELPER_STATE_NOT_CONNECTED":    2,
+		"HELPER_STATE_VERSION_MISMATCH": 3,
+	}
+)
+
+func (x HelperState) Enum() *HelperState {
+	p := new(HelperState)
+	*p = x
+	return p
+}
+
+func (x HelperState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HelperState) Descriptor() protoreflect.EnumDescriptor {
+	return file_surma_agent_v1_agent_proto_enumTypes[2].Descriptor()
+}
+
+func (HelperState) Type() protoreflect.EnumType {
+	return &file_surma_agent_v1_agent_proto_enumTypes[2]
+}
+
+func (x HelperState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HelperState.Descriptor instead.
+func (HelperState) EnumDescriptor() ([]byte, []int) {
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{2}
+}
+
 // Agent to controller.
 type ConnectRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -421,6 +480,13 @@ func (x *PolicySnapshot) GetCompiledAtUnixMillis() int64 {
 	return 0
 }
 
+// What the helper reports (fields 1 to 11) is current only while helper_state
+// is HELPER_STATE_CONNECTED. In every other state, host_protected is false and
+// the other fields hold the last known values, or are unset if there are none.
+// The controller then shows the host's protection as unknown and sends no
+// PolicySnapshot. When the agent loses a connection it has reported as
+// HELPER_STATE_CONNECTED, it closes the stream and opens a new one
+// (docs/controller-recovery-design.md, The helper is missing).
 type AgentStatus struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	ActiveGeneration uint64                 `protobuf:"varint,1,opt,name=active_generation,json=activeGeneration,proto3" json:"active_generation,omitempty"`
@@ -451,6 +517,7 @@ type AgentStatus struct {
 	NftablesVersion string          `protobuf:"bytes,15,opt,name=nftables_version,json=nftablesVersion,proto3" json:"nftables_version,omitempty"`
 	KernelVersion   string          `protobuf:"bytes,16,opt,name=kernel_version,json=kernelVersion,proto3" json:"kernel_version,omitempty"`
 	UptimeSeconds   uint64          `protobuf:"varint,17,opt,name=uptime_seconds,json=uptimeSeconds,proto3" json:"uptime_seconds,omitempty"`
+	HelperState     HelperState     `protobuf:"varint,18,opt,name=helper_state,json=helperState,proto3,enum=surma.agent.v1.HelperState" json:"helper_state,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -602,6 +669,13 @@ func (x *AgentStatus) GetUptimeSeconds() uint64 {
 		return x.UptimeSeconds
 	}
 	return 0
+}
+
+func (x *AgentStatus) GetHelperState() HelperState {
+	if x != nil {
+		return x.HelperState
+	}
+	return HelperState_HELPER_STATE_UNSPECIFIED
 }
 
 type Drift struct {
@@ -845,7 +919,9 @@ func (x *ConntrackUsage) GetMaxEntries() uint64 {
 type Heartbeat struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	SentAtUnixMillis int64                  `protobuf:"varint,1,opt,name=sent_at_unix_millis,json=sentAtUnixMillis,proto3" json:"sent_at_unix_millis,omitempty"`
-	ActiveGeneration uint64                 `protobuf:"varint,2,opt,name=active_generation,json=activeGeneration,proto3" json:"active_generation,omitempty"`
+	// The last known value, as in AgentStatus. The controller decides whether to
+	// send a ruleset from an AgentStatus only, never from this field.
+	ActiveGeneration uint64 `protobuf:"varint,2,opt,name=active_generation,json=activeGeneration,proto3" json:"active_generation,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -942,9 +1018,10 @@ func (x *Ping) GetNonce() uint64 {
 }
 
 type Pong struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	Nonce            uint64                 `protobuf:"varint,1,opt,name=nonce,proto3" json:"nonce,omitempty"`
-	ActiveGeneration uint64                 `protobuf:"varint,2,opt,name=active_generation,json=activeGeneration,proto3" json:"active_generation,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Nonce uint64                 `protobuf:"varint,1,opt,name=nonce,proto3" json:"nonce,omitempty"`
+	// The last known value, as in Heartbeat.
+	ActiveGeneration uint64 `protobuf:"varint,2,opt,name=active_generation,json=activeGeneration,proto3" json:"active_generation,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -1110,7 +1187,7 @@ const file_surma_agent_v1_agent_proto_rawDesc = "" +
 	"\x0ePolicySnapshot\x12\x18\n" +
 	"\aruleset\x18\x01 \x01(\fR\aruleset\x12\x1c\n" +
 	"\tsignature\x18\x02 \x01(\fR\tsignature\x125\n" +
-	"\x17compiled_at_unix_millis\x18\x03 \x01(\x03R\x14compiledAtUnixMillis\"\xab\x06\n" +
+	"\x17compiled_at_unix_millis\x18\x03 \x01(\x03R\x14compiledAtUnixMillis\"\xeb\x06\n" +
 	"\vAgentStatus\x12+\n" +
 	"\x11active_generation\x18\x01 \x01(\x04R\x10activeGeneration\x12;\n" +
 	"\vtable_state\x18\x02 \x01(\x0e2\x1a.surma.agent.v1.TableStateR\n" +
@@ -1130,7 +1207,8 @@ const file_surma_agent_v1_agent_proto_rawDesc = "" +
 	"\ragent_version\x18\x0e \x01(\tR\fagentVersion\x12)\n" +
 	"\x10nftables_version\x18\x0f \x01(\tR\x0fnftablesVersion\x12%\n" +
 	"\x0ekernel_version\x18\x10 \x01(\tR\rkernelVersion\x12%\n" +
-	"\x0euptime_seconds\x18\x11 \x01(\x04R\ruptimeSeconds\"=\n" +
+	"\x0euptime_seconds\x18\x11 \x01(\x04R\ruptimeSeconds\x12>\n" +
+	"\fhelper_state\x18\x12 \x01(\x0e2\x1b.surma.agent.v1.HelperStateR\vhelperState\"=\n" +
 	"\x05Drift\x12\x1a\n" +
 	"\bdetected\x18\x01 \x01(\bR\bdetected\x12\x18\n" +
 	"\asummary\x18\x02 \x01(\tR\asummary\"\x90\x01\n" +
@@ -1170,7 +1248,12 @@ const file_surma_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fEnforcementMode\x12 \n" +
 	"\x1cENFORCEMENT_MODE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18ENFORCEMENT_MODE_ENFORCE\x10\x01\x12\x1a\n" +
-	"\x16ENFORCEMENT_MODE_AUDIT\x10\x022^\n" +
+	"\x16ENFORCEMENT_MODE_AUDIT\x10\x02*\x8a\x01\n" +
+	"\vHelperState\x12\x1c\n" +
+	"\x18HELPER_STATE_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16HELPER_STATE_CONNECTED\x10\x01\x12\x1e\n" +
+	"\x1aHELPER_STATE_NOT_CONNECTED\x10\x02\x12!\n" +
+	"\x1dHELPER_STATE_VERSION_MISMATCH\x10\x032^\n" +
 	"\fAgentService\x12N\n" +
 	"\aConnect\x12\x1e.surma.agent.v1.ConnectRequest\x1a\x1f.surma.agent.v1.ConnectResponse(\x010\x01B6Z4github.com/einot/surma/gen/go/surma/agent/v1;agentv1b\x06proto3"
 
@@ -1186,47 +1269,49 @@ func file_surma_agent_v1_agent_proto_rawDescGZIP() []byte {
 	return file_surma_agent_v1_agent_proto_rawDescData
 }
 
-var file_surma_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_surma_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
 var file_surma_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_surma_agent_v1_agent_proto_goTypes = []any{
 	(TableState)(0),             // 0: surma.agent.v1.TableState
 	(EnforcementMode)(0),        // 1: surma.agent.v1.EnforcementMode
-	(*ConnectRequest)(nil),      // 2: surma.agent.v1.ConnectRequest
-	(*ConnectResponse)(nil),     // 3: surma.agent.v1.ConnectResponse
-	(*PolicySnapshot)(nil),      // 4: surma.agent.v1.PolicySnapshot
-	(*AgentStatus)(nil),         // 5: surma.agent.v1.AgentStatus
-	(*Drift)(nil),               // 6: surma.agent.v1.Drift
-	(*Limits)(nil),              // 7: surma.agent.v1.Limits
-	(*AgentError)(nil),          // 8: surma.agent.v1.AgentError
-	(*ConntrackUsage)(nil),      // 9: surma.agent.v1.ConntrackUsage
-	(*Heartbeat)(nil),           // 10: surma.agent.v1.Heartbeat
-	(*Ping)(nil),                // 11: surma.agent.v1.Ping
-	(*Pong)(nil),                // 12: surma.agent.v1.Pong
-	(*CertRenewalRequest)(nil),  // 13: surma.agent.v1.CertRenewalRequest
-	(*CertRenewalResponse)(nil), // 14: surma.agent.v1.CertRenewalResponse
+	(HelperState)(0),            // 2: surma.agent.v1.HelperState
+	(*ConnectRequest)(nil),      // 3: surma.agent.v1.ConnectRequest
+	(*ConnectResponse)(nil),     // 4: surma.agent.v1.ConnectResponse
+	(*PolicySnapshot)(nil),      // 5: surma.agent.v1.PolicySnapshot
+	(*AgentStatus)(nil),         // 6: surma.agent.v1.AgentStatus
+	(*Drift)(nil),               // 7: surma.agent.v1.Drift
+	(*Limits)(nil),              // 8: surma.agent.v1.Limits
+	(*AgentError)(nil),          // 9: surma.agent.v1.AgentError
+	(*ConntrackUsage)(nil),      // 10: surma.agent.v1.ConntrackUsage
+	(*Heartbeat)(nil),           // 11: surma.agent.v1.Heartbeat
+	(*Ping)(nil),                // 12: surma.agent.v1.Ping
+	(*Pong)(nil),                // 13: surma.agent.v1.Pong
+	(*CertRenewalRequest)(nil),  // 14: surma.agent.v1.CertRenewalRequest
+	(*CertRenewalResponse)(nil), // 15: surma.agent.v1.CertRenewalResponse
 }
 var file_surma_agent_v1_agent_proto_depIdxs = []int32{
-	5,  // 0: surma.agent.v1.ConnectRequest.status:type_name -> surma.agent.v1.AgentStatus
-	10, // 1: surma.agent.v1.ConnectRequest.heartbeat:type_name -> surma.agent.v1.Heartbeat
-	13, // 2: surma.agent.v1.ConnectRequest.cert_renewal_request:type_name -> surma.agent.v1.CertRenewalRequest
-	12, // 3: surma.agent.v1.ConnectRequest.pong:type_name -> surma.agent.v1.Pong
-	4,  // 4: surma.agent.v1.ConnectResponse.policy_snapshot:type_name -> surma.agent.v1.PolicySnapshot
-	10, // 5: surma.agent.v1.ConnectResponse.heartbeat:type_name -> surma.agent.v1.Heartbeat
-	14, // 6: surma.agent.v1.ConnectResponse.cert_renewal_response:type_name -> surma.agent.v1.CertRenewalResponse
-	11, // 7: surma.agent.v1.ConnectResponse.ping:type_name -> surma.agent.v1.Ping
+	6,  // 0: surma.agent.v1.ConnectRequest.status:type_name -> surma.agent.v1.AgentStatus
+	11, // 1: surma.agent.v1.ConnectRequest.heartbeat:type_name -> surma.agent.v1.Heartbeat
+	14, // 2: surma.agent.v1.ConnectRequest.cert_renewal_request:type_name -> surma.agent.v1.CertRenewalRequest
+	13, // 3: surma.agent.v1.ConnectRequest.pong:type_name -> surma.agent.v1.Pong
+	5,  // 4: surma.agent.v1.ConnectResponse.policy_snapshot:type_name -> surma.agent.v1.PolicySnapshot
+	11, // 5: surma.agent.v1.ConnectResponse.heartbeat:type_name -> surma.agent.v1.Heartbeat
+	15, // 6: surma.agent.v1.ConnectResponse.cert_renewal_response:type_name -> surma.agent.v1.CertRenewalResponse
+	12, // 7: surma.agent.v1.ConnectResponse.ping:type_name -> surma.agent.v1.Ping
 	0,  // 8: surma.agent.v1.AgentStatus.table_state:type_name -> surma.agent.v1.TableState
 	1,  // 9: surma.agent.v1.AgentStatus.enforcement_mode:type_name -> surma.agent.v1.EnforcementMode
-	6,  // 10: surma.agent.v1.AgentStatus.drift:type_name -> surma.agent.v1.Drift
-	7,  // 11: surma.agent.v1.AgentStatus.limits:type_name -> surma.agent.v1.Limits
-	8,  // 12: surma.agent.v1.AgentStatus.errors:type_name -> surma.agent.v1.AgentError
-	9,  // 13: surma.agent.v1.AgentStatus.conntrack:type_name -> surma.agent.v1.ConntrackUsage
-	2,  // 14: surma.agent.v1.AgentService.Connect:input_type -> surma.agent.v1.ConnectRequest
-	3,  // 15: surma.agent.v1.AgentService.Connect:output_type -> surma.agent.v1.ConnectResponse
-	15, // [15:16] is the sub-list for method output_type
-	14, // [14:15] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	7,  // 10: surma.agent.v1.AgentStatus.drift:type_name -> surma.agent.v1.Drift
+	8,  // 11: surma.agent.v1.AgentStatus.limits:type_name -> surma.agent.v1.Limits
+	9,  // 12: surma.agent.v1.AgentStatus.errors:type_name -> surma.agent.v1.AgentError
+	10, // 13: surma.agent.v1.AgentStatus.conntrack:type_name -> surma.agent.v1.ConntrackUsage
+	2,  // 14: surma.agent.v1.AgentStatus.helper_state:type_name -> surma.agent.v1.HelperState
+	3,  // 15: surma.agent.v1.AgentService.Connect:input_type -> surma.agent.v1.ConnectRequest
+	4,  // 16: surma.agent.v1.AgentService.Connect:output_type -> surma.agent.v1.ConnectResponse
+	16, // [16:17] is the sub-list for method output_type
+	15, // [15:16] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_surma_agent_v1_agent_proto_init() }
@@ -1251,7 +1336,7 @@ func file_surma_agent_v1_agent_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_surma_agent_v1_agent_proto_rawDesc), len(file_surma_agent_v1_agent_proto_rawDesc)),
-			NumEnums:      2,
+			NumEnums:      3,
 			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,

@@ -1,0 +1,2119 @@
+# ADR 0005: Two services: separate users, a systemd socket, independent life cycles
+
+- Status: Proposed, with the user's decisions made ("User decisions").
+  One question is open: Q4 (what a host does whose certificate was lost on
+  the way at enrollment). Until it is decided, a token works exactly once
+  (D8). Q1, Q2, Q3 and Q5 were answered on 2026-12-23 and are now U9 to U12.
+- Date: 2026-12-23
+- Amended the same day after three reviews and a flood test: D2-D11, the
+  interfaces, the test plan and the virtual machine results. Amended again
+  for U9 to U12: the time the network waits is configurable (D6), and a
+  token works exactly once (D8).
+- Issue: einot/surma#29
+- Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
+  ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
+- Supersedes parts of ADRs 0001, 0002, 0003 and 0004 ("What this ADR
+  supersedes")
+- Spec: docs/linux-agent-security-spec.md §1-§18, §19, §21-§23, §25-§27,
+  §30, §31, §33, §35, §37-§59
+
+This ADR describes the target. Until issue #29 is implemented, the code on
+`main` is the single process of ADR 0004.
+
+## Context
+
+ADR 0004 built the agent as one process and left the split to #29. The spec
+then prescribed one systemd unit whose process forks into the Network Agent
+and the Firewall Helper, with one user, a socketpair, and one fate: if
+either process ended, both did.
+
+That design has these weaknesses:
+
+- `fork()` has no safe interface in Rust, and the workspace forbids
+  `unsafe` (ADR 0004, D14).
+- Both processes have the same UID, so the Network Agent may signal the
+  Firewall Helper and change its resource limits.
+- The Network Agent holds `CAP_NET_ADMIN` until it drops it.
+- The code that will speak TLS is part of the privileged program.
+- The Network Agent can force a new helper process by exiting, and a new
+  helper process is what opens the window for an older ruleset (spec §56).
+- The service user can write `host-id` (spec §56).
+
+The user chose two systemd services with separate users.
+
+## Decisions
+
+### D1. Two services, three programs
+
+| Program | Unit | User | Capability | Life |
+|---|---|---|---|---|
+| `/usr/lib/surma/surma-helper` | `surma-helper.service` | `surma-helper` | `CAP_NET_ADMIN` | long-running |
+| `/usr/lib/surma/surma-agent` | `surma-agent.service` | `surma-agent` | none | long-running |
+| `/usr/lib/surma/surma-host-id` | `surma-host-id.service` | root | none | until the host has an ID, then never again; ends at once (D8) |
+
+`surma-helper.socket` holds the socket, and `surma.target` groups the two
+services. The controller-facing code, TLS included, is only in
+`surma-agent`.
+
+No program forks, executes another program or changes its environment. There
+is no `unsafe`.
+
+### D2. Users, groups and files
+
+The users `surma-agent` and `surma-helper` each have a primary group of the
+same name. `surma` is a supplementary group of both and owns nothing.
+
+```
+# sysusers.d/surma.conf
+g surma -
+u surma-agent - "Surma Network Agent"
+u surma-helper - "Surma Firewall Helper"
+m surma-agent surma
+m surma-helper surma
+```
+
+| Path | Owner:group | Mode | Who may read it |
+|---|---|---|---|
+| `/etc/surma/` | root:surma | 0750 | both services |
+| `/etc/surma/surma.conf` | root:surma | 0640 | both services |
+| `/etc/surma/identity/` | root:surma | 0750 | both services |
+| `/etc/surma/identity/host-id` | root:surma | 0640 | both services |
+| `/etc/surma/failsafe.conf` | root:surma-helper | 0640 | Helper |
+| `/etc/surma/ruleset-keys/` | root:surma-helper | 0750 | Helper |
+| `/etc/surma/ruleset-keys/<id>.pub` | root:surma-helper | 0640 | Helper |
+| `/etc/surma/ca.pem` | root:surma-agent | 0640 | Agent |
+| `/etc/surma/bootstrap-token` | root:surma-agent | 0640 | Agent |
+| `/var/lib/surma/` | surma-agent:surma-agent | 0700 | Agent |
+| `agent-key.pem`, `agent.pem`, `ca-chain.pem`, `ruleset.bin`, `ruleset.bin.new`, `ruleset.bin.tmp` in it | surma-agent:surma-agent | 0600 | Agent |
+| `/run/surma/` | root:root | 0755 | everyone |
+| `/run/surma/helper.sock` | surma-agent:surma-agent | 0600 | only the Agent may connect |
+| `/usr/lib/surma/` and the programs | root:root | 0755 | everyone |
+
+- Root can read everything. Nobody but root can write anything in
+  `/etc/surma`, and nobody but the Network Agent and root can write in
+  `/var/lib/surma`.
+- What the group `surma` gives is: entry to `/etc/surma` and
+  `/etc/surma/identity`, and reading `surma.conf` and `host-id`. It gives no
+  write access.
+- The Firewall Helper writes no file.
+- There are no status files. The state of a service is in `systemctl
+  status` (D6), the journal and the controller.
+
+The user confirmed that all of the agent's configuration is in `/etc/surma`
+and the controller's in `/etc/surma-controller` (U9, which also says what the
+answer does not mention). The directory `identity/` within `/etc/surma` is my
+choice (D8). `surma.conf` is the file ADR 0004 calls `agent.conf`; its
+grammar does not change, and it gains one key, `[timers] boot_wait_limit`
+(D6).
+
+### D3. The units
+
+```
+# surma.target
+[Unit]
+Description=Surma
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+[Install]
+WantedBy=sysinit.target
+```
+
+```
+# surma-helper.socket
+[Unit]
+Description=Surma Firewall Helper socket
+DefaultDependencies=no
+PartOf=surma-helper.service
+After=systemd-sysusers.service
+Conflicts=shutdown.target
+Before=shutdown.target
+StartLimitIntervalSec=0
+[Socket]
+ListenSequentialPacket=/run/surma/helper.sock
+SocketUser=surma-agent
+SocketGroup=surma-agent
+SocketMode=0600
+DirectoryMode=0755
+Accept=no
+Backlog=8
+TriggerLimitIntervalSec=0
+```
+
+```
+# surma-helper.service
+[Unit]
+Description=Surma Firewall Helper
+DefaultDependencies=no
+PartOf=surma.target
+Requires=surma-helper.socket
+Wants=surma-host-id.service network-pre.target
+After=surma-helper.socket surma-host-id.service local-fs.target
+After=systemd-sysusers.service systemd-modules-load.service nftables.service
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/surma
+StartLimitIntervalSec=0
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/lib/surma/surma-helper
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=45s
+WatchdogSec=30s
+Restart=always
+RestartSec=5s
+KillMode=control-group
+User=surma-helper
+Group=surma-helper
+UMask=0077
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+InaccessiblePaths=-/var/lib/surma
+ProtectProc=invisible
+ProcSubset=pid
+[Install]
+WantedBy=surma.target
+```
+
+```
+# surma-agent.service
+[Unit]
+Description=Surma Network Agent
+DefaultDependencies=no
+PartOf=surma.target
+After=surma-helper.socket surma-host-id.service local-fs.target
+After=systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/surma /var/lib/surma
+StartLimitIntervalSec=0
+[Service]
+Type=exec
+NotifyAccess=none
+ExecStart=/usr/lib/surma/surma-agent
+TimeoutStartSec=30s
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=/run/surma
+Restart=always
+RestartSec=5s
+KillMode=control-group
+User=surma-agent
+Group=surma-agent
+UMask=0077
+StateDirectory=surma
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+SocketBindDeny=any
+ProtectProc=invisible
+[Install]
+WantedBy=surma.target
+```
+
+```
+# surma-host-id.service
+[Unit]
+Description=Create the Surma host ID (first start only)
+DefaultDependencies=no
+After=local-fs.target systemd-sysusers.service
+Before=surma-helper.service surma-agent.service shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/surma /var/lib/surma
+ConditionPathExists=!/etc/surma/identity/host-id
+ConditionPathExists=/etc/surma/bootstrap-token
+ConditionDirectoryNotEmpty=!/var/lib/surma
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/surma/surma-host-id
+TimeoutStartSec=30s
+User=root
+Group=surma
+UMask=0027
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ReadWritePaths=/etc/surma/identity
+InaccessiblePaths=-/etc/surma/bootstrap-token
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+IPAddressDeny=any
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallFilter=@system-service
+SystemCallFilter=~@network-io @aio kill tkill tgkill rt_sigqueueinfo rt_tgsigqueueinfo pidfd_open pidfd_send_signal
+SystemCallErrorNumber=EPERM
+```
+
+```
+# tmpfiles.d/surma.conf
+d /run/surma 0755 root root -
+```
+
+- **The Network Agent has a `/run` of its own, into which the unit puts only
+  `/run/surma`** (U11). In the test, a
+  directory named `systemd` was there as well, and none of the sockets tried
+  could be reached: systemd's, D-Bus's, udev's and the journal's (G1). D6 has
+  the reason and the limits. Notes on the two lines:
+  - `/run/surma` is bound as a directory, not the socket file, because the
+    socket is a new file after every restart of the Helper. systemd does not
+    remove the directory when the socket stops, so the new file shows
+    through.
+  - The directory must exist when the Network Agent starts, or systemd
+    refuses the start and tries again after 5 s. `tmpfiles.d` creates it at
+    boot, and the package runs `systemd-tmpfiles --create` for it, so that
+    the Network Agent starts even if the Helper has never been started.
+  - A read-only mount does not prevent connecting to a socket in it.
+  - Its standard error still reaches the journal: systemd opens that
+    connection before it starts the program.
+- The three services also carry the list of spec §39, from
+  `ProtectSystem=strict` to `SystemCallArchitectures=native`, and
+  `LimitCORE=0` (D7).
+- The package generates the Network Agent's `IPAddressAllow=` from
+  `surma.conf` as a drop-in (spec §39).
+- `SystemCallFilter=` for the two long-running services follows from
+  measurement (spec §29) and is not part of this ADR. #32 SHALL deny them
+  io_uring (`io_uring_setup`, `io_uring_enter`, `io_uring_register`): a
+  seccomp filter does not see the operations inside a ring, so a ring can
+  get around rules on `socket()`, `connect()` and `accept4()`, and around
+  `RestrictAddressFamilies=`.
+- No unit may use `RuntimeDirectory=surma`: systemd would give `/run/surma`
+  to a service user, who could then replace the socket.
+
+Why the units are arranged like this:
+
+- **The socket is `PartOf=` the Helper.** Stopping `surma-helper` therefore
+  stops the socket too, and no later connection can start the Helper again.
+  While that stop is pending, systemd accepts no connection. The Helper has
+  `Requires=` on the socket, so starting the Helper starts both. The socket
+  is created anew at every restart of the Helper, automatic ones included,
+  and connections waiting on it are closed.
+- **`StopPropagatedFrom=` is not used,** although its description fits.
+  According to the source of systemd 249 it also acts when the Helper ends
+  unexpectedly: it stops the socket, that stop reaches the Helper through
+  `Requires=`, and cancels its automatic restart. I inferred this from the
+  source; it was not tried.
+- **The Network Agent has only an ordering on the socket.** With `Wants=` or
+  `Requires=`, a restart of the Network Agent would start a Helper that was
+  stopped on purpose, or stopping the Helper would stop the Network Agent.
+- **The Network Agent is not ordered after `surma-helper.service`.** At boot
+  the Helper is ready only after the Network Agent has restored the
+  ruleset, so each would wait for the other.
+- **The two services have no dependency on each other** (D5).
+
+What the administrator sees:
+
+| Command | Effect |
+|---|---|
+| `systemctl stop surma-helper` | The Helper and its socket stop and stay stopped. The rules stay in the kernel and are not repaired. |
+| `systemctl start surma-helper` | The socket and the Helper start. The Network Agent reconnects. |
+| `systemctl stop`, `start` or `restart surma-agent` | Only the Network Agent. |
+| `systemctl stop surma.target` | Both services and the socket. |
+| `systemctl start` or `restart surma.target` | Both services, also one that was stopped on purpose. |
+| `systemctl status surma-helper` | The service, with a status text that also says whether the Network Agent is connected (D6). |
+| `systemctl status surma-agent` | Only that the program runs, and its last log lines. It has no status text. |
+| `systemctl status surma.target` | Only that the target is active, not whether the services are. |
+
+A stop lasts until the next boot; `systemctl disable` lasts longer. After
+an upgrade the package runs `systemctl try-restart surma-helper.service
+surma-agent.service`, which restarts whichever of them are running and does
+not start one that was stopped.
+
+### D4. The socket and the connection
+
+**Creation.** systemd creates `/run/surma` as root and binds the socket in
+it. The Firewall Helper gets the listening socket as its standard input
+(`StandardInput=socket`). Taking it as descriptor 3, the usual way, needs
+`unsafe` in Rust.
+
+**The Helper's start.** Before it uses the socket, the Helper checks that:
+
+- standard input is an `AF_UNIX`, `SOCK_SEQPACKET` socket that is listening,
+  and its bound name is `/run/surma/helper.sock`;
+- `/run/surma` is a directory owned by root and not writable by group or
+  others;
+- `/run/surma/helper.sock` is a socket (`lstat`), its mode grants nothing to
+  group or others, and its owner is neither root nor the Helper's own UID.
+
+A failed check ends the start (exit 13). The owner of the socket file is
+**the Network Agent's UID**: the Helper uses it for the self-preservation
+rules (spec §25, `<agent uid>`) and for the peer check below. systemd, as
+root, set that owner from `SocketUser=`, and only root could have changed
+it before the Helper starts.
+
+**Accepting.** While it has no connection, the Helper accepts one at a time
+with `accept4` (`SOCK_CLOEXEC | SOCK_NONBLOCK`), then:
+
+1. It reads `SO_PEERCRED`. If the UID is not the Network Agent's, root's
+   included, it closes the connection and logs it.
+2. If the peer has already hung up (`poll` reports `POLLHUP`), it closes the
+   connection. Without this, every attempt the Network Agent gave up on
+   while the Helper was busy would be taken for the present one.
+3. Otherwise this is the connection. The Helper accepts no other until it
+   ends.
+
+At least `ACCEPT_INTERVAL` (100 ms) lies between two accepts, whatever came
+of the first. The loop polls the listening socket only while it may accept.
+Otherwise a waiting connection would make every `poll` return at once and
+the loop would spin. `EINTR` and `ECONNABORTED` are ignored. `EMFILE`, `ENFILE`,
+`ENOBUFS` and `ENOMEM` are logged and tried again after `ACCEPT_RETRY`
+(1 s). Any other error ends the Helper (exit 24): the listening socket is
+unusable, and only systemd can make another.
+
+`SO_PEERCRED` proves which user opened the connection. It does not prove
+which program did, nor who holds the descriptor now. The Helper trusts
+nothing the peer says; the signature on the ruleset remains the protection.
+
+**Connecting.** The Network Agent connects with a non-blocking socket and
+then checks that `SO_PEERCRED` shows UID 0: on a connecting socket the
+kernel reports the process that called `listen()`, which is systemd. This
+proves that root created the socket, not that the Helper answers. A failed
+connect, `EAGAIN` for a full queue included, or a failed check is logged
+and tried again after `RECONNECT_INTERVAL` (1 s).
+
+**One peer at a time.** A second connection waits in the queue. If the
+first belongs to a process that has died, the kernel closes it and the
+Helper takes the next. If it belongs to one that hangs, the Helper drops it
+after `HEARTBEAT_TIMEOUT` (5 s).
+
+### D5. Independent life cycles
+
+The shared fate of the two processes ends. A lost connection is no reason
+to exit for either of them.
+
+**States of the Helper:**
+
+```
+              start checks, inputs, netlink, probe, lock-down
+                                 │
+                                 ▼
+   ┌──────────────────────►  LISTENING  ──── accept, checks passed ───┐
+   │                       no connection                              ▼
+   │                                                              CONNECTED
+   │                                                     NO_SESSION, IDLE or
+   └──── the connection ends: Machine::disconnect() ────     STAGING (§23)
+```
+
+The self-heal passes (spec §42), readiness and the watchdog run in both
+states.
+
+**A connection ends** when:
+
+- the peer closed it, or `recvmsg()` failed with an error other than
+  `EINTR` or `EAGAIN`;
+- a response could not be sent, `EAGAIN` included;
+- the Helper heard nothing valid for `HEARTBEAT_TIMEOUT`. The timer exists
+  only in CONNECTED. It starts at the accept and restarts as spec §41 says.
+
+The Helper then closes the descriptor and goes to LISTENING:
+
+| Reset | Kept |
+|---|---|
+| the session ID (all zero again) | the committed ruleset and its generation |
+| the last consumed request ID (0 again) | the reconciliation target, the failsafe state and the view of the table |
+| the staged ruleset | the kernel's table |
+| the state (NO_SESSION) | `restore_count` and the drift flag |
+| the heartbeat timer | that a `STARTUP_COMPLETE` was accepted, and readiness |
+
+What is kept describes the Helper and the kernel. What is reset describes
+the conversation. A message that arrived before the peer closed the
+connection is still handled, so a commit may succeed although its response
+cannot be sent. The Network Agent learns of it from the next `GET_STATUS`.
+
+**The Helper still exits** on a broken invariant (spec §35), a failed
+readiness message, a `poll` failure, or an unusable listening socket.
+
+**The Network Agent** drops the connection when it is closed, when a send
+or receive fails, when a response is missing for `HEARTBEAT_TIMEOUT` or
+fails a check of spec §17. It connects again after `RECONNECT_INTERVAL`,
+with a new session ID and with request IDs from 1.
+
+**Before every connection it reads the saved ruleset from disk again,**
+after it has finished any repair that is due (D9), and builds a new
+`Client` from what it read. It never offers a copy read earlier. The Network
+Agent can outlive many Helpers. If it kept the ruleset it read at its own
+start, it would offer that one to a restarted Helper; on a host whose table
+is gone the Helper would accept it, and the host would go back to an old
+policy. From #37 on it also reads `host-id` again at this point (D8).
+
+Its sequence after `HELLO` and `GET_STATUS` gains one rule before those of
+ADR 0004, D7: **if `active_generation` is not 0, it goes to Steady** and
+sends neither the saved ruleset nor `STARTUP_COMPLETE`. The Helper already
+holds a ruleset, and by the generation rule it would refuse the saved one.
+If `active_generation` is 0, a pending ruleset is tried first (D9), and then
+the table of D7 applies as before.
+
+If the failsafe is active and the Helper holds a ruleset, the Network Agent
+leaves the failsafe active until it has reached the controller, and then
+sends `FAILSAFE_LEAVE` (#41). Under shared fate, every restart of the
+Network Agent ended the failsafe through the reload.
+
+**Version mismatch.** The two programs are separate files, so during an
+upgrade a running process and its peer can be of different releases. The
+Network Agent recognises this by a response whose first byte is not its own
+protocol version, or by the status `BAD_VERSION`. It logs it at error level,
+drops the connection and tries again after `VERSION_RETRY_INTERVAL` (60 s).
+It does not exit. The Helper keeps its ruleset and the table.
+
+The package restarts both services (D3), so the state lasts only while an
+upgrade is under way or if someone replaces the files by hand. From the
+first release on, **every change to the IPC format raises
+`PROTOCOL_VERSION`**. It stays 1 now, because nothing has been released and
+the format does not change.
+
+### D6. Readiness, watchdog and status text
+
+**The Helper sends `READY=1`** at the first of:
+
+1. the three cases of spec §4: the table is present with the current schema
+   and flags 0, the first `SYNC_COMMIT` succeeded, or `STARTUP_COMPLETE`
+   was accepted;
+2. **the boot wait limit: 30 s after its start, unless `surma.conf` sets
+   another value.** The host may then have none of Surma's rules. The Helper
+   logs this at error level, its status text says so, and `GET_STATUS`
+   reports `protected` as it is, which the Network Agent passes to the
+   controller.
+
+The default of 30 s is the user's (U6): with it, the network never starts
+earlier than with the former `TimeoutStartSec=30s`. `TimeoutStartSec=` of the
+Helper is 45 s, so that systemd does not end the start first. The 15 s
+between them (`START_MARGIN`) are my choice. They cover the 5 s for which a
+full notify socket is retried (`READY_RETRY_LIMIT`) and the longest pass and
+commit (about 1.7 s, calculated, spec §53).
+
+**The limit is configurable** (U10). The name, the bounds and the way it
+works are my design:
+
+```
+[timers]
+boot_wait_limit = 30      # seconds, 10 to 300
+```
+
+- *Grammar.* A decimal number without sign, unit or leading zero, from 10 to
+  300. A missing section or key means 30. Anything else is
+  `BadBootWaitLimit`, and the file is rejected as a whole, as for a bad port.
+  Both services parse it, so both refuse the file; only the Helper uses the
+  value.
+- *What an invalid value costs.* What any error in `surma.conf` costs: the
+  Helper does not start (exit 11). At a boot the network then does not wait,
+  and the host has none of Surma's rules until the file is corrected. After a
+  change, restart `surma-helper.service`: the rules in the kernel stay, and a
+  mistake shows at once instead of at the next boot.
+- *Below 30 s* the network may start earlier without rules than it did before
+  this ADR. The administrator chooses that. The lower bound of 10 s leaves
+  time for one restart of the Network Agent (`RestartSec=5s`, a connect
+  interval of 1 s and a restore). **0 is not allowed**: the network would
+  start without waiting for the restore at every boot.
+- *Above 30 s* a host whose rules cannot be restored is without a network for
+  longer. The upper bound of 300 s limits how long.
+- *Not a unit setting only.* With a drop-in alone the administrator would
+  have to keep two values in two files in step.
+
+*Telling systemd.* If the limit is above 30 s, the Helper sends
+`EXTEND_TIMEOUT_USEC=` once from its loop, so that nothing in the unit needs
+to be changed. The value is the time left until the limit plus
+`START_MARGIN`, both counted from the start of the process.
+
+- In systemd 249 this sets the start timeout to the given time from now, but
+  only if that is later than the present one: it can lengthen the 45 s and
+  never shorten them. One message is enough if it arrives before the 45 s
+  are over. For a limit of 30 s or less it would change nothing and is not
+  sent.
+- If it cannot be sent, the Helper tries again every 100 ms until it is sent
+  or `READY=1` is. A failure never ends the process. If systemd has not read
+  it after 45 s, it ends the start then, and the network starts before the
+  configured limit, but not before 45 s.
+
+| `boot_wait_limit` | Nothing restored: network after | Helper hangs in its loop: after | Helper hangs before its loop: after |
+|---|---|---|---|
+| 10 | 10 s | 45 s | 45 s |
+| 30 (default) | 30 s | 45 s | 45 s |
+| 60 | 60 s | 75 s | 45 s |
+| 300 | 300 s | 315 s | 45 s |
+
+The times count from the start of the Helper. "In its loop" means after the
+message was sent. With systemd 255, a test program was ready after 10, 30 and
+60 s, and a hang with the default limit ended at 45 s (V8, H1, H2). The
+values 75 and 315 s, and everything on systemd 249, are worked out from the
+source: in H3 the program was still running at about 75 s, when the
+observation stopped. To shorten the 45 s, a
+drop-in for `surma-helper.service` can set a lower `TimeoutStartSec=`. It
+should be at least the limit plus 15 s, or systemd may end a Helper that is
+about to report ready. I rejected a shorter value in the unit that the Helper
+always extends: with a lost message or an early hang, the network would then
+start earlier than U6 allows.
+
+`surma-host-id.service` gets no key. Its 30 s apply once per host, and a
+drop-in with another `TimeoutStartSec=` is enough.
+
+*A restore that is still running at the limit.* The Helper is
+single-threaded and judges the limit only after it has handled a waiting
+message, as it does the heartbeat.
+
+- If it is inside a commit, it sends `READY=1` when the kernel has answered.
+  The commit's outcome then decides whether the host is protected.
+- If records are still arriving, it sends `READY=1`, boot continues, and the
+  restore continues too. Its commit takes effect after the network may
+  already have started.
+- If it hangs in the kernel until the start timeout (45 s, or later as
+  above), systemd ends the start and tries again after `RestartSec=`. Boot
+  continues at that moment. An nftables batch is atomic, so the table is
+  either the old one or the new one.
+
+A Helper that hangs before it is ready thus delays the network by up to 45 s
+with the default limit, where it was 30 s. The user accepted this (U10).
+
+**The Helper's watchdog.** The Helper sends `WATCHDOG=1` every 10 s from its
+loop, whether or not a peer is connected. `WatchdogSec=30s` ends it if it
+hangs.
+
+If systemd's notify socket is full (`EAGAIN`), the Helper tries again every
+`WATCHDOG_RETRY_INTERVAL` (100 ms) until the message is sent; the next one
+is due 10 s after that. Any other error is logged, and the next attempt is
+10 s later. Neither ends the process. The reason for the retry is that the
+notify socket is one queue for the whole host, and any local program can
+fill it. The retry gives the Helper more chances to get its message in. In a
+test with a flood of 50 s it was what kept the Helper from being restarted
+(G5). It does nothing for systemd itself, which is what such a flood harms
+most (below).
+
+**The Network Agent tells systemd nothing** (U11).
+
+*Why.* In a test, a program running as `surma-agent.service` with 16 threads
+sent 2,000-byte datagrams to `/run/systemd/notify`. systemd, process 1,
+stopped answering for the whole host: `systemctl start`, `stop`, `kill` and
+`show` failed with timeouts until the machine was shut down about 28 minutes
+later. `NotifyAccess=` does not help, because systemd judges a message only
+after it has received it. Its source (v249) suggests why the effect is so
+strong (my reading, not measured): it reads one notify message per turn of
+its main loop, and that queue has a higher priority than ended processes and
+signals. Handling a
+message probably costs systemd more than sending it costs the sender, so I
+do not expect CPU or task limits on the Network Agent to prevent this.
+
+This weakness is not new. The socket is open to every local program, and the
+single unit with one user of the earlier design had it too, although spec §4
+said that the Network Agent "cannot send systemd any notification". That
+was true only in effect: systemd ignored the content. My first version of
+this section named only the Helper's watchdog as the thing at risk. That was
+wrong; the whole host is.
+
+*What.* The Network Agent gets no way to systemd's sockets, instead of a
+promise not to misuse them:
+
+- `TemporaryFileSystem=/run:ro` and `BindReadOnlyPaths=/run/surma` (D3). An
+  allow list, because `/run` holds many services' sockets and a list of
+  forbidden ones is never complete. `/dev/log` and `/var/run` lead into
+  `/run`, so they are closed too.
+- `NotifyAccess=none`. systemd then does not set `NOTIFY_SOCKET`, and would
+  ignore a message if one arrived.
+- `Type=exec`: the start succeeds when systemd has executed the program.
+  Nothing is ordered after the Network Agent, so nothing needs its
+  readiness.
+- No `WatchdogSec=`. The Network Agent watches itself.
+
+*Its own watchdog.* The loop counts up an atomic number at every turn, and
+turns at least every `BEAT_INTERVAL` (10 s). A second thread looks at the
+number once per second. When it has not changed for `HUNG_TICKS` (30) looks
+in a row, the thread calls `std::process::abort()`. Counting looks rather
+than time means that a process that was paused and continues is not ended by
+mistake.
+
+- `abort()` ends the process with SIGABRT, as systemd's watchdog does, and
+  `Restart=always` starts it again after 5 s. There is no exit code; the
+  journal shows `status=6/ABRT`. The thread writes no log line: the loop may
+  hang while writing to the log, and the thread would then hang too.
+- The thread is started after Landlock and before seccomp. It inherits the
+  Landlock rules; #32 SHALL apply the seccomp filter to all threads
+  (`SECCOMP_FILTER_FLAG_TSYNC`). If the thread cannot be started, the
+  Network Agent exits (13).
+- It uses std only, no `unsafe` and no new dependency. The Helper stays
+  single-threaded (spec §33).
+
+*What it does not do.* A process that is stopped as a whole (SIGSTOP) is not
+restarted; only its own user or root can do that. A hang before the thread
+starts, while the program reads its local files, is not noticed. A hijacked
+Network Agent can keep the number counting, as it could keep systemd's
+watchdog fed. In all these cases the Helper keeps protecting the host and
+its status text shows whether the Network Agent is connected.
+
+*What stays open to the Network Agent:*
+
+- its standard error, which goes to the journal. Writing without pause
+  costs the journal service work; systemd's rate limit only bounds what is
+  stored;
+- sockets outside `/run`, for example a database's in `/var/lib`, and
+  abstract sockets, which have no path. The abstract names belong to the
+  network namespace, which the Network Agent must share with the host.
+  As far as I know, systemd's own sockets are all in `/run` ("Not
+  verified", 12). Landlock can shut out
+  abstract sockets from Linux 6.12 on; #31 decides whether to use that where
+  it exists;
+- `CPUQuota=` and `TasksMax=` (spec §40) still make sense for these, but are
+  not what protects systemd.
+
+*Name resolution.* Often `/etc/resolv.conf` points into `/run`
+(`/run/systemd/resolve`, `/run/NetworkManager`, `/run/resolvconf`), and
+those files are not in the Network Agent's `/run`. No code resolves names
+yet. #41 decides how the controller is found (spec §26). I recommend that it
+connects to the `addresses` of `surma.conf`, which must cover every address
+of `endpoint` anyway, and uses `endpoint` only as the name to check in the
+certificate. Then no name resolution is needed. If #41 decides otherwise, it
+adds exactly the directories needed, each with `-` and as a directory,
+because these files are replaced rather than rewritten. `/run/systemd/resolve`
+also holds a socket of systemd-resolved.
+
+*What remains for the Helper.* It needs the notify socket: the network waits
+for its `READY=1`. A hijacked Helper could therefore flood it, and seccomp
+cannot prevent that. A hijacked Helper already holds `CAP_NET_ADMIN`. Other
+local programs on the host can flood the socket too. Surma cannot prevent
+that; if they do, the kernel keeps Surma's rules, and the Helper keeps
+repairing them as long as systemd does not restart it.
+
+**Status text.** The Helper sends `STATUS=` with one of these fixed texts
+when it changes, at most once per `STATUS_INTERVAL` (1 s); of several
+changes in that time only the last text is sent. A failed `STATUS=` is tried
+again after the same interval, so that an outdated "protected" does not stay
+for long. The first text that applies is used. An unprotected host always
+says so first.
+
+| Helper | When |
+|---|---|
+| `UNPROTECTED, and no usable host-id: every ruleset is refused` | `protected` is 0 and no host ID was read |
+| `UNPROTECTED, the rules are missing or cannot be confirmed` | `protected` is 0 |
+| `rules in place, but no usable host-id: every ruleset is refused` | no host ID was read |
+| `failsafe active` | `failsafe_active` is 1 |
+| `rules in place, but no ruleset held: changes are not repaired` | `active_generation` is 0 |
+| `protected, surma-agent has another protocol version` | LISTENING, and the last connection ended without a session after a `BAD_VERSION` |
+| `protected, waiting for surma-agent` | LISTENING |
+| `protected, surma-agent connected` | CONNECTED |
+
+The Network Agent has no status text. What an administrator needs to know
+about it is in the last three of these, in its log lines, and, for the
+controller connection, at the controller.
+
+The fifth is the state after a restart of the Helper until the reload has
+succeeded (spec §42). It lasts only if the reload failed or no Network Agent
+connects, and it is then what an administrator needs to know.
+
+**Failed notices in the log** (ADR 0004, D10). `Ready` stays as it is. For
+`ExtendStart`, `Watchdog` and `Status`, the first failure is logged at warning level, and
+further ones only after one has been sent again. Otherwise a flood of the
+notify socket would also flood the journal.
+
+### D7. Start order
+
+**No core dumps.** Before anything else but the check for arguments, each of
+the three programs makes itself non-dumpable (`PR_SET_DUMPABLE` 0,
+`rustix::process::set_dumpable_behavior`) and reads the setting back. If that
+fails, it does not start (exit 10; `surma-host-id`: exit 1). The units also
+set `LimitCORE=0` (spec §39).
+
+- *Why.* In the test, a stand-in that ended with SIGABRT had its memory
+  written to `/var/crash`, readable by the service user. The Network Agent's
+  memory holds its private key and the token, and both watchdogs end a
+  process with SIGABRT, as does a panic.
+- *Why both.* `LimitCORE=0` prevents a core file. If `core_pattern` names a
+  program, as on Ubuntu (apport) and with systemd-coredump, the kernel
+  ignores the limit, and it is up to that program to respect it. For a
+  non-dumpable process the kernel starts no such program at all. `LimitCORE=`
+  remains for the moment between the program's start and the call, in which
+  it has read no secret. Both together were tried with apport (H4), neither
+  alone.
+- *A second effect.* No other process can trace a non-dumpable one or read
+  its memory, not even one of the same user, unless it has
+  `CAP_SYS_PTRACE`.
+- *What it costs.* The files of the process in `/proc/<pid>` belong to root.
+  Those that everyone may read, such as `status`, stay readable, and the
+  process may still open its own `/proc/self/fd`. The programs read nothing
+  in `/proc`. The kernel always lets a process see itself, so
+  `ProtectProc=invisible` changes nothing here. Capabilities, `SO_PEERCRED`
+  and systemd, which is root, are not affected. Debugging needs root.
+- *It lasts.* The kernel resets the setting when a process changes its user
+  or group, gains permitted capabilities or executes a program. None of the
+  three does. Clearing the inheritable and ambient sets (step 2 below) does
+  not reset it. The setting holds for all threads.
+
+**Helper:**
+
+1. An argument given: exit 2. Then no core dumps (above): exit 10.
+2. Checks: UID not 0 and equal to the effective UID; `no_new_privs` set;
+   effective and permitted sets and the bounding set exactly
+   `{CAP_NET_ADMIN}`. Otherwise exit 10. Then it clears the inheritable and
+   ambient sets and checks that they are empty.
+3. `NOTIFY_SOCKET` (ADR 0004, D8): exit 10.
+4. The socket checks of D4: exit 13.
+5. The inputs: `/etc/surma`, `surma.conf`, `failsafe.conf`, `ruleset-keys/`
+   and its entries, `identity/`, `host-id`, checked and read as in ADR 0004,
+   D4. Exit 11, except for `identity/` and `host-id`, which only leave the
+   Helper without a host ID.
+6. The notify socket (exit 10), the netlink sockets, the probe (exit 12).
+7. Landlock and seccomp (#31, #32), before the first accept.
+8. The loop, in LISTENING.
+
+**Network Agent:**
+
+1. An argument given: exit 2. Then no core dumps (above): exit 10.
+2. Checks: UID not 0 and equal to the effective UID; `no_new_privs` set; all
+   five capability sets empty. Otherwise exit 10.
+3. `/etc/surma` and `surma.conf`: exit 11. Its other inputs belong to #37.
+4. Landlock, the watchdog thread (exit 13), seccomp (D6).
+5. The loop: finish a repair (D9), read the saved ruleset and, from #37 on,
+   `host-id`, draw a session ID, connect, then ADR 0004, D7 with D5's rules.
+   This is repeated for every connection.
+
+The Network Agent does not read `NOTIFY_SOCKET`.
+
+The session ID is drawn as in ADR 0004, D3 step 7: an all-zero result is
+drawn again, at most four draws in all, and any other failure is exit 13,
+also at a later connection.
+
+Both services reject a malformed `surma.conf` as a whole. The Helper
+interprets five of its keys: the three of ADR 0004, D4, `[timers]
+boot_wait_limit` (D6) and, once #31 is implemented, `[security]
+landlock_required`. #31 defines its check: `true` or
+`false`, anything else is an error, and a missing key means `true`.
+
+**Exit codes** (ADR 0004, D9). `ChannelClosed` 20, `ChannelFailed` 21,
+`HelperHeartbeat` 22 and `ClientResponse` 23 are retired and their numbers
+not used again. `ListenerFailed` is 24. The others stay.
+
+**Log lines** added to those of ADR 0004, D10 (same form):
+
+```
+<5>connected
+<4>connection_refused uid=<n>
+<4>connection_ended reason=<closed|recv|send|silent|no_answer|bad_response> errno=<n>
+<3>helper_version_mismatch
+<3>host_id_unusable file=<label> kind=<kind> errno=<n>
+<4>saved_ruleset_stale errno=<n>
+<3>boot_wait_limit_reached protected=<0|1>
+```
+
+The Helper logs `boot_wait_limit_reached` once, when it becomes ready only
+because the boot wait limit has passed (D6). `protected` is the value that
+`GET_STATUS` reports at that moment.
+
+`host_id_unusable` was a warning in ADR 0004 and is now an error. Each
+service logs it when the state changes, not at every read.
+
+### D8. The host ID
+
+**Creation.** `surma-host-id.service` is pulled in by the Helper, and
+systemd finishes it before it starts the Helper. This happens at every start
+of the Helper, not only at the first boot. If the token is placed on a
+running host and the Helper is then restarted, the program runs with the
+network up and perhaps with the Network Agent running. systemd runs the
+program only if all of these hold:
+
+1. `/etc/surma/identity/host-id` does not exist;
+2. `/etc/surma/bootstrap-token` exists: the host is about to be enrolled. A
+   virtual machine template without a token gets no ID;
+3. `/var/lib/surma` is empty or missing: the host has not been enrolled. The
+   Network Agent therefore SHALL write nothing there before it has read a
+   host ID.
+
+systemd evaluates the conditions itself, so none of this is decided by a
+program of Surma's.
+
+**The program:**
+
+1. ends with success and changes nothing if the name `identity/host-id`
+   exists (`lstat`), whatever it is;
+2. draws 16 bytes with blocking `getrandom()` and makes a version 4 UUID of
+   them. `/proc/sys/kernel/random/uuid` is not used: in Linux 5.15 it does
+   not wait until the random generator is seeded, and the first boot of many
+   clones is where that matters;
+3. removes a leftover `identity/.host-id.new`, creates that file anew
+   (`O_CREAT | O_EXCL`), writes the text form of ADR 0004, D4, sets mode
+   0640 and syncs the file;
+4. makes the hard link `identity/host-id`, which fails if that name exists,
+   and never replaces it. That failure counts as "already existed";
+5. removes the temporary name and syncs the directory.
+
+A crash leaves no `host-id` or a complete one. After a crash between steps 4
+and 5, both names are one file. The next run therefore must not open the
+leftover for writing: that would overwrite the finished ID. Steps 1 and 3
+each prevent it. The group is right without a `chown`, because the unit sets
+`Group=surma`.
+
+**It is a root process.** Both services stay non-root; this program is the
+one exception, accepted by the user. What limits it:
+
+- It ends at once, reads the content of no file and has no capability.
+- `ProtectSystem=strict` makes the whole file system read-only for it, and
+  `ReadWritePaths=` opens only `/etc/surma/identity`. `surma.conf`,
+  `failsafe.conf` and `ruleset-keys/` are therefore read-only for it, and
+  one that does not exist cannot be created by it.
+- UID 0 without a capability is still powerful: root may ask systemd or
+  D-Bus over their Unix sockets to do anything, and may signal other root
+  processes. `PrivateNetwork=` does not prevent the first, because these
+  sockets have pathnames. The unit therefore denies every socket family and
+  every socket call, and the calls that send signals. It also denies `@aio`:
+  `@system-service` allows io_uring, through which a process can create and
+  connect sockets without the calls that the filter denies.
+
+*Why a directory of its own.* If `host-id` were directly in `/etc/surma`,
+the program would need write access to that directory. `ReadOnlyPaths=` can
+protect files that exist, but one that does not exist (`failsafe.conf` is
+optional) could then be created by the program. The directory closes this.
+
+**Read-only `/etc`.** The unit fails and systemd reports it. The Helper
+starts and refuses every ruleset. Such an image must supply
+`identity/host-id` itself. A file supplied in advance is always accepted.
+
+**When the services read it.** The Helper reads it once, at its start. The
+Network Agent can outlive an administrator's repair, so it reads the file
+again before every connection to the Helper and before every attempt to
+enroll, and keeps no older copy (from #37 on). It reads the token again at
+every attempt too. Without a usable ID it does not try to enroll and writes
+nothing to `/var/lib/surma`; it tries again with the usual delays. So a
+token that arrives later, followed by a restart of the Helper, is enough. If
+the ID differs from the one in the Network Agent's certificate, it reports
+that to the controller (`state.host_id_mismatch`) and carries on; the Helper
+decides about rulesets.
+
+**Enrollment** (interface: `proto/surma/agent/v1/enrollment.proto` and
+ARCHITECTURE.md §8.4, §10.2 and §20.1):
+
+- **A token works exactly once.** If the answer is lost after the controller
+  has used up the token, the host has no certificate, and every further
+  attempt with that token is refused. It then needs a new token from an
+  administrator. The gap is older than this ADR, and Q4 asks whether to close
+  it.
+  - Nothing has to be removed on the host. It keeps `host-id` and its key.
+    The administrator checks that the controller has recorded this host's ID
+    (if it is another one, somebody else used the token), creates a new token
+    and replaces the token file. The Network Agent reads it at its next
+    attempt, without a restart.
+  - For the controller this is a re-enrollment (below) with the same ID and
+    the same key. It accepts both, because both belong to this host, and
+    revokes the certificate that was lost.
+- The Network Agent saves its key, file and directory synced, before the first
+  request, and the certificate and chain in the same way before it first uses
+  them. A crash therefore never leaves a used certificate without its key.
+- The Network Agent sends the ID in `EnrollRequest`. The controller rejects
+  a request whose ID is not 16 bytes or is all zero.
+- The controller keeps it in its own field, `hosts.agent_host_id`, which is
+  unique. `hosts.id` stays the key of the inventory record. A re-installed
+  host has a new ID, and a key that other tables refer to must not change.
+- The ruleset header and the certificate carry `agent_host_id`. The
+  controller finds the host by the certificate's serial number.
+- An ID that another host has or has had is refused.
+- The Network Agent checks that the response and the certificate carry the
+  ID it sent.
+- **A token must name its host** where the controller does not check the
+  connection's source address. Otherwise a hijacked Network Agent that
+  holds an unused token of the same tenant and team could enroll under
+  another host's name with its own ID, and receive that host's policy signed
+  for itself.
+
+**Re-enrollment.** With a valid token, the controller replaces the stored
+ID, revokes the host's certificates, and compiles a new ruleset for the new
+ID. Rulesets signed for the old ID are useless from then on.
+
+**Deletion.** If `host-id` is deleted on an enrolled host:
+
+- the connection to the controller still works; it uses the certificate;
+- a running Helper is not affected, because it read the ID at its start;
+- once the Helper restarts, it refuses every ruleset (`bad_host_id`). The
+  table stays, but the Helper no longer holds a ruleset and does not repair
+  it;
+- after a reboot the host has none of Surma's rules.
+
+No new ID is created, because `/var/lib/surma` is not empty. A new ID would
+leave the host just as unprotected and hide the cause. Both services log
+the missing file at error level, and the Network Agent reports it.
+
+**Recovery.** Either:
+
+- the administrator takes the host's ID from the controller, writes it to
+  `identity/host-id` (root:surma, 0640) and restarts `surma-helper`. The
+  source is the controller and not the certificate in `/var/lib/surma`,
+  which the Network Agent can write; or
+- the administrator enrolls the host again: stop `surma.target`, remove
+  `identity/host-id` and the contents of `/var/lib/surma`, place a new
+  token, start `surma.target`.
+
+The second procedure also resets a clone of a virtual machine. A clone of an
+*enrolled* machine has the original's key, certificate and ID, and the
+controller cannot tell them apart. This was so before this ADR and is left
+open (O3).
+
+**An unusable `host-id` never stops the Helper,** as before: it runs with
+the all-zero ID and refuses every ruleset. A wrong owner or mode counts as
+unusable. The reason has changed. It was that the service user could write
+the file; now it is that the Helper keeps repairing a failsafe table and
+keeps reporting its state.
+
+### D9. Saving the ruleset around SYNC_COMMIT
+
+Under shared fate, a Network Agent that died between a commit and the
+saving of the file took the Helper with it. The new Helper then held
+nothing, reported generation 0, and the controller sent the ruleset again.
+Now the Helper survives and reports the new generation, the controller
+sends nothing, and the file would stay old until the next change. A reboot
+would then restore the older ruleset.
+
+The Network Agent therefore saves in this order:
+
+1. finish a repair that is due (below);
+2. save the ruleset and its signature as `ruleset.bin.new`;
+3. send `SYNC_BEGIN` ... `SYNC_COMMIT`;
+4. on `OK`, rename it to `ruleset.bin` and sync the directory. Any other
+   answer leaves it in place.
+
+*Save* means: write `ruleset.bin.tmp`, sync it, rename it, and **sync the
+directory**. So a crash or a full disk never damages the file that is there,
+and a file counts as saved only when a power failure cannot undo its name.
+Step 3 SHALL NOT begin before the directory sync of step 2 has succeeded or
+failed; without that sync, a power failure just after the commit could lose
+the file that step 2 exists for. A leftover `ruleset.bin.tmp` is deleted.
+
+If any part of step 2 fails, it reports the error and commits anyway, because
+enforcement now matters more than the copy for the next boot.
+
+**A pending ruleset** is one in `ruleset.bin.new` that is not known to be
+committed: the answer was lost, or it was refused. It is kept until a
+ruleset at least as new is saved as `ruleset.bin`. It is not enough that a
+newer one has been committed: until that one is saved, the pending ruleset
+is the newest one on the disk. A refusal does not remove the file, because
+the cause may lie elsewhere and pass: the kernel was out of memory
+(`APPLY_FAILED`), `host-id` was missing (`bad_host_id`), a key was not
+installed yet (unknown key), or the Helper was an older version. Deleting it
+would then throw away the ruleset in force, and the older one would return.
+
+After every `GET_STATUS` the Network Agent decides (`resolve_pending`), by
+the first rule that applies:
+
+| Condition | Action |
+|---|---|
+| the pending file fails the checks of ADR 0004, D4 | delete |
+| the Helper holds a ruleset with the pending one's digest | rename: it was committed |
+| `ruleset.bin` is valid and its generation is not smaller | delete: that one was committed, and it is saved |
+| the Helper holds another ruleset, older or newer | keep. A newer one is saved by the repair below, and the rule above then deletes this file |
+| the Helper holds nothing, and an attempt is left | **try it first** |
+| the Helper holds nothing, and no attempt is left | keep, and go on with `ruleset.bin` |
+
+If the Helper holds an older ruleset, the controller sends the newer one
+again on the next stream. After a refusal it does not do so on the same
+stream (`docs/controller-recovery-design.md`, Resend), so a ruleset refused
+for a passing reason can wait for as long as the stream stays open. That gap
+is older than this ADR (O8).
+
+*Try it first* means the normal `SYNC_*` sequence with the pending ruleset:
+
+- `OK`: rename it, and go to Steady;
+- `REJECTED` or `APPLY_FAILED`: keep it, report it, and go on with
+  `ruleset.bin` on this connection by the table of ADR 0004, D7. If there is
+  no valid `ruleset.bin` either and the table is absent or schema-outdated,
+  that is `STARTUP_COMPLETE(RULESET_INVALID)`;
+- the connection is lost: keep it. It is tried again on the next connection.
+
+*Attempts.* There is one attempt per connection. After `PENDING_ATTEMPTS`
+(2) connections lost while this ruleset was being sent, counted by its
+digest since the Network Agent started and including the first send for the
+controller, it is not tried again until the Network Agent restarts. A
+ruleset that makes the Helper fail therefore cannot keep the older one from
+being restored.
+
+*Why it is tried.* The host may have rebooted, or the Helper may have
+restarted, just after the kernel accepted the ruleset. The pending file is
+then the ruleset in force and the only copy on the host.
+
+*When an older policy can still return.* The Helper checks the pending
+ruleset like any other, and the generation rule (spec §19) decides:
+
+| Table | Pending ruleset | Then `ruleset.bin` |
+|---|---|---|
+| present, the marker records the pending ruleset | case d: accepted, changes no policy | not needed |
+| present, the marker records an older generation | case c: accepted. It is newer, and the controller had sent it for this host | not needed |
+| present, the marker records a newer generation | refused | refused |
+| present with an outdated schema | case b: accepted unless the marker's generation is newer | not needed, or refused as well |
+| absent | case a: accepted | not needed |
+
+The last column is for the case that the pending ruleset is accepted. If it
+is refused, or the attempts are used up, `ruleset.bin` follows:
+
+- where the table is present and its marker records the pending ruleset,
+  `ruleset.bin` is refused as older, and the table stays;
+- **where the table is absent, or its marker records generation 0,
+  `ruleset.bin` is accepted, and an older policy of this host's comes into
+  force,** although a newer one may have been in force before the reboot. It
+  stays until the controller is reachable or the pending ruleset succeeds at
+  a later start. I accept this, because the alternative is a host with none
+  of Surma's rules. The Network Agent reports it
+  (`state.older_ruleset_restored`);
+- if a third ruleset arrives while one is pending, it takes its place in
+  `ruleset.bin.new`. If that one is refused too and the host then reboots,
+  the second is lost and `ruleset.bin` follows;
+- if the newest ruleset was committed but could not be saved, for example
+  because the disk was full, and the host goes down before a repair
+  succeeds, the newest one that was saved comes back: the pending one if
+  there is one, otherwise `ruleset.bin`. The Network Agent has then reported
+  the stale copy since the commit (`state.ruleset_not_saved`).
+
+Before this ADR, a reboot between a commit and the saving of the file always
+brought back the older policy. What remains is much rarer, but it is not
+nothing.
+
+**Repairing the copy.** The Network Agent keeps two rulesets in memory, apart
+from each other: the one it is *sending*, and the *confirmed* one, which is
+the last that was answered with `OK`. When an `OK` arrives, the sent one
+becomes the confirmed one. A sent ruleset whose answer was lost becomes
+confirmed only if a later `GET_STATUS` reports its digest, which proves the
+commit.
+
+As long as the Helper holds a ruleset and `ruleset.bin` does not have the
+digest that `GET_STATUS` reports, the saved copy is stale. At every
+`GET_STATUS` poll (30 s), and before step 2 above, the Network Agent repairs
+it:
+
+- if `ruleset.bin.new` has the reported digest, it is renamed and the
+  directory synced;
+- otherwise, if the confirmed ruleset has the reported digest, that one is
+  saved as `ruleset.bin`;
+- otherwise nothing is written. Nothing but a ruleset with exactly the
+  reported digest is ever saved as `ruleset.bin`.
+
+If a repair fails and `ruleset.bin.new` holds the reported ruleset, a new
+ruleset does not overwrite it: the Network Agent skips step 2, commits, and
+repairs the copy with the new one later.
+
+The Network Agent reports a stale copy as an `AgentError` with the code
+`state.ruleset_not_saved`, once until it is repaired, and logs it. If the
+confirmed ruleset is no longer in memory, after a restart of the Network
+Agent, it can only report it. The next ruleset repairs it.
+
+The digest is a SHA-256, which the workspace has (`ruleset::digest`).
+
+The pending ruleset and the repair are implemented with the code that writes
+the file (#42). Reading the file again before every connection (D5) belongs
+to #29.
+
+### D10. Sandboxing and seccomp
+
+- systemd now restricts each service by itself (D3, spec §39). The union of
+  both processes' needs is gone.
+- The Helper needs `accept4` for its whole life, on the listening descriptor
+  only. `socket()`, `socketpair()` and `connect()` stay denied after
+  initialization.
+- The Network Agent still creates `AF_UNIX` sockets after initialization, to
+  connect again. A seccomp filter cannot see which address it connects to,
+  so what it can reach is limited by its own `/run` (D3, D6).
+- The Network Agent has a second thread, its watchdog (D6). Creating further
+  threads is denied after it has started, unless #41 needs them.
+- What systemd cannot do is unchanged: tighten the rules after the start,
+  forbid `execve()`, or check most arguments. Whether its filters are enough
+  for a first release is decided in #31 and #32, not here.
+
+### D11. Crates and dependencies
+
+| Crate | Content |
+|---|---|
+| `surma-agent-core` (exists) | everything pure: parsers, `HelperLoop`, `Client`, status texts, host-ID text |
+| `surma-agent-io` (new, library) | Linux code the programs share: `Channel`, `Clock`, file checks, logging, privilege queries, random bytes; also `Notifier`, which only the Helper uses |
+| `surma-helper` (new, library and binary) | the Helper: listener, start, loop |
+| `surma-agent` (exists, library and binary) | the Network Agent: connect, start, loop; later TLS and gRPC |
+| `surma-host-id` (new, library and binary) | D8 |
+
+- `surma-nlsock` and `surma-nft`'s backend are used by the Helper only.
+  `surma-agent-core` uses `surma-nft` for its types.
+- Each binary is built by itself (`cargo build -p <crate>`), so that
+  features one of them needs are not switched on in another. A Tier 1 test
+  SHALL fail if `surma-helper`'s dependency tree in `Cargo.lock` holds a
+  package outside a fixed list.
+- `rustix` stays at 1.1.6 with the same checksum. Two features are added,
+  approved by the user on 2026-12-23:
+
+| Feature | Why |
+|---|---|
+| `std` | the listening socket is taken from `std::io::stdin()` without `unsafe`: rustix's descriptor types become std's |
+| `thread` | read the capability sets, clear the inheritable and ambient sets |
+
+- Neither adds a package. The session checked on 2026-12-23 that
+  `Cargo.lock` is unchanged by them, that both Linux targets pass `cargo
+  check`, and that `cargo deny` passes.
+
+## What the relaxed rules cost
+
+| Rule before | Now | Cost | Decision |
+|---|---|---|---|
+| No process of Surma's is ever root | `surma-host-id` is, once | a fault in it, or in its unit, acts as root. D8 limits it | U3 |
+| If either process ends, both restart | each lives on its own | a Helper that is faulty but not frozen, and still feeds its watchdog, is no longer restarted when the Network Agent stops. A version mismatch does not heal itself | U5 |
+| The start fails if no rules are settled in 30 s | the Helper reports ready at 30 s, or at the configured limit | systemd shows the service as active on an unprotected host. The status text, the log and the controller say so | U6 |
+| A frozen Network Agent is ended from outside: its missing heartbeats restarted both processes | it ends itself when its loop hangs (D6) | if the whole process is stopped, or hangs before its watchdog thread runs, nothing restarts it, and until an administrator does, no updates arrive | U11 |
+| The Helper inherits no listening socket | it keeps one | a hijacked Network Agent can queue connections. `accept4` stays allowed | U8 |
+| The Helper feeds the watchdog only with a healthy peer | always | systemd no longer notices a Helper whose peer is missing. The Network Agent notices and reports it | U8 |
+| The IPC channel is a socketpair without a name | a socket in the file system | another process can try to connect. Owner, mode, the start checks and the peer check stand against it | U1 |
+| A response that fails its checks ends the process | it ends the connection | a Helper that keeps sending bad responses is not restarted; the Network Agent logs each one and reconnects | U5 |
+| An active failsafe ends when the Network Agent restarts, through the reload | it stays until the Network Agent has reached the controller | the host keeps the failsafe policy longer | follows from U5. The session told the user on 2026-12-23, before the answers to Q1-Q5; the user did not object and was not asked for a decision |
+| No unit may use a network namespace of its own | the two services may not; the one-time program must | none: it has no network and configures no firewall | U3 ("no network access") |
+| A saved ruleset is one the Helper has accepted | one whose outcome is unknown, or that was refused, is kept and tried once per connection at a start | an attempt more. If it does not succeed and the table is absent, an older policy comes into force (D9). Before, that happened after every reboot between commit and saving | none; my design, stricter in effect |
+| The controller sends its ruleset whenever the host reports an older one | after three sends in a row without an outcome it stops and alerts an operator (`docs/controller-recovery-design.md`) | a host whose connection fails three times just after a send keeps its older ruleset, or none, until an operator acts or a newer ruleset is compiled | U12 |
+| Boot waits at most 30 s for Surma | up to 45 s if the Helper hangs before it is ready; up to 30 s more on a start that creates the host ID; and the limit can be configured (D6) | with the default, the network comes up later, never earlier. An administrator who configures less than 30 s accepts that it may come up earlier without rules; one who configures more accepts a longer wait | U10 |
+
+## Threats
+
+**Gone:**
+
+- The Network Agent signalling the Helper, changing its limits or reading
+  its `/proc` files: the users differ.
+- The Network Agent holding `CAP_NET_ADMIN`, even for a moment. Its bounding
+  set is empty as well.
+- TLS and gRPC code in the privileged program.
+- The Network Agent changing `host-id`, which made the Helper accept
+  rulesets signed for another host.
+- The Network Agent flooding systemd's notify socket, or reaching any other
+  socket of systemd's, D-Bus's or udev's (D6; U11).
+- The Network Agent forcing a new Helper process by exiting or by closing
+  the channel. I know of no other way that is left to it. The window in
+  which an older ruleset is accepted (spec §56) needs a Helper process that
+  has committed nothing. It is now open only from a start of the Helper to
+  its first commit, which a hijacked Network Agent can delay by sending no
+  ruleset. A reconnect does not open it: "this helper process has
+  committed" in the generation rule (spec §19) spans connections.
+- A restart loop of both processes caused by a commit longer than
+  `HEARTBEAT_TIMEOUT` (spec §41).
+
+**New:**
+
+- A socket with a pathname. Its safety rests on root owning `/run/surma` and
+  on the unit's `SocketUser=` and `SocketMode=`.
+- Any process of the user `surma-agent` can try to connect, not only
+  Surma's program.
+- Repeated reconnects. Each gives a fresh session with the rights every
+  session has. One accept per 100 ms bounds the cost. The state that could
+  leak from one session to the next is the point to test and to fuzz.
+- The two services can be stopped, disabled, configured or upgraded apart.
+- Users and capabilities come from the unit files. The start checks (D7)
+  turn a wrong unit into a refused start.
+
+**Unchanged:**
+
+- A hijacked Network Agent can withhold updates, enter the failsafe, report
+  a false status, and restore an older ruleset for this host in the window
+  above.
+- **The notify flood from elsewhere.** Every local program outside Surma, and
+  a hijacked Helper, can still flood systemd's notify socket (D6). In the
+  test systemd then stopped answering for the whole host. No service can be
+  started, stopped or restarted while it lasts. A Helper whose `READY=1`
+  fails for 5 s ends its start (ADR 0004, D5), and one whose `WATCHDOG=1`
+  fails for 30 s is restarted once systemd gets to it: without the 100 ms
+  retry that happened at the end of a flood of 50 s, with the retry it did
+  not (G5). A new Helper process holds no ruleset. The kernel's rules stay.
+- Root, the kernel and a compromised controller are outside what this
+  protects.
+
+## Alternatives rejected
+
+- **`fork()` and a socketpair** (the spec until now): needs `unsafe`, one
+  user for both, and keeps the capability window.
+- **One service that starts the second process by executing itself again**
+  (passing the socket as standard input): no `unsafe`, and no pathname. I
+  recommended this one first. It keeps one user for both processes, so
+  signals and resource limits stay possible, and the Network Agent starts
+  with the ambient capability. The user chose two services.
+- **Shared fate between two services:** simpler to reason about, and a
+  version mismatch heals itself. But the Helper loses its ruleset whenever
+  the Network Agent fails, a hijacked Network Agent can force a new Helper,
+  and a slow commit can restart both again and again.
+- **D-Bus:** a third process between the two that must be trusted, a general
+  message format to parse in the privileged process, and a bus that is not
+  running when the Helper must restore the rules at early boot.
+- **A TCP or UDP socket on the loopback interface:** every local user can
+  connect, the kernel does not say who the peer is, and Surma would have to
+  authenticate its own two halves. The Helper would also need an Internet
+  socket family.
+- **An abstract Unix socket:** it has no owner and no mode, and any process
+  may take the name first.
+- **The Helper binds the socket itself:** it would need a directory it can
+  write and `bind()`, and the user asked that systemd secures both.
+- **The newest connection replaces the present one:** any process of the
+  Network Agent's user could then keep pushing out the real one.
+- **A build identifier in `HELLO`:** every rebuild would be a mismatch.
+- **`host-id` from `/etc/machine-id`:** no program is needed, but other
+  tools may change that file, and the host would then silently have another
+  identity.
+- **`host-id` created by a shell command:** no program of Surma's as root,
+  but a shell is, and the atomic write is harder to get right and to test.
+- **`host-id` directly in `/etc/surma`:** see D8.
+- **The Network Agent notifies systemd about itself** (`Type=notify`,
+  `WatchdogSec=`), as the user approved in U8: it needs the notify socket,
+  through which a hijacked Network Agent can stop systemd (D6).
+- **`InaccessiblePaths=` on systemd's sockets,** the variant that was tested:
+  it works, but it left the sockets of uuidd, snapd, systemd-resolved and
+  others open, and every new one in `/run` would have to be added.
+- **The Network Agent's heartbeat to the Helper as its watchdog:** the Helper
+  cannot restart another service, and should not be able to.
+- **`host-id` chosen by the controller and written by the Network Agent**
+  (ARCHITECTURE.md until now): the weakness of spec §56.
+
+## Public interfaces for coder and test-author
+
+The minimal interface the tests may rely on, in the form of ADR 0004's. All
+crates keep `#![forbid(unsafe_code)]` and `[lints] workspace = true`. What
+is not listed stays as in ADR 0004.
+
+### `surma-ipc`
+
+```rust
+impl Machine {
+    /// The connection has ended (D5). Discards the staged ruleset, sets the
+    /// session ID to all zero and the last request ID to 0, and returns to
+    /// NO_SESSION. Keeps the committed ruleset and whether a
+    /// STARTUP_COMPLETE was accepted. Calls nothing on any backend. Calling
+    /// it again changes nothing.
+    pub fn disconnect(&mut self);
+}
+```
+
+`record_capacity()` is unchanged by it.
+
+### `surma-agent-core`
+
+```rust
+pub const BOOT_WAIT_DEFAULT: Millis = Millis(30_000);
+pub const BOOT_WAIT_MIN_SECONDS: u32 = 10;
+pub const BOOT_WAIT_MAX_SECONDS: u32 = 300;
+/// Unit's TimeoutStartSec= (45 s) less BOOT_WAIT_DEFAULT.
+pub const START_MARGIN: Millis = Millis(15_000);
+pub const EXTEND_RETRY_INTERVAL: Millis = Millis(100);
+pub const ACCEPT_INTERVAL: Millis = Millis(100);
+pub const ACCEPT_RETRY: Millis = Millis(1_000);
+pub const RECONNECT_INTERVAL: Millis = Millis(1_000);
+pub const VERSION_RETRY_INTERVAL: Millis = Millis(60_000);
+pub const WATCHDOG_RETRY_INTERVAL: Millis = Millis(100);
+pub const STATUS_INTERVAL: Millis = Millis(1_000);
+pub const PENDING_ATTEMPTS: u8 = 2;                                    // #42
+
+#[repr(u8)]
+pub enum Exit { Usage = 2, NotLinux = 3, Environment = 10, Configuration = 11,
+    KernelInit = 12, IpcSetup = 13, ListenerFailed = 24, BackendFatal = 30,
+    ReadyFailed = 31, PollInvariant = 32 }
+
+// AGENT_CONF_KEYS becomes SURMA_CONF_KEYS; "timers" gains "boot_wait_limit".
+// parse_agent_conf becomes parse_surma_conf. Same grammar.
+pub struct SurmaConfig {
+    pub controller: ControllerConfig,
+    /// BOOT_WAIT_DEFAULT if the section or the key is missing.
+    pub boot_wait_limit: Millis,
+}
+pub fn parse_surma_conf(text: &[u8]) -> Result<SurmaConfig, ParseError>;
+// ParseErrorKind gains BadBootWaitLimit.
+// HelperInputs gains `pub boot_wait_limit: Millis`.
+
+// ---- D7 privileges: what the I/O crate read, judged here ---------------
+pub struct Privileges {              // each set is a bit mask by capability number
+    pub uid: u32, pub euid: u32, pub no_new_privs: bool,
+    pub effective: u64, pub permitted: u64, pub inheritable: u64,
+    pub ambient: u64, pub bounding: u64,
+}
+impl Privileges {
+    /// Before the Helper clears its sets: inheritable and ambient ignored.
+    pub fn helper_start_ok(&self) -> bool;
+    /// After: inheritable and ambient empty as well.
+    pub fn helper_ok(&self) -> bool;
+    pub fn agent_ok(&self) -> bool;
+}
+
+// ---- D6 ---------------------------------------------------------------
+pub enum ServiceStatus { UnprotectedNoHostId, Unprotected, NoHostId, Failsafe,
+    NotHeld, AgentVersion, WaitingForAgent, AgentConnected }   // D6's order. Copy
+pub enum Peer { None, OtherVersion, Connected }                         // Copy
+pub fn helper_status(host_id: bool, status: &ipc::Status, peer: Peer)
+    -> ServiceStatus;
+pub enum Notice { Ready, ExtendStart(Millis), Watchdog, Status(ServiceStatus) } // Copy
+impl Notice {
+    /// b"STATUS=..." as in D6; ExtendStart: b"EXTEND_TIMEOUT_USEC=" and the
+    /// time in microseconds, decimal. Only the latter is allocated.
+    pub fn datagram(self) -> alloc::borrow::Cow<'static, [u8]>;
+}
+impl NoticeLog {
+    /// Ready: as in ADR 0004. ExtendStart(_), Watchdog, Status(_): Some(4) for the first
+    /// failure since the last `sent` of that kind, whatever the errno and
+    /// the text; None for later ones.
+    pub fn priority(&mut self, notice: Notice, errno: u16) -> Option<u8>;
+    pub fn sent(&mut self, notice: Notice);
+}
+
+// ---- D5 ---------------------------------------------------------------
+pub enum Disconnect { Closed, RecvFailed(u16), SendFailed(u16), Silent } // Copy
+
+impl<B: HelperBackend> HelperLoop<B> {
+    /// Starts in LISTENING. `started`: when the process started.
+    /// `boot_wait_limit`: from HelperInputs.
+    pub fn new(machine: ipc::Machine, backend: B, host_id: bool, started: Millis,
+        boot_wait_limit: Millis) -> Self;
+    pub fn is_connected(&self) -> bool;
+    /// Not connected, and the last accept is long enough ago. The caller polls
+    /// the listening socket, and calls Listener::accept, only while this is
+    /// true.
+    pub fn may_accept(&self, now: Millis) -> bool;
+    pub fn accepted(&mut self, now: Millis);       // CONNECTED; the timer starts
+    pub fn refused(&mut self, now: Millis);        // next accept after ACCEPT_INTERVAL
+    pub fn accept_failed(&mut self, now: Millis);  // next accept after ACCEPT_RETRY
+    pub fn pass(&mut self, io: &mut dyn HelperIo, events_ready: bool) -> Result<(), Exit>;
+    /// Some: the connection has ended, Machine::disconnect() was called,
+    /// and the caller closes the descriptor.
+    pub fn message(&mut self, io: &mut dyn HelperIo) -> Result<Option<Disconnect>, Exit>;
+    pub fn turn(&mut self, io: &mut dyn HelperIo, events_ready: bool)
+        -> Result<Option<Disconnect>, Exit>;
+    pub fn wake_at(&self, now: Millis) -> Millis;
+}
+
+pub enum Lost { Closed, RecvFailed(u16), SendFailed(u16), NoAnswer,
+    BadResponse, Version }                                              // Copy
+impl Lost { pub const fn retry_after(self) -> Millis; }
+/// What the Helper reported in the last GET_STATUS.
+pub struct Held { pub generation: u64, pub digest: [u8; 32], pub failsafe_active: bool }
+/// One Client is one connection. The caller reads `saved` from disk just
+/// before it (D5); a Client is never reused.
+impl Client {
+    pub fn turn(&mut self, io: &mut dyn ChannelIo) -> Result<(), Lost>;
+    pub fn held(&self) -> Option<Held>;            // None before the first answer
+}
+
+pub const BEAT_INTERVAL: Millis = Millis(10_000);
+pub const HUNG_TICKS: u32 = 30;                        // one tick per second
+
+/// The judgement of the Network Agent's watchdog thread (D6). Pure.
+pub struct HangCheck { /* private */ }
+impl HangCheck {
+    pub fn new(beat: u32) -> Self;
+    /// Called once per second with the loop's counter. True: the counter has
+    /// had the same value for HUNG_TICKS calls in a row, the first call that
+    /// saw it unchanged included. A changed value starts the count again.
+    pub fn tick(&mut self, beat: u32) -> bool;
+}
+
+/// The Network Agent's own schedule: reconnecting and waking. Pure, like
+/// HelperLoop.
+pub struct AgentLoop { /* private */ }
+impl AgentLoop {
+    pub fn new(now: Millis) -> Self;               // not connected; may connect at once
+    pub fn may_connect(&self, now: Millis) -> bool;
+    pub fn connect_failed(&mut self, now: Millis); // next after RECONNECT_INTERVAL
+    pub fn connected(&mut self, client: Client);
+    pub fn client(&self) -> Option<&Client>;
+    pub fn client_mut(&mut self) -> Option<&mut Client>;
+    /// Some: the connection has ended, the Client is dropped, may_connect is
+    /// false for Lost::retry_after(), and the caller closes the descriptor.
+    pub fn turn(&mut self, io: &mut dyn ChannelIo) -> Option<Lost>;
+    /// Never later than `now` + BEAT_INTERVAL.
+    pub fn wake_at(&self, now: Millis) -> Millis;
+}
+
+// ---- D9 (#42) -----------------------------------------------------------
+pub struct RulesetId { pub generation: u64, pub digest: [u8; 32] }      // Copy
+impl SavedRuleset { pub fn id(&self) -> RulesetId; }
+pub enum PendingAction { Rename, Delete, Try, Keep }
+/// D9's table, for a valid pending file. `saved`: a valid ruleset.bin.
+/// Delete only if `saved` has a generation that is not smaller; never
+/// because of what `held` reports. `attempt_left`: not yet tried on this connection, and fewer than
+/// PENDING_ATTEMPTS connections lost with it.
+pub fn resolve_pending(pending: &RulesetId, saved: Option<&RulesetId>, held: &Held,
+    attempt_left: bool) -> PendingAction;
+pub enum Repair { None, RenamePending, WriteConfirmed, Impossible }
+/// D9, Repairing the copy. None: the Helper holds nothing, or ruleset.bin
+/// has the reported digest. Only digests equal to held.digest are chosen.
+pub fn repair(saved: Option<&RulesetId>, pending: Option<&RulesetId>,
+    confirmed: Option<&RulesetId>, held: &Held) -> Repair;
+// #42 also gives Client the pending ruleset and a way to hand the file work
+// to the caller; its brief fixes that interface.
+
+// ---- D8 ---------------------------------------------------------------
+pub fn host_id_from_random(random: [u8; 16]) -> [u8; 16];  // version 4, RFC 9562
+pub fn host_id_text(id: &[u8; 16]) -> [u8; 37];            // with the LF
+```
+
+Behaviour per call:
+
+- While not connected, `message` calls neither `io.recv` nor `io.send`. It
+  still handles readiness, `ExtendStart`, the status text and the watchdog.
+- `message` judges in this order: one received message, the heartbeat,
+  the boot wait limit (readiness), `ExtendStart`, the watchdog, the status
+  text. `ReadyFailed` for a full notify socket stays as in ADR 0004, D5.
+- `ExtendStart` is due from the first call on, if `boot_wait_limit` is above
+  `BOOT_WAIT_DEFAULT` and neither it nor `Ready` has been sent. Its value is
+  `started` + `boot_wait_limit` + `START_MARGIN` - `now`; if that is not
+  positive, nothing is sent. After a failure, whatever the errno, it is due
+  again after `EXTEND_RETRY_INTERVAL`. It never returns `Err`.
+- After a `Watchdog` that failed with `EAGAIN` (11), the next is due after
+  `WATCHDOG_RETRY_INTERVAL`; after success or any other error, after
+  `WATCHDOG_INTERVAL`. After a `Status`, sent or failed, the next is due
+  after `STATUS_INTERVAL`, and only if the text last sent is not the present
+  one. Neither ever returns `Err`.
+- `AgentLoop::turn` calls `Client::turn` if connected, and nothing
+  otherwise. `wake_at` is the earliest of `now` + `BEAT_INTERVAL`,
+  `Client::wake_at` if connected, and the next connect if not.
+- `HelperLoop` passes `Peer::OtherVersion` to `helper_status` from the end of
+  a connection on which it answered `BAD_VERSION` and accepted no `HELLO`,
+  until the next `accepted`.
+- When `message` returns `Some`, the next accept is allowed after
+  `ACCEPT_INTERVAL`.
+- `wake_at` is the earliest of: the heartbeat deadline (only if connected);
+  the next watchdog; the next status text, if one is due; the backend's
+  deadline; while READY is pending, the boot wait limit or the retry times of
+  ADR 0004, and the next `ExtendStart`, if one is due; and, while not
+  connected, the time of the next accept if that is later than `now`.
+- `Client`: with `active_generation` not 0, the phase after `Status` is
+  `Steady`. A first byte other than `PROTOCOL_VERSION`, or the status
+  `BAD_VERSION`, is `Lost::Version`, judged before every other check.
+- `combined_step` and `poll_timeout`'s client argument are removed.
+
+### `surma-agent-io` (Linux only)
+
+`Channel`, `Notifier`, `Clock`, `Paths`, `Owners`, `InputFile`,
+`InputErrorKind`, `InputError`, `OPEN_FLAGS` and `open_for_reading` move here
+from `surma-agent`. Changed or new:
+
+```rust
+impl Channel { pub fn new(socket: std::os::fd::OwnedFd) -> Channel; }
+pub fn channel_pair() -> Result<(Channel, Channel), u16>;    // tests only
+pub fn random_bytes() -> Result<[u8; 16], u16>;              // blocking, EINTR retried
+pub fn privileges() -> Result<surma_agent_core::Privileges, u16>;
+pub fn clear_inheritable_and_ambient() -> Result<(), u16>;
+/// D7: makes the process non-dumpable and reads the setting back. Used by all
+/// three programs, before they read any file. An unexpected value is EPERM.
+pub fn disable_core_dumps() -> Result<(), u16>;
+/// The file checks of ADR 0004, D4 (type, owner, mode, inode, limit) for one
+/// directory or file, used by both services' readers below.
+pub fn check_directory(path: &std::path::Path, owner: u32, file: InputFile)
+    -> Result<(), InputError>;
+pub fn read_checked(path: &std::path::Path, owner: u32, limit: usize, file: InputFile)
+    -> Result<Vec<u8>, InputError>;
+/// identity/ and host-id below Paths.config_dir, owner Owners.config_uid.
+/// Both services use it: the Helper once at its start, the Network Agent
+/// (from #37 on) before every connection and every attempt to enroll.
+pub fn read_host_id(paths: &Paths, owners: &Owners) -> Result<[u8; 16], InputError>;
+// InputFile gains IdentityDir; AgentConf becomes SurmaConf.
+```
+
+### `surma-helper` (Linux only, except `run`)
+
+```rust
+pub fn run() -> u8;
+pub const SOCKET_PATH: &str = "/run/surma/helper.sock";
+
+/// Moved here from surma-agent, same signature and order of checks (ADR 0004,
+/// D4), with identity/ and host-id in place of /var/lib/surma. The Option is
+/// Some exactly when `host_id` is None: why.
+pub fn read_helper_inputs(paths: &Paths, owners: &Owners)
+    -> Result<(surma_agent_core::HelperInputs, Option<InputError>), InputError>;
+
+pub struct Listener { /* private */ }
+pub enum ListenerError { NotSocket, WrongDomain, WrongType, NotListening,
+    WrongName, Io { errno: u16 } }
+impl Listener {
+    /// The checks of D4 on the descriptor; makes it non-blocking.
+    pub fn new(socket: std::os::fd::OwnedFd, name: &std::path::Path)
+        -> Result<Listener, ListenerError>;
+    pub fn from_stdin() -> Result<Listener, ListenerError>;   // SOCKET_PATH
+    pub fn accept(&self, agent_uid: u32) -> Result<Accepted, u16>;
+}
+pub enum Accepted { Peer(surma_agent_io::Channel), Nothing, WrongUid { uid: u32 }, HungUp }
+
+pub enum SocketFileError { Missing, NotDirectory, NotSocket, Owner, Mode, Io { errno: u16 } }
+/// The file checks of D4: the owner of the socket, which is the Network
+/// Agent's UID. `dir_uid` is 0 in production.
+pub fn socket_owner(path: &std::path::Path, dir_uid: u32, own_uid: u32)
+    -> Result<u32, SocketFileError>;
+```
+
+### `surma-agent` (Linux only, except `run`)
+
+```rust
+pub fn run() -> u8;
+pub enum ConnectError { WrongPeer { uid: u32 }, Io { errno: u16 } }
+/// `listener_uid` is 0 in production.
+pub fn connect_helper(path: &std::path::Path, listener_uid: u32)
+    -> Result<surma_agent_io::Channel, ConnectError>;
+
+/// D7 step 3: /etc/surma and surma.conf, checked and parsed as a whole. #37
+/// extends the result with the Network Agent's other keys and files. The
+/// Network Agent does not use boot_wait_limit.
+pub fn read_agent_inputs(paths: &Paths, owners: &Owners)
+    -> Result<surma_agent_core::SurmaConfig, InputError>;
+/// Stays here, unchanged (ADR 0004). Called before every connection.
+pub fn read_saved_ruleset(paths: &Paths, owners: &Owners)
+    -> (surma_agent_core::Saved, Option<InputError>);
+/// Stays here. Draws again if the result is all zero (D7), so it never
+/// returns an ID that Client::new refuses.
+pub fn session_id() -> Result<[u8; 16], u16>;
+/// D6: starts the thread that calls HangCheck::tick with `beat` every second
+/// and `on_hang` once it returns true. Production passes a function that calls
+/// std::process::abort; a test passes something it can observe.
+pub fn start_watchdog(beat: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    on_hang: fn()) -> std::io::Result<()>;
+```
+
+### `surma-host-id` (Linux only, except `run`)
+
+```rust
+pub fn run() -> u8;   // 0: created, or it already existed; 1: failed, logged
+pub enum Created { New, Existed }
+/// D8 steps 1 and 3-5. Existed is decided before anything is written.
+pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
+    -> std::io::Result<Created>;
+```
+
+## Test plan
+
+- **Tier 1** (any host, `cargo test`):
+  - `Machine::disconnect` in every state: what is reset and what is kept
+    (D5); a new `HELLO` with request ID 1 is accepted; the old session ID is
+    `BAD_SESSION`; after a commit and a disconnect, an equal and a smaller
+    generation are refused, also with the table absent;
+  - `HelperLoop` in LISTENING: passes, repairs, readiness, watchdog, no
+    receive, no heartbeat; the timer starts at the accept; every
+    `Disconnect`; accept intervals;
+  - the boot wait limit, with 10, 30 and 300 s: `READY=1` not before it;
+    after a waiting message has been handled; the commit in that message
+    decides the status text;
+  - `boot_wait_limit` in `surma.conf`: section missing, key missing: 30; 10
+    and 300 accepted; 9, 301, 0, 010, +30, -30, 30s, `30 30`, empty and a
+    number too large for 32 bits: `BadBootWaitLimit` with the line; given
+    twice: `DuplicateKey`;
+  - `ExtendStart`: limits of 10 and 30: never sent; 31 and 300: sent once at
+    the first call, with the exact datagram; `EAGAIN` and another error:
+    again after 100 ms with a value that is smaller by that time, no exit;
+    not sent once `Ready` has been, in particular if the table is present at
+    startup;
+  - `Client`: `active_generation` not 0; every `Lost`; the version mismatch;
+  - `AgentLoop`: the reconnect times for each `Lost`; `wake_at`, never later
+    than 10 s, also during the 60 s after a version mismatch;
+  - `HangCheck`: 29 unchanged ticks, 30, a change in between, the counter
+    wrapping around;
+  - `WATCHDOG=1` in the Helper's loop: `EAGAIN` for 25 s, then success: tried
+    every 100 ms, no exit, next one 10 s after the success; another error:
+    next attempt 10 s later;
+  - `STATUS=` in the Helper's loop: at most one per second, the last text
+    wins, a failed one is sent again;
+  - `helper_status`: every combination of `protected`, host ID, failsafe,
+    generation and connection; `protected` 0 always gives a text that begins
+    `UNPROTECTED`;
+  - `NoticeLog`: each kind's first failure, later ones, and after `sent`;
+  - (#42) `resolve_pending` and `repair`: every row of D9, equal and smaller
+    generations included; `repair` never chooses a ruleset with another
+    digest than the reported one, in particular not the one being sent;
+  - (#42) with `Machine` and `NftBackend` over the fake kernel: commit G1, then
+    G2 pending with its answer lost: (a) the Helper kept running: renamed;
+    (b) the Helper restarted, marker G2: the pending one is accepted (case
+    d) and renamed; (c) the table absent: G2 is applied, not G1; (d) the
+    pending one is refused, once each with `APPLY_FAILED`, `bad_host_id` and
+    an unknown key: G1 follows, the file stays, and after the next restart
+    of the Helper G2 is tried again and succeeds; (e) two connections lost:
+    G1 follows, the file stays, no third attempt until the Network Agent
+    restarts; (f) G3 committed but not saved, neither as `ruleset.bin.new`
+    nor by a repair: G2's file stays, and after a reboot G2 is tried before
+    G1; once G3 is saved as `ruleset.bin`, G2's file is deleted; (g) the
+    rename of G2
+    fails, G3 arrives: G2 is saved first, or G3 does not overwrite it;
+    (h) G2 confirmed but not saved, G3 sent and refused: G2 is what is
+    saved; (i) the order of the file work, recorded by a stand-in: file
+    sync, rename and directory sync all come before `SYNC_BEGIN`, and a
+    directory sync follows the rename to `ruleset.bin`;
+  - `Privileges`, the datagrams, the host-ID text;
+  - the dependency list of `surma-helper` (D11);
+  - the unit files, once they exist (#55): values this ADR pins.
+- **Tier 2** (Linux, as in `docs/development.md`):
+  - a listening socket made by the test: `Listener` checks, wrong UID, a
+    connection already hung up, a second connection, reconnect;
+  - the built `surma-helper` with a listening socket as standard input: a
+    client commits, disconnects and connects again, and the table is
+    repaired in between;
+  - `connect_helper` with a wrong peer UID, no listener and a full queue;
+  - commit G2, restart the Helper, the reload sends G2: the Network Agent
+    side starts with G1 in `ruleset.bin`, the file is replaced by G2, the
+    Helper side is created anew, and the same running Network Agent side
+    offers G2 on its next connection (in #29 the test writes the file; from
+    #42 on the Network Agent does);
+  - the built `surma-agent` sends nothing to a socket named by
+    `NOTIFY_SOCKET`; `start_watchdog` calls `on_hang` when the counter
+    stands still, and not while it moves;
+  - after `disable_core_dumps`, in a process of its own: `PR_GET_DUMPABLE`
+    gives 0, also after `clear_inheritable_and_ambient` and in a second
+    thread; `/proc/self/fd` can still be listed; its parent, a process of the
+    same user without `CAP_SYS_PTRACE`, can open its `/proc/<pid>/mem` before
+    the call and no longer after it. It must be the parent, and the first
+    attempt must succeed: where Yama restricts tracing to a process's
+    descendants, any other process is refused without this measure too, and
+    the test would show nothing;
+  - (#37) `host-id` replaced while the Network Agent runs: the next
+    connection and the next attempt to enroll use the new one; missing: no
+    attempt, and nothing written to the state directory;
+  - `create`: new; existing, unchanged; a leftover temporary file that is a
+    separate file; a leftover that is a second name of a complete `host-id`,
+    as after a crash between link and unlink: `Existed`, content unchanged;
+    a directory that cannot be written.
+- **Tier 3** (systemd in virtual machines, #57): the units themselves; boot
+  order; the commands of D3; both watchdogs; each stop alone; the
+  boot wait limit: with 10, 30 and 60 s and no Network Agent, the network
+  starts at that time; with 60 s and a Helper stopped after its message, at
+  75 s; stopped before it, at 45 s; upgrade; file modes; the conditions and the confinement of
+  `surma-host-id`, `io_uring_setup` refused included; SELinux; and for the
+  Network Agent's `/run`:
+  - a hostile program in place of `surma-agent` finds no socket in `/run` but
+    `/run/surma/helper.sock` (what else is there is recorded), and cannot
+    connect to systemd's notify and private sockets, the journal's sockets, `/dev/log`, D-Bus or udev; `systemctl` keeps
+    answering while it tries;
+  - it connects again after the Helper, and with it the socket, has been
+    restarted, stopped and started;
+  - it starts at boot, and when the Helper has never been started;
+  - its log lines arrive, also after a restart of the journal service;
+  - a flood of the notify socket from a program outside Surma: what happens
+    to the Helper is recorded; the kernel's rules stay.
+
+  And for each of the two services: ended with SIGABRT, on a system with
+  apport and on one with systemd-coredump, it leaves nothing in `/var/crash`,
+  in `/var/lib/systemd/coredump` or as a core file.
+- **Fuzzing** (ADR 0003): the IPC target calls `disconnect` between
+  messages and checks that the committed ruleset stays and nothing of the
+  session does.
+
+### Virtual machine results so far
+
+Run by the session on 2026-12-23: Ubuntu 24.04.5, systemd 255, kernel
+6.8.0-147, aarch64, with **Python programs standing in for Surma's**. S2, S3
+and S9 used earlier units. T1-T9 used the units of D3 as they were then,
+with the §39 list from `ProtectSystem=` to `SystemCallArchitectures=`, and
+these differences: `host-id` directly in `/etc/surma` with
+`ReadWritePaths=/etc/surma`; `RestrictAddressFamilies=AF_UNIX` and no
+`SystemCallFilter=` for the oneshot; a ready limit of 20 s and
+`TimeoutStartSec=30s`.
+
+| | Result |
+|---|---|
+| S2 | Only `surma-agent` could connect; `surma-helper` and `nobody` got "permission denied". Neither service user could delete the socket or create a file in `/run/surma`. |
+| S3 | The Helper saw the Agent's user; the Agent saw PID 1 and UID 0. |
+| S9 | The Helper had `CAP_NET_ADMIN` in every set, the Agent none in any. |
+| T1 | `stop surma-helper`, 60 s with the Agent retrying and restarted once: it stayed stopped, and `systemctl` gave no warning. |
+| T2 | Start and restart of the Helper and restart of the target worked each time. |
+| T3 | Helper killed 20 times: 20 restarts; the Agent reconnected 20 times without restarting. |
+| T4 | The Helper kept its process ID while the Agent was killed, frozen and stopped. |
+| T5 | Helper alone: ready after 20 s, the stand-in's value; no restart loop. |
+| T6 | Reboot with both enabled: no failed unit, the Helper active 0.12 s before `network-pre.target`. |
+| T7 | ID created only with a token, no existing ID and an empty state directory. Killed half-way: no `host-id`. An existing ID was kept. The stand-in left no visible file; a leftover temporary name was not checked separately. |
+| T8 | Token placed after the first start, then the target restarted: ID created before the Helper read it, mode 0640 root:surma. The oneshot's capability sets were empty. |
+| T9 | `try-restart` left a stopped Agent stopped. |
+
+A second run by the session on 2026-12-23, on the same machine, used the
+units exactly as in D3 with the list of spec §39, but without `@aio` in the
+oneshot's filter, which was added afterwards. The oneshot and one Helper
+stand-in were small Rust programs (rustc 1.98.1), the rest Python.
+
+| | Result |
+|---|---|
+| V1 | A deliberately hostile oneshot: writing `surma.conf` and creating `failsafe.conf` or a key gave "read-only file system"; reading the token "permission denied"; connecting to `/run/systemd/private` and to the D-Bus system socket, and signalling PID 1, "operation not permitted". |
+| V2 | A Rust program starts, runs and logs under the oneshot's filter. |
+| V3 | Oneshot ended half-way: the temporary file stayed, no `host-id`. The next run replaced it and created the ID, 0640 root:surma. |
+| V4 | `/etc/surma` read-only (bind mount): the oneshot failed, both services started. |
+| V5 | `surma-agent` could read `surma.conf`, `host-id` and the token, not `ruleset-keys/`. `surma-helper` could read `surma.conf`, `host-id` and `ruleset-keys/`, not the token. `nobody` could read none of them. |
+| V6 | A Rust program with `StandardInput=socket` accepted a connection, served it, and accepted again after a restart of the Agent. `ProcSubset=pid` did not hinder it. It was denied `/var/lib/surma`. |
+| V7 | Helper alone: not ready at 28 s, ready at 30.3 s, by the journal. |
+| V8 | Helper frozen 1 s after its start: systemd ended it at 45 s and started it again 5 s later. |
+| V9 | Reboot with the Agent disabled: the Helper active 32.8 s after boot, `network-pre.target` right after it, no failed unit. |
+| V10 | Reboot with both enabled: the Helper active 0.05 s before `network-pre.target`, no failed unit. |
+
+A third run by the session on 2026-12-23, on the same machine. In F1-F3 a
+hostile Rust program ran as `surma-agent.service`.
+
+| | Result |
+|---|---|
+| F1 | Units as in V1-V10, 16 threads sending 2,000-byte datagrams to `/run/systemd/notify`: systemd stopped answering for the whole host. `systemctl start`, `stop`, `kill` and `show` failed with timeouts until the machine was shut down about 28 minutes later. |
+| F2 | In F1, the Helper stand-in, sending `WATCHDOG=1` every 10 s without a short retry, missed up to 120 s of watchdogs. It was not ended, because systemd was too busy, and it kept running. |
+| F3 | With `Type=exec`, `NotifyAccess=none`, no `WatchdogSec=`, and `InaccessiblePaths=` on `/run/systemd/notify`, `/run/systemd/private`, `/run/systemd/journal`, `/run/dbus` and `/run/udev`: every attempt to connect to these and to `/dev/log` gave "permission denied", and `systemctl` kept answering. Logging through standard error worked, and so did looking up `localhost`. The sockets of uuidd, snapd, systemd-resolved and others in `/run` could still be reached. |
+| F4 | The same unit with a watchdog thread in the program: a main loop that hung was ended after 30 s, and systemd started the program again after 5 s. A program frozen with SIGSTOP was not restarted. |
+| F5 | `kernel.io_uring_disabled` was 0. With the oneshot's filter as in V1-V10, `io_uring_setup` succeeded. With `@aio` denied as in D3, it gave "operation not permitted", and the ID was still created. |
+| F6 | `surma-helper` could read `failsafe.conf` and not `ca.pem`; `surma-agent` the reverse. |
+
+A fourth run by the session on 2026-12-23, on the same machine, used the
+units and the `tmpfiles.d` file exactly as in D3, except `LimitCORE=0`, which
+was added afterwards because of G6. All stand-ins were Rust programs.
+
+| | Result |
+|---|---|
+| G1 | In the Agent's `/run` there were only `surma` and a directory `systemd`. `/run/systemd/notify`, `/run/systemd/private`, the journal's sockets, `/dev/log`, D-Bus and snapd: "no such file or directory". Writing in `/run` and `/run/surma`: "read-only file system". Connecting to `helper.sock` through the read-only bind mount worked. |
+| G2 | After a restart and after a kill of the Helper, the Agent connected again through the bound directory without restarting, 0.3 s after the Helper was ready. |
+| G3 | A hung main loop: the watchdog thread ended the Agent after 30.6 s, and systemd started it again 5 s later. The thread ran without a seccomp filter. |
+| G4 | The `tmpfiles.d` file, applied by hand and at a reboot: no failed unit, the Helper active before `network-pre.target`, the Agent connected. |
+| G5 | The user `nobody` flooded `/run/systemd/notify` for 50 s with 16 threads. `systemctl` did not answer during the flood and did afterwards. A Helper without the short retry had five failed `WATCHDOG=1` in a row; it was not ended during the flood, but by the watchdog at about its end, and then restarted. With the 100 ms retry every `WATCHDOG=1` got through, after 1 to 14 failures, with a longest gap of 11.5 s, and the Helper was not restarted. |
+| G6 | Stand-ins that ended with SIGABRT had their memory written to `/var/crash` by apport (`kernel.core_pattern` was a pipe), readable by the service user. |
+| G7 | `io_uring_setup` in the oneshot was refused again, as in F5. |
+
+A fifth run by the session on 2026-12-23, on the same machine and therefore
+with systemd 255 only. H1-H3 used a small Rust program in a `Type=notify`
+unit with `TimeoutStartSec=45s`, not the units of D3.
+
+| | Result |
+|---|---|
+| H1 | Limits of 10, 30 and 60 s: ready after 10, 30 and 60 s. With 60 s the program sent one `EXTEND_TIMEOUT_USEC=` of 75 s at its start. |
+| H2 | Limit 30 s, the program hung: systemd ended it at 45 s. |
+| H3 | Limit 60 s, the program hung after the message: it had not been ended at about 75 s, when the observation stopped. The expected end was not seen. |
+| H4 | A program that ended with `abort()` without the measures of D7 left a file in `/var/crash` (apport). With `PR_SET_DUMPABLE` 0 and `LimitCORE=0` together it left none. |
+
+**Not tested:** that systemd ends a Helper that hangs after
+`EXTEND_TIMEOUT_USEC=`, and when; a boot with a limit other than the default;
+each of the two measures against core dumps alone, and both with
+systemd-coredump; the watchdog thread
+under a seccomp filter; a flood longer than 50 s with the 100 ms retry;
+systemd 249 and 252; RHEL 9 with SELinux; the real programs; an `/etc` that
+is read-only as a whole.
+
+## What this ADR supersedes
+
+- **ADR 0001:**
+  - `HELLO` once per process: now once per connection.
+  - Assumptions 29 and 40, where they end the process: now they end the
+    connection.
+  - Assumption 71 (one executable, so the versions cannot differ): no longer
+    true. D5's version rule replaces it.
+  - The wire format, the generation rule and every other decision stay.
+- **ADR 0002:**
+  - N3's statement of what the loop polls: the listening socket is added.
+  - Where a fatal outcome "restarts the unit" through shared fate, it now
+    restarts the Helper only.
+  - `agent_uid` is the owner of the socket file (D4), not the process's own
+    UID.
+- **ADR 0003:**
+  - The reasoning of the `agent_inputs` target that the service user writes
+    `host-id`. The target stays.
+  - The IPC target gains disconnects.
+- **ADR 0004:**
+  - D1's scope line for #29; D2 (crates, features); D3 (start order).
+  - D4: the name `agent.conf`, and the location, owner and reasoning of
+    `host-id`. The known and interpreted keys gain `[timers]
+    boot_wait_limit`. The grammar and the file checks stay.
+  - D5: where the loop returns an `Exit` for the channel or the heartbeat,
+    and `R`, which gains the boot wait limit. The order of work stays.
+  - D6 (the combined loop) ends.
+  - D7: the exits; the rule for `active_generation`; the version check. The
+    rest stays.
+  - D8: the notices gain `STATUS=` and `EXTEND_TIMEOUT_USEC=`. Only the Helper sends notices and reads
+    `NOTIFY_SOCKET`.
+  - D9: codes 20-23 are retired, 24 is new.
+  - D10: `side=` in `channel_failed` names the service; the exit lines for a
+    lost channel become lines for a lost connection (D7).
+  - D10, A45: an unusable `host-id` is logged as an error, no longer as a
+    warning. The file is now created by root, so this is a fault an
+    administrator must repair, not something the service user can cause.
+  - D5 B.4 and A6: a failed `WATCHDOG=1` is tried again (D6). A41: the
+    level rule for repeated failures.
+  - D3 step 7: the saved ruleset is read and the session ID drawn before
+    every connection, not once.
+  - D14 and A35: answered by this ADR. D14's "no threads" now holds for the
+    Helper only.
+  - A15, A18, A38, A39 and A45, where they concern `host-id`,
+    `/var/lib/surma` as the Helper's input, or `agent_uid`.
+  - U1 (crates) and U2 (features) are extended. U7 stays: no
+    controller-facing code merges before #29.
+
+## User decisions
+
+- **U1. Two services with separate users** (2026-12-23): "Separate users.
+  Have the systemd make sure the unix socket file and its containing
+  directory are secure."
+- **U2. Groups** (2026-12-23): "own default groups, surma only as an extra
+  group".
+
+Also on 2026-12-23, "yes" to each of:
+
+- **U1a.** Two program files.
+- **U2a.** The rustix features `std` and `thread` (D11).
+
+The user answered six further questions on 2026-12-23 with "yes to all six,
+have architect write the spec changes". As the session put them:
+
+- **U3.** A tiny program may run as root once to create `host-id`. It has no
+  network access and ends immediately. "As root it could change the ruleset
+  keys in /etc/surma, so systemd makes those read-only for it."
+- **U4.** If `host-id` is deleted on an enrolled host, Surma refuses to
+  create a new one. The administrator restores it from the controller, or
+  enrolls the host again.
+- **U5.** The two services are fully independent. The package restarts
+  whichever of them are running after an upgrade. The user was told that a
+  Helper that is faulty but not frozen is no longer restarted when the
+  Network Agent stops.
+- **U6.** Boot may continue if no rules could be installed in time; the
+  Helper then reports that the host is unprotected. The limit is 30 s, so
+  that the network never starts earlier than before. (U10 makes the limit
+  configurable; 30 s is the default.)
+- **U7.** An enrollment token must name its host where the controller cannot
+  check the host's address.
+- **U8.** Three relaxed rules: the Network Agent may report its own health to
+  systemd; the Helper may keep the listening socket systemd gives it; the
+  Helper's watchdog no longer depends on the Network Agent being connected.
+  The design no longer uses the first of the three (U11).
+
+Later on 2026-12-23 the user answered Q1, Q2, Q3 and Q5:
+
+- **U9. File locations** (Q1): "Better put everything in etc under /etc/surma
+  and make separate /etc/surma-controller".
+  - All of the agent's configuration is under `/etc/surma`;
+    `/etc/surma/identity/host-id` is too. The controller's is under
+    `/etc/surma-controller`.
+  - The answer does not mention the other locations. The session had proposed
+    them in the same question, and the user did not object: the socket
+    `/run/surma/helper.sock`, state in `/var/lib/surma`, and no status files.
+  - The name `surma.conf` is not in the answer either. It comes from the
+    user's own question: "Where to put the configuration, socket file and
+    possible status files? /etc/surma/surma.conf, /var/run/surma for the
+    socket /var/db/surma or something?"
+  - The session proposed in the same question that `failsafe.conf`,
+    `ruleset-keys/` and the token stay separate files, each readable by one
+    service only. The answer does not mention this.
+- **U10. How long the network may wait** (Q2): "yes, but can we make it
+  configurable?" The yes is to up to 45 s if the Helper hangs before it is
+  ready, and up to 30 s more on the start that creates the host ID. D6 has
+  the setting; its name, bounds and working are my design.
+- **U11. The Network Agent without access to systemd** (Q3). In U8 the user
+  had allowed it to report its own health to systemd. A test then showed that
+  a program that can do so can also stop systemd from answering for the whole
+  host (F1), so the design takes the access away and lets the Network Agent
+  watch itself (D6).
+  - The user's words: "If that's better that way. What happens if agent gets
+    stuck somehow?" The approval thus has a condition, that it is better.
+  - The session answered: a hung main loop is ended by the agent's own
+    watchdog after about 30 s, and systemd restarts it 5 s later; an agent
+    frozen as a whole is not restarted, and the Helper's status and the
+    controller show that it is missing; the Helper keeps guarding the rules.
+    The session said that it regards this as better and records it as
+    approved.
+- **U12. A ruleset that never gets an answer** (Q5): "yes". After three sends
+  in a row without an outcome, the controller stops sending that ruleset and
+  alerts an operator (`docs/controller-recovery-design.md`, Sends without an
+  outcome). The number three, a default, is my choice.
+
+Everything else in this ADR is a design decision of its author, not the
+user's.
+
+### Open questions
+
+The other questions are answered (U9 to U12); Q4 keeps its number.
+
+- **Q4. A certificate lost at enrollment.** If the controller has used up the
+  token and its answer does not arrive, the host cannot enroll with that
+  token again, and an administrator has to provide a new one (D8). I had
+  proposed that the same host may fetch its certificate once more with the
+  same token. The user answered: "This must be investigated more thoroughly".
+  The investigation is not finished. The proposal is not part of the design.
+
+## Assumptions
+
+Each item is my own judgement, not a requirement from the user, the issue,
+the spec or an earlier ADR.
+
+- **A1.** The numbers: `Backlog=8`; `ACCEPT_INTERVAL` 100 ms;
+  `ACCEPT_RETRY` 1 s; `RECONNECT_INTERVAL` 1 s; `VERSION_RETRY_INTERVAL`
+  60 s; `WATCHDOG_RETRY_INTERVAL` 100 ms; `STATUS_INTERVAL` 1 s;
+  `PENDING_ATTEMPTS` 2; `TimeoutStartSec=` 45 s for the Helper and 30 s for
+  the other two (accepted by the user for the Helper and `surma-host-id`,
+  U10); `boot_wait_limit` from 10 to 300 s; `EXTEND_RETRY_INTERVAL` 100 ms.
+  The default of 30 s is the user's.
+- **A2.** The boot wait limit counts from the start of the process, not from
+  the start of the unit's job, which is slightly earlier.
+- **A3.** On a first start, `surma-host-id` may take up to 30 s before the
+  Helper starts, if the kernel's random generator is not seeded. The network
+  waits for both. This can happen once per host.
+- **A4.** The unit and program names, the status texts, and exit code 24.
+- **A5.** The Helper learns the Network Agent's UID from the socket file.
+  Looking up the name would need a parser for `/etc/passwd` or the C
+  library's name service in the privileged process.
+- **A6.** Root is refused as a peer. Nothing of Surma's connects as root,
+  and tests use their own UID.
+- **A7.** The Helper accepts the first connection, not the newest.
+- **A8.** A version mismatch leads to retries, not to an exit. An exit would
+  help only if the Network Agent is the older of the two.
+- **A9.** `/var/lib/surma` not being empty is the sign of an enrolled host. A
+  stray file there prevents the creation of an ID, which is reported and
+  easily repaired. The opposite mistake would be silent.
+- **A10.** The condition on the token names the default path. A host whose
+  `surma.conf` sets another `token_file` needs a drop-in for the unit, or a
+  `host-id` supplied in advance.
+- **A11.** `host-id` is a version 4 UUID. The Helper and the controller
+  accept any 16 bytes that are not all zero.
+- **A12.** A failed `STATUS=` is tried again once per second and never ends
+  the process.
+- **A13.** If `ruleset.bin.new` cannot be written, the commit goes ahead.
+- **A14.** While the Helper holds no ruleset, a pending `ruleset.bin.new` is
+  tried before `ruleset.bin` (D9), although nothing shows that it was
+  committed: it is signed for this host, newer than `ruleset.bin`, and the
+  controller wanted it in force. My first version deleted it. That was
+  wrong: it could have thrown away the ruleset in force and brought back an
+  older one.
+  - It is kept after every refusal, not only after those whose cause is
+    known to lie elsewhere. A refused attempt costs little and changes
+    nothing, and a list of codes could be wrong.
+  - The attempts are counted in memory only, so a restart of the Network
+    Agent starts the count again. A ruleset that makes the Helper fail then
+    costs up to two failures of the Helper at every boot, until a newer
+    ruleset is committed. If the Helper fails before it is ready, boot
+    continues without waiting for it (spec §4).
+- **A15.** The Network Agent reports a missing Helper to the controller
+  (`AgentStatus.helper_state`), and the controller sends no ruleset while it
+  is missing (`docs/controller-recovery-design.md`, The helper is missing).
+- **A16.** The Helper needs no more than the listener and one connection at
+  a time; both are created by it or given to it.
+- **A17.** `BEAT_INTERVAL` 10 s, one look per second and `HUNG_TICKS` 30
+  give the Network Agent the same 30 s as systemd's watchdog gave it.
+- **A18.** `abort()` rather than an exit code: `exit()` runs code that can
+  wait for a lock which the hung loop holds. SIGABRT would normally leave a
+  core dump; D7 prevents that.
+- **A19.** A host whose answer was lost at enrollment keeps its ID and key,
+  and the controller accepts both again with the new token (D8).
+- **A20.** The codes `state.ruleset_not_saved`,
+  `state.older_ruleset_restored` and `state.host_id_mismatch`.
+
+## Consequences
+
+- The rules are repaired while the Network Agent is down, restarted or
+  upgraded.
+- An administrator can treat the two as ordinary services.
+- Operators have new steps: place the token before `surma.target` starts, or
+  restart it afterwards; restart both services after replacing files by
+  hand; reset clones; restore a lost `host-id` from the controller.
+- The Helper gains the code that accepts and drops connections. I estimate
+  100 to 150 lines in the loop and the listener and about 10 in
+  `surma-ipc`, from reading the present code.
+- Until #29-#34 are complete, the single-process build must not be shipped
+  (spec §57).
+
+## Open items
+
+- **O1.** The answer to Q4.
+- **O2.** #31 and #32: how much of Landlock and seccomp is left to systemd
+  for the first release. #32 also denies io_uring to both services (D3).
+- **O3.** Clones of an enrolled virtual machine: the controller should
+  notice two hosts with one certificate.
+- **O4.** Whether the programs in `/usr/lib/surma` get the right SELinux
+  label on RHEL 9, and which domain the services run in.
+- **O5.** The remaining virtual machine tests ("Not tested" above), on
+  systemd 249 and 252 first: automatic restarts and the socket's `PartOf=`
+  depend on the version.
+- **O6.** A saved ruleset that stays stale because the Network Agent
+  restarted before it could repair the copy (D9). The controller could send
+  the ruleset again for saving only. Nothing is designed for this.
+- **O7.** How the Network Agent finds the controller, by name or by the
+  configured addresses (#41; D6, Name resolution).
+- **O8.** A ruleset refused for a passing reason, for example
+  `APPLY_FAILED` because the kernel was out of memory, is not sent again
+  while the stream stays open: the controller sends a snapshot at most once
+  per stream for each active generation. The host then keeps its older
+  ruleset until the next stream or the next ruleset. This gap is older than
+  this ADR. Nothing is designed for it.
+
+## Sources
+
+Read by me through a tool that summarises pages, so short quotations were
+checked and whole files were not:
+
+- systemd v249, https://raw.githubusercontent.com/systemd/systemd/v249/:
+  - `src/core/socket.c`, `src/shared/socket-label.c`: who creates the
+    directory and the socket, when the owner is set, a pending stop
+    refuses connections, and the socket cannot start while its service
+    runs;
+  - `src/core/unit-dependency-atom.c`, `src/core/transaction.c`,
+    `src/core/job.c`, `src/core/unit.c`, `src/core/service.c`: `PartOf=`
+    passes on stops and restarts; `StopPropagatedFrom=` also acts on an
+    unexpected stop; the order of restarts; which notification fields are
+    handled, and that `NotifyAccess=main` compares the sender's PID;
+  - `src/core/manager.c`: a notification is assigned to a unit by the
+    sender's PID; there is one notify socket, a datagram socket at
+    `systemd/notify` in the runtime directory; one message is read per
+    dispatch, with priority "normal minus 8", ahead of ended processes
+    (minus 7) and signals (minus 6);
+  - `src/core/service.c`: `NOTIFY_SOCKET` is not set for the main process if
+    `NotifyAccess=none`;
+  - `src/core/service.c`, `man/sd_notify.xml`: `EXTEND_TIMEOUT_USEC=` moves
+    a running timeout to the given time from now, only ever to a later
+    moment; 0 and an invalid number have no effect; the first message must
+    arrive before the original timeout is over;
+  - `src/core/namespace.c`: the source of a bind mount is looked up in the
+    host's tree, and a missing source without `-` is an error;
+  - `src/coredump/coredump.c`: systemd-coredump stores nothing if the
+    process's core limit is below one page;
+  - `src/shared/condition.c`: the conditions of D8;
+  - `src/shared/seccomp-util.c`: the members of `@network-io`, `@process`,
+    `@aio` (which includes the three `io_uring_` calls) and
+    `@system-service` (which includes `@aio`);
+  - `src/systemctl/systemctl-util.c`: the warning names only active
+    triggering units;
+  - `man/systemd.exec.xml`: `StandardInput=socket`; `ReadWritePaths=` inside
+    read-only trees; `ProtectSystem=strict`; `RestrictAddressFamilies=none`,
+    which does not affect sockets passed in;
+  - `man/systemd.socket.xml`, `man/systemd.unit.xml`,
+    `man/systemd.service.xml`, `man/sysusers.d.xml`.
+- Linux v5.15, https://raw.githubusercontent.com/torvalds/linux/v5.15/:
+  - `net/unix/af_unix.c`: connecting needs write permission on the socket
+    file; what `SO_PEERCRED` shows on each side;
+  - `drivers/char/random.c`, `lib/uuid.c`: `/proc/sys/kernel/random/uuid`
+    does not wait for the generator to be seeded; `getrandom()` does;
+  - `fs/coredump.c`: a non-dumpable process is not dumped, by file or pipe;
+    `RLIMIT_CORE` does not limit a pipe;
+  - `kernel/ptrace.c`: tracing a non-dumpable process needs
+    `CAP_SYS_PTRACE`, and a process may always see itself;
+  - `kernel/cred.c`: when the setting is reset; `fs/proc/base.c`,
+    `fs/proc/fd.c`: who owns the files in `/proc/<pid>`, and access to one's
+    own `fd`.
+- PR_SET_DUMPABLE(2const),
+  https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html.
+- unix(7), https://man7.org/linux/man-pages/man7/unix.7.html.
+- rustix 1.1.6 sources (crates.io archive, as locked): `accept_with`,
+  `socket_peercred`, `socket_acceptconn`, `getsockname`, `ioctl_fionbio`,
+  `capabilities`, `set_capabilities`, `clear_ambient_capability_set`,
+  `capability_is_in_bounding_set` and `no_new_privs` are safe functions; so
+  are `set_dumpable_behavior` and `dumpable_behavior` in the module
+  `process`, whose feature is already enabled.
+
+## Not verified
+
+1. Everything listed as not tested above.
+2. That `StopPropagatedFrom=` cancels the automatic restart (D3).
+3. How the Helper's retry every 100 ms fares under a flood that is longer or
+   stronger than G5. That the order in which systemd serves its queues is the reason for F1 is my
+   reading of its source, not a measurement, and so is the opinion that CPU
+   and task limits would not prevent it.
+4. unix(7) describes `SO_PEERCRED` for stream sockets. The source and test
+   S3 show that it works for `SOCK_SEQPACKET`.
+5. What systemd does with `SocketBindDeny=` on a kernel without support for
+   it.
+6. That the real Helper runs with `ProcSubset=pid`; a small Rust program did
+   (V6).
+7. That connecting to a socket through a read-only bind mount, and connecting
+   again after the Helper was restarted, work on the baseline kernels and
+   systemd versions as they did in G1 and G2.
+8. That Landlock does not restrict connecting to a socket by its pathname on
+   the baseline kernels, which the Network Agent does after its lock-down.
+9. How long blocking `getrandom()` takes at early boot (ADR 0004, Not
+   verified 5).
+10. The issue texts, which I cannot read. The issue numbers are those of
+    ADR 0004.
+11. That io_uring reaches sockets past systemd's filters on the baseline
+    kernels. F5 shows only that a ring could be created. The rest I take
+    from the way seccomp works (it sees the system call, not the operations
+    in the ring) and from the reviewer. Denying it costs these programs
+    nothing.
+12. That systemd has no listening socket outside `/run` or in the abstract
+    namespace on the supported versions. I saw the paths of the notify
+    socket in v249 only.
+13. That apport respects `LimitCORE=0`. I take it from the session. The
+    design does not depend on it, because the kernel does not start apport
+    for a non-dumpable process.
+14. What the directory `systemd` in the Agent's `/run` (G1) is for, what
+    makes it, and all of its contents. Only this was observed: it is there,
+    and none of the sockets tried could be reached.
+15. `EXTEND_TIMEOUT_USEC=` in a running systemd other than 255. For v249, D6
+    rests on the source alone. With 255, a start of 60 s was not ended at
+    45 s (H1); the end of an extended start was not seen (H3).
+16. Whether other units have time limits of their own that a long
+    `boot_wait_limit` exceeds, for example a file system on a device that
+    appears only with the network. An administrator who sets more than the
+    default should test a boot in which nothing is restored.
