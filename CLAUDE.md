@@ -79,6 +79,13 @@ diff/commit, resolving a merge conflict) and to editing `CLAUDE.md`,
 `CHANGES`, agent definitions, and non-code governance docs it owns
 directly.
 
+**Deleting files.** No agent can delete a file, so the session does it, test
+files included (the user's decision of 2026-12-23, an exception to the rule
+above). It deletes only files that both the approved brief and the worker's
+report name as moved or removed, and does so before it collects the evidence
+for `supervisor`, whose brief lists them. If the two lists differ, it deletes
+nothing and asks the user.
+
 **Which coder.** `coder` (Opus) takes every critical coding task;
 `junior-coder` (Sonnet) takes the simple ones. They have the same tools,
 write scope and guard. This is the user's decision of 2026-12-21. A task
@@ -182,6 +189,15 @@ tagged version), not after each change. This is the user's decision of
    Dependabot pull request, goes to `senior-security-auditor` before it
    merges. A bad one runs on developers' machines and in CI long before a
    release.
+   One exception (the user's decision of 2026-12-23): a change that only
+   adds internal crates of this repository, with the entries through which
+   its other crates use them, needs no separate audit, provided the
+   session has verified before the merge that no `Cargo.lock` entry with a
+   `source` or `checksum` is added, removed or changed, that no outside
+   package changes version, and that
+   `cargo tree -e features` shows no outside feature that was off before.
+   If any of these fails, the change is audited. `reviewer` and the release
+   audit still cover it.
 3. No other change is audited unless the user asks. `security-auditor`,
    the same review on a weaker model, is used only when the user asks for
    it.

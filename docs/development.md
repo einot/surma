@@ -20,11 +20,12 @@ toolchains and dependencies, below).
 
 This guide describes the code on `main` as it is today: one agent program,
 `surma-agent` (ADR 0004). **Planned, not yet true:** issue #29 splits it into
-two services (ADR 0005). The pull request that implements it updates this
-guide. Then:
+two services (ADR 0005). The pull requests that implement it update this
+guide. The first of the five is done: the library `surma-agent-io` holds the
+Linux code that the programs will share. Still to come:
 
-- the workspace gains the crates `surma-agent-io`, `surma-helper` and
-  `surma-host-id`, and the Tier 2 commands name them too;
+- the workspace gains the crates `surma-helper` and `surma-host-id`, and the
+  Tier 2 commands cover the new crates too;
 - each shipped program is built by itself (`cargo build -p <crate>`), so that
   a feature one of them needs is not switched on in another;
 - `agent.conf` is called `surma.conf` (ADR 0005, U9).
@@ -176,7 +177,7 @@ shipped agent. There is no cargo-fuzz: the targets are built with plain
 | `ruleset_verify` | `surma_ruleset::verify` and `verify_digest` | 4161 |
 | `ruleset_validator` | `surma_ruleset::Validator`, records in any order | 4096 |
 | `ipc_frame` | `surma_ipc::Machine::handle`, one message in a prepared state | 300 |
-| `ipc_session` | `surma_ipc::Machine::handle`, a sequence of messages | 8192 |
+| `ipc_session` | `surma_ipc::Machine::handle` and `disconnect`, a sequence of messages | 8192 |
 | `nft_acks` | `surma_nft::AckCollector`, the replies to a batch | 1024 |
 | `nft_events` | `surma_nft::classify_events` and `NetlinkKernel::drain_events` | 4096 |
 | `nft_marker` | `surma_nft::Marker::parse` and `encode` | 128 |
@@ -592,9 +593,9 @@ machine.
 
 ### Check the Linux-only code on macOS
 
-`surma-nlsock` and the Linux part of `surma-agent` are empty on macOS, so
-check them for the Linux targets. This
-needs no linker and no virtual machine:
+`surma-nlsock`, the Linux part of `surma-agent` and most of `surma-agent-io`
+(all but a part of its logging) are empty on macOS, so check them for the
+Linux targets. This needs no linker and no virtual machine:
 
 ```bash
 rustup target add --toolchain 1.98.1 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu

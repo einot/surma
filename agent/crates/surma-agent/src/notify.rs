@@ -7,8 +7,9 @@ use rustix::net::{
     AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, send, socket_with,
 };
 use surma_agent_core::{Notice, NotifyTarget};
+use surma_agent_io::errno;
 
-use crate::sys::{EIO, errno};
+use crate::sys::EIO;
 
 /// An `AF_UNIX`, `SOCK_DGRAM`, close-on-exec socket connected once to the
 /// notify socket, and only written to (ADR 0004 D8).

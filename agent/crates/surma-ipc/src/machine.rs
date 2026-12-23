@@ -7,7 +7,8 @@
 //! heartbeat, unless no session exists once it has been handled: before
 //! HELLO, only the HELLO that establishes the session restarts it (§24,
 //! §41). Any non-OK response while a ruleset is being staged discards it
-//! (§23).
+//! (§23). When the connection ends, [`Machine::disconnect`] resets what
+//! belongs to it and keeps the committed ruleset (§23; ADR 0005 D5).
 
 use alloc::vec::Vec;
 use core::hint::black_box;
@@ -92,7 +93,7 @@ pub struct Machine {
     state: State,
     /// All zero until a `HELLO` has been accepted (§21).
     session: [u8; 16],
-    /// The last consumed request ID; 0 at the start (§22).
+    /// The last consumed request ID; 0 when a connection starts (§22).
     last_request_id: u64,
     /// A `STARTUP_COMPLETE` was accepted (§19).
     startup_accepted: bool,
@@ -344,6 +345,19 @@ impl Machine {
             status: answer.status,
             heartbeat,
         }
+    }
+
+    /// The connection has ended (ADR 0005 D5). Discards the staged ruleset,
+    /// sets the session ID to all zero and the last request ID to 0, and
+    /// returns to NO_SESSION. Keeps the committed ruleset and whether a
+    /// STARTUP_COMPLETE was accepted. Calls nothing on any backend. Calling
+    /// it again changes nothing.
+    pub fn disconnect(&mut self) {
+        self.staging = None;
+        self.staged.clear();
+        self.session = [0; 16];
+        self.last_request_id = 0;
+        self.state = State::NoSession;
     }
 
     /// §24 steps 2-14. Returns the response header facts, the answer, and

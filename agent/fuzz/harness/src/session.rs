@@ -3,8 +3,8 @@
 //! (docs/linux-agent-security-spec.md §16-§24).
 
 use surma_ipc::{
-    ApplyError, Backend, Capacity, Config, Machine, RulesetView, StartupReason, Status, TableState,
-    TableView, Transport,
+    ApplyError, Backend, Capacity, Config, Machine, RulesetView, StartupReason, State, Status,
+    TableState, TableView, Transport,
 };
 use surma_ruleset::Limits;
 
@@ -209,6 +209,59 @@ fn same_capacity(now: &[Capacity; 2], first: &[Capacity; 2]) -> bool {
     (now[0] == first[0] && now[1] == first[1]) || (now[0] == first[1] && now[1] == first[0])
 }
 
+/// The machine holds the committed ruleset that the model holds. `context`
+/// says in a failure where it was found.
+fn check_committed(machine: &Machine, model: &Model, context: impl Fn() -> String) {
+    match (machine.committed(), &model.committed) {
+        (None, None) => {}
+        (Some(view), Some(m)) => {
+            let bytes = encode(&view.header, view.sets, view.elements, view.rules);
+            oracle!(
+                bytes == m.bytes
+                    && view.header.generation == m.generation
+                    && view.digest == m.digest,
+                "committed ruleset differs from the model's: {}",
+                context()
+            );
+        }
+        (a, b) => panic!(
+            "oracle: machine holds a committed ruleset: {}, model: {}: {}",
+            a.is_some(),
+            b.is_some(),
+            context()
+        ),
+    }
+}
+
+/// What must hold right after an ended connection (ADR 0005 D5). `msg` is
+/// the message of the frame that carries the disconnect, not yet handled.
+fn check_disconnected(
+    machine: &Machine,
+    model: &Model,
+    first_capacity: &[Capacity; 2],
+    msg: &[u8],
+) {
+    let context = || format!("after a disconnect, before {}", to_hex(msg));
+    oracle!(
+        machine.state() == State::NoSession,
+        "state {:?}, expected NoSession: {}",
+        machine.state(),
+        context()
+    );
+    oracle!(
+        machine.last_request_id() == 0,
+        "last request ID {}, expected 0: {}",
+        machine.last_request_id(),
+        context()
+    );
+    check_committed(machine, model, context);
+    oracle!(
+        same_capacity(&machine.record_capacity(), first_capacity),
+        "record capacity changed: {}",
+        context()
+    );
+}
+
 /// Everything §H10 asserts after one `handle`.
 struct Checked<'a> {
     msg: &'a [u8],
@@ -366,25 +419,7 @@ fn check(c: &Checked<'_>) {
         hex()
     );
     // (h) the committed ruleset.
-    match (c.machine.committed(), &c.model.committed) {
-        (None, None) => {}
-        (Some(view), Some(m)) => {
-            let bytes = encode(&view.header, view.sets, view.elements, view.rules);
-            oracle!(
-                bytes == m.bytes
-                    && view.header.generation == m.generation
-                    && view.digest == m.digest,
-                "committed ruleset differs from the model's: {}",
-                hex()
-            );
-        }
-        (a, b) => panic!(
-            "oracle: machine holds a committed ruleset: {}, model: {}: {}",
-            a.is_some(),
-            b.is_some(),
-            hex()
-        ),
-    }
+    check_committed(c.machine, c.model, hex);
     // (i) the buffers never grow.
     oracle!(
         same_capacity(&c.machine.record_capacity(), c.first_capacity),
@@ -397,7 +432,10 @@ fn check(c: &Checked<'_>) {
 /// the 42-byte table event if bit 4 of `ctl` is set, then `len` as u16 LE,
 /// then `min(len, 300, remaining)` bytes of message. A frame with bit 4 set
 /// and fewer than 42 bytes left, or with fewer than 2 bytes for `len`, ends
-/// the input.
+/// the input. Bit 5 of `ctl` (0x20) means that the connection ended before
+/// this frame: both the machine and the model are disconnected before the
+/// frame's table event and its message are handled. A frame that ends the
+/// input does not disconnect.
 pub fn run_session(data: &[u8]) -> SessionSummary {
     check_tables();
     let mut summary = SessionSummary::default();
@@ -441,6 +479,11 @@ pub fn run_session(data: &[u8]) -> SessionSummary {
         let (msg, r) = rest.split_at(n);
         rest = r;
 
+        if ctl & 0x20 != 0 {
+            machine.disconnect();
+            model.disconnect();
+            check_disconnected(&machine, &model, &first_capacity, msg);
+        }
         if let Some(ev) = &event {
             fake.apply_event(ev);
         }

@@ -9,7 +9,9 @@
   interfaces, the test plan and the virtual machine results. Amended again
   for U9 to U12: the time the network waits is configurable (D6). Amended
   for ADR 0006: the retry at enrollment and what follows from it (D2, D8,
-  Q4, A19, O1, O3), and when the failsafe is left (D5).
+  Q4, A19, O1, O3), and when the failsafe is left (D5). Amended for the
+  implementation: the interfaces a coder would have had to guess, and the
+  steps.
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -19,7 +21,8 @@
   §30, §31, §33, §35, §37-§59
 
 This ADR describes the target. Until issue #29 is implemented, the code on
-`main` is the single process of ADR 0004.
+`main` is the single process of ADR 0004, with the changes that
+"Implementation steps" gives it on the way.
 
 ## Context
 
@@ -375,9 +378,17 @@ nothing the peer says; the signature on the ruleset remains the protection.
 **Connecting.** The Network Agent connects with a non-blocking socket and
 then checks that `SO_PEERCRED` shows UID 0: on a connecting socket the
 kernel reports the process that called `listen()`, which is systemd. This
-proves that root created the socket, not that the Helper answers. A failed
-connect, `EAGAIN` for a full queue included, or a failed check is logged
-and tried again after `RECONNECT_INTERVAL` (1 s).
+proves that root created the socket, not that the Helper answers.
+A failed connect, `EAGAIN` for a full queue included, or a failed check is
+tried again after `RECONNECT_INTERVAL` (1 s). Not every attempt is logged,
+because a Helper that was stopped on purpose would fill the journal. Each of
+the two kinds of failure is logged the first time after a successful
+connection or the start, when its errno or UID differs from the one last
+logged, and again every `CONNECT_LOG_INTERVAL` (60 s) while it lasts. A
+failed connect is a warning. A failed check is an error: a process other than
+root's made the socket listen, in a directory where only root can create one,
+so something is badly misconfigured or an attack. No message is sent on such
+a connection.
 
 **One peer at a time.** A second connection waits in the queue. If the
 first belongs to a process that has died, the kernel closes it and the
@@ -716,8 +727,8 @@ notify socket would also flood the journal.
 **No core dumps.** Before anything else but the check for arguments, each of
 the three programs makes itself non-dumpable (`PR_SET_DUMPABLE` 0,
 `rustix::process::set_dumpable_behavior`) and reads the setting back. If that
-fails, it does not start (exit 10; `surma-host-id`: exit 1). The units also
-set `LimitCORE=0` (spec §39).
+fails, it does not start (exit 10). The units also set `LimitCORE=0`
+(spec §39).
 
 - *Why.* In the test, a stand-in that ended with SIGABRT had its memory
   written to `/var/crash`, readable by the service user. The Network Agent's
@@ -786,7 +797,25 @@ landlock_required`. #31 defines its check: `true` or
 
 **Exit codes** (ADR 0004, D9). `ChannelClosed` 20, `ChannelFailed` 21,
 `HelperHeartbeat` 22 and `ClientResponse` 23 are retired and their numbers
-not used again. `ListenerFailed` is 24. The others stay.
+not used again. `ListenerFailed` is 24. `HostIdFailed` is 14 and used by
+`surma-host-id` only. The others stay. All three programs use the same
+codes, and code 1 stays with the Rust runtime.
+
+`surma-host-id` ends with:
+
+| Code | When |
+|---|---|
+| 0 | the ID was created, or the name `host-id` existed |
+| 2 | an argument was given |
+| 3 | built for another operating system |
+| 10 | core dumps could not be disabled |
+| 14 | the ID could not be created: no random bytes, or a file operation failed |
+
+It does not check its own user or privileges. Its unit confines it (D8), and
+run by hand it can do no more than the user who runs it. As the only one of
+the three it can end with 0; ADR 0004's "code 0 is never used" holds for the
+services. On another operating system each program only logs the exit line
+and gives 3, whatever its arguments, as in ADR 0004, A44.
 
 **Log lines** added to those of ADR 0004, D10 (same form):
 
@@ -798,7 +827,32 @@ not used again. `ListenerFailed` is 24. The others stay.
 <3>host_id_unusable file=<label> kind=<kind> errno=<n>
 <4>saved_ruleset_stale errno=<n>
 <3>boot_wait_limit_reached protected=<0|1>
+<3>privileges_unreadable errno=<n>
+<3>privileges_unexpected uid=<n> euid=<n> no_new_privs=<0|1> effective=<hex> permitted=<hex> inheritable=<hex> ambient=<hex> bounding=<hex>
+<3>core_dumps_not_disabled errno=<n>
+<3>listener_unusable kind=<kind>
+<3>socket_file_refused kind=<kind>
+<4>accept_failed errno=<n>
+<3>listener_failed errno=<n>
+<4>connect_failed errno=<n>
+<3>wrong_listener uid=<n>
+<3>watchdog_thread_failed errno=<n>
+<5>host_id_created
+<5>host_id_exists
+<3>host_id_not_created errno=<n>
 ```
+
+`<hex>` is 16 lowercase hexadecimal digits. `connection_ended` gives
+`Closed` as `closed`, `RecvFailed` as `recv`, `SendFailed` as `send`,
+`Silent` as `silent`, `NoAnswer` as `no_answer` and `BadResponse` as
+`bad_response`, with the errno where there is one and 0 otherwise.
+`Lost::Version` gives `helper_version_mismatch` instead. `channel_failed`
+(ADR 0004, D10) stays, with `side=helper` or `side=agent`. A connection that
+had already hung up is not logged. `connect_failed` and `wrong_listener` are
+repeated at a low rate while the failure lasts (D4). `notify_failed`
+names the new notices `EXTEND_TIMEOUT` and `STATUS`. The parse error
+`BadBootWaitLimit` is logged as `bad_boot_wait_limit`. The programs write
+all lines; `surma-agent-core` writes none.
 
 The Helper logs `boot_wait_limit_reached` once, when it becomes ready only
 because the boot wait limit has passed (D6). `protected` is the value that
@@ -806,6 +860,17 @@ because the boot wait limit has passed (D6). `protected` is the value that
 
 `host_id_unusable` was a warning in ADR 0004 and is now an error. Each
 service logs it when the state changes, not at every read.
+
+The last three lines are `surma-host-id`'s. `errno` is that of the call that
+failed, or 0 if there is none. The usual exit line follows
+`host_id_not_created`, as it follows every failure. After the other two there
+is none: the program ends with 0, and the exit line is for failures. The ID
+itself is not logged.
+
+The Network Agent logs every answer (ADR 0004, D7 and D10) after each turn,
+also after the turn that ended the connection, and then `connection_ended`.
+An answer that ends the exchange is therefore still in the log, before the
+line that says so.
 
 ### D8. The host ID
 
@@ -1121,8 +1186,8 @@ to #29.
 | Crate | Content |
 |---|---|
 | `surma-agent-core` (exists) | everything pure: parsers, `HelperLoop`, `Client`, status texts, host-ID text |
-| `surma-agent-io` (new, library) | Linux code the programs share: `Channel`, `Clock`, file checks, logging, privilege queries, random bytes; also `Notifier`, which only the Helper uses |
-| `surma-helper` (new, library and binary) | the Helper: listener, start, loop |
+| `surma-agent-io` (new, library) | Linux code the programs share: `Channel`, `Clock`, file checks, logging, privilege queries, random bytes |
+| `surma-helper` (new, library and binary) | the Helper: listener, `Notifier`, start, loop. `Notifier` is here and not in the shared library, so that the Network Agent does not contain it (U11) |
 | `surma-agent` (exists, library and binary) | the Network Agent: connect, start, loop; later TLS and gRPC |
 | `surma-host-id` (new, library and binary) | D8 |
 
@@ -1132,6 +1197,14 @@ to #29.
   features one of them needs are not switched on in another. A Tier 1 test
   SHALL fail if `surma-helper`'s dependency tree in `Cargo.lock` holds a
   package outside a fixed list.
+- `surma-helper` and `surma-agent` SHALL NOT depend on each other, not even
+  as a dev-dependency. `Cargo.lock` lists a package's normal, build and
+  dev-dependencies together, so the tests that read it count all three. That
+  is intended: what only a test of the privileged program needs is also
+  code that runs on developers' machines, and a list with exceptions for
+  tests would hide a real dependency. A test's needs are therefore no reason
+  to extend the list. "Test plan" says how the two programs are tested
+  together without such a dependency.
 - `rustix` stays at 1.1.6 with the same checksum. Two features are added,
   approved by the user on 2026-12-23:
 
@@ -1143,6 +1216,13 @@ to #29.
 - Neither adds a package. The session checked on 2026-12-23 that
   `Cargo.lock` is unchanged by them, that both Linux targets pass `cargo
   check`, and that `cargo deny` passes.
+
+The unit files are in `agent/packaging/systemd/`, the others in
+`agent/packaging/sysusers.d/surma.conf` and
+`agent/packaging/tmpfiles.d/surma.conf`, beside
+`agent/packaging/modules-load.d/surma.conf`. #30 writes them, because its
+tests need them; #55 puts them into the package. A Tier 1 test in
+`surma-helper` reads them with `include_str!` and compares them with D3.
 
 ## What the relaxed rules cost
 
@@ -1298,8 +1378,10 @@ pub const PENDING_ATTEMPTS: u8 = 2;                                    // #42
 
 #[repr(u8)]
 pub enum Exit { Usage = 2, NotLinux = 3, Environment = 10, Configuration = 11,
-    KernelInit = 12, IpcSetup = 13, ListenerFailed = 24, BackendFatal = 30,
-    ReadyFailed = 31, PollInvariant = 32 }
+    KernelInit = 12, IpcSetup = 13, HostIdFailed = 14, ListenerFailed = 24,
+    BackendFatal = 30, ReadyFailed = 31, PollInvariant = 32 }
+// The end state. 20-23 go in step 4 of "Implementation steps", ListenerFailed
+// comes in step 3 and HostIdFailed in step 5.
 
 // AGENT_CONF_KEYS becomes SURMA_CONF_KEYS; "timers" gains "boot_wait_limit".
 // parse_agent_conf becomes parse_surma_conf. Same grammar.
@@ -1368,6 +1450,12 @@ impl<B: HelperBackend> HelperLoop<B> {
     pub fn message(&mut self, io: &mut dyn HelperIo) -> Result<Option<Disconnect>, Exit>;
     pub fn turn(&mut self, io: &mut dyn HelperIo, events_ready: bool)
         -> Result<Option<Disconnect>, Exit>;
+    /// Some(protected) exactly once, after `message` first found the boot
+    /// wait limit passed while none of the three cases of D6 held.
+    /// `protected` is the backend's status at that moment. The program calls
+    /// this after every turn, also one that returned Err, and logs
+    /// boot_wait_limit_reached.
+    pub fn take_limit_reached(&mut self) -> Option<bool>;
     pub fn wake_at(&self, now: Millis) -> Millis;
 }
 
@@ -1408,9 +1496,28 @@ impl AgentLoop {
     pub fn client_mut(&mut self) -> Option<&mut Client>;
     /// Some: the connection has ended, the Client is dropped, may_connect is
     /// false for Lost::retry_after(), and the caller closes the descriptor.
+    /// The answers not yet taken from the Client are kept for take_answer.
     pub fn turn(&mut self, io: &mut dyn ChannelIo) -> Option<Lost>;
+    /// The oldest answer not yet taken (ADR 0004, D7), also after the turn
+    /// that ended the connection. The program calls this until it returns None
+    /// after every turn, also one that returned Some, and before it logs
+    /// connection_ended or helper_version_mismatch.
+    pub fn take_answer(&mut self) -> Option<Answer>;
     /// Never later than `now` + BEAT_INTERVAL.
     pub fn wake_at(&self, now: Millis) -> Millis;
+}
+
+pub const CONNECT_LOG_INTERVAL: Millis = Millis(60_000);
+pub enum ConnectFailure { Io(u16), WrongPeer(u32) }                     // Copy
+/// Which failed connects are logged (D4). Pure.
+pub struct ConnectLog { /* private */ }
+impl ConnectLog {
+    pub fn new() -> Self;
+    /// The log level if this failure is to be logged now: Some(4) for Io,
+    /// Some(3) for WrongPeer. The two kinds are counted apart.
+    pub fn failed(&mut self, failure: ConnectFailure, now: Millis) -> Option<u8>;
+    /// A connection was made: the next failure of either kind is logged.
+    pub fn connected(&mut self);
 }
 
 // ---- D9 (#42) -----------------------------------------------------------
@@ -1443,6 +1550,10 @@ Behaviour per call:
 - `message` judges in this order: one received message, the heartbeat,
   the boot wait limit (readiness), `ExtendStart`, the watchdog, the status
   text. `ReadyFailed` for a full notify socket stays as in ADR 0004, D5.
+- The three cases of D6 are judged where ADR 0004, D5 judges readiness. The
+  boot wait limit is judged only in `message`, after the received message and
+  the heartbeat. `take_limit_reached` is recorded before `Ready` is sent, so
+  the line is logged even if `Ready` fails or there is no notify socket.
 - `ExtendStart` is due from the first call on, if `boot_wait_limit` is above
   `BOOT_WAIT_DEFAULT` and neither it nor `Ready` has been sent. Its value is
   `started` + `boot_wait_limit` + `START_MARGIN` - `now`; if that is not
@@ -1456,6 +1567,13 @@ Behaviour per call:
 - `AgentLoop::turn` calls `Client::turn` if connected, and nothing
   otherwise. `wake_at` is the earliest of `now` + `BEAT_INTERVAL`,
   `Client::wake_at` if connected, and the next connect if not.
+- `AgentLoop::take_answer` gives the present `Client`'s answers while
+  connected, and after the end of a connection those its `Client` still held,
+  oldest first. `connected` discards any that are left. An answer never
+  delays or prevents a reconnect.
+- A response that gives `Lost::Version` records no answer: it is judged
+  before the checks, and only a response that passed them is recorded (ADR
+  0004, D7). `helper_version_mismatch` reports it.
 - `HelperLoop` passes `Peer::OtherVersion` to `helper_status` from the end of
   a connection on which it answered `BAD_VERSION` and accepted no `HELLO`,
   until the next `accepted`.
@@ -1469,39 +1587,72 @@ Behaviour per call:
 - `Client`: with `active_generation` not 0, the phase after `Status` is
   `Steady`. A first byte other than `PROTOCOL_VERSION`, or the status
   `BAD_VERSION`, is `Lost::Version`, judged before every other check.
-- `combined_step` and `poll_timeout`'s client argument are removed.
+- `combined_step` and `poll_timeout`'s client argument are removed. This holds
+  from step 4 of "Implementation steps" on; until then both stay.
 
-### `surma-agent-io` (Linux only)
+### `surma-agent-io` (Linux only, except part of `log`)
 
-`Channel`, `Notifier`, `Clock`, `Paths`, `Owners`, `InputFile`,
-`InputErrorKind`, `InputError`, `OPEN_FLAGS` and `open_for_reading` move here
-from `surma-agent`. Changed or new:
+The module `log` with `line`, `exit` and the three constants exists on every
+operating system. Everything else is Linux only. `Channel`, `channel_pair`,
+`Clock`, `Paths`, `Owners`, `InputFile`, `InputErrorKind`, `InputError`,
+`OPEN_FLAGS` and `open_for_reading` move here from `surma-agent` unchanged.
+`Notifier` moves to `surma-helper`. Changed or new:
 
 ```rust
-impl Channel { pub fn new(socket: std::os::fd::OwnedFd) -> Channel; }
-pub fn channel_pair() -> Result<(Channel, Channel), u16>;    // tests only
+pub mod log {
+    pub const ERROR: u8 = 3;
+    pub const WARNING: u8 = 4;
+    pub const NOTICE: u8 = 5;
+    pub fn line(priority: u8, args: std::fmt::Arguments<'_>);
+    pub fn exit(exit: surma_agent_core::Exit);
+    // Linux only:
+    pub fn failure(event: &str, errno: u16);
+    pub fn refusal(event: &str, kind: &dyn std::fmt::Debug);
+    pub fn input_error(error: &crate::InputError);
+    pub fn unusable(priority: u8, event: &str, error: &crate::InputError);
+}
+/// The errno as a positive number, or 0 if it does not fit.
+pub fn errno(error: rustix::io::Errno) -> u16;
 pub fn random_bytes() -> Result<[u8; 16], u16>;              // blocking, EINTR retried
+impl InputErrorKind {
+    /// Missing for a path that does not exist, otherwise Io with the errno.
+    pub fn from_io(error: &std::io::Error) -> InputErrorKind;
+}
+/// The file checks of ADR 0004, D4 (type, owner, mode, inode, limit) for one
+/// directory or file. `file` is what the error names.
+pub fn check_directory(path: &std::path::Path, owner: u32, file: InputFile)
+    -> Result<(), InputError>;
+pub fn read_checked(path: &std::path::Path, owner: u32, limit: usize, file: InputFile)
+    -> Result<Vec<u8>, InputError>;
+
+// With surma-helper, which is the first to use them. Channel::new needs the
+// rustix feature `std`, the two capability functions need `thread`, and
+// `wait` needs only `event`:
+impl Channel { pub fn new(socket: std::os::fd::OwnedFd) -> Channel; }
 pub fn privileges() -> Result<surma_agent_core::Privileges, u16>;
 pub fn clear_inheritable_and_ambient() -> Result<(), u16>;
 /// D7: makes the process non-dumpable and reads the setting back. Used by all
 /// three programs, before they read any file. An unexpected value is EPERM.
 pub fn disable_core_dumps() -> Result<(), u16>;
-/// The file checks of ADR 0004, D4 (type, owner, mode, inode, limit) for one
-/// directory or file, used by both services' readers below.
-pub fn check_directory(path: &std::path::Path, owner: u32, file: InputFile)
-    -> Result<(), InputError>;
-pub fn read_checked(path: &std::path::Path, owner: u32, limit: usize, file: InputFile)
-    -> Result<Vec<u8>, InputError>;
 /// identity/ and host-id below Paths.config_dir, owner Owners.config_uid.
 /// Both services use it: the Helper once at its start, the Network Agent
 /// (from #37 on) before every connection and every attempt to enroll.
 pub fn read_host_id(paths: &Paths, owners: &Owners) -> Result<[u8; 16], InputError>;
-// InputFile gains IdentityDir; AgentConf becomes SurmaConf.
+/// One poll. Ok(false): interrupted, the caller starts its turn again. A
+/// failure or an invalid descriptor is logged and is Exit::PollInvariant.
+pub fn wait(fds: &mut [rustix::event::PollFd<'_>], timeout: surma_nft::Millis)
+    -> Result<bool, surma_agent_core::Exit>;
+// InputFile gains IdentityDir (label `identity`).
+
+// Earlier, in step 2 of "Implementation steps": InputFile::AgentConf becomes
+// SurmaConf (label `surma.conf`), together with the file's name.
 ```
 
 ### `surma-helper` (Linux only, except `run`)
 
 ```rust
+/// Moved here from surma-agent, unchanged (ADR 0004, D8).
+pub struct Notifier { /* private */ }
 pub fn run() -> u8;
 pub const SOCKET_PATH: &str = "/run/surma/helper.sock";
 
@@ -1528,6 +1679,16 @@ pub enum SocketFileError { Missing, NotDirectory, NotSocket, Owner, Mode, Io { e
 /// Agent's UID. `dir_uid` is 0 in production.
 pub fn socket_owner(path: &std::path::Path, dir_uid: u32, own_uid: u32)
     -> Result<u32, SocketFileError>;
+/// D7 steps 6 and 8 (and step 7 from #31 and #32 on), after all checks and
+/// inputs. Returns only when the process must end. The program calls it with
+/// Listener::from_stdin(), the socket file's owner and the production inputs;
+/// tests call it with a socket they made. No argument, variable or file of
+/// the program skips the checks before it.
+/// `clock` was created at the start of `run`, so `started` is Millis(0).
+pub fn serve(listener: Listener, agent_uid: u32,
+    inputs: surma_agent_core::HelperInputs,
+    notify: &surma_agent_core::NotifyTarget,
+    clock: surma_agent_io::Clock) -> surma_agent_core::Exit;
 ```
 
 ### `surma-agent` (Linux only, except `run`)
@@ -1555,14 +1716,24 @@ pub fn session_id() -> Result<[u8; 16], u16>;
 /// std::process::abort; a test passes something it can observe.
 pub fn start_watchdog(beat: std::sync::Arc<std::sync::atomic::AtomicU32>,
     on_hang: fn()) -> std::io::Result<()>;
+/// D7 step 5, repeated for every connection. Returns only when the process
+/// must end: PollInvariant, or IpcSetup if no session ID can be drawn.
+/// `beat` is counted up at every turn (D6).
+pub fn serve(socket: &std::path::Path, listener_uid: u32, paths: &Paths,
+    owners: &Owners, beat: &std::sync::atomic::AtomicU32,
+    clock: surma_agent_io::Clock) -> surma_agent_core::Exit;
 ```
 
 ### `surma-host-id` (Linux only, except `run`)
 
 ```rust
-pub fn run() -> u8;   // 0: created, or it already existed; 1: failed, logged
+/// The codes of D7: 0, or an Exit's: Usage, NotLinux, Environment, HostIdFailed.
+/// Order: arguments, core dumps, then D8: whether the name exists, and only if
+/// it does not, the random bytes and `create`.
+pub fn run() -> u8;
 pub enum Created { New, Existed }
-/// D8 steps 1 and 3-5. Existed is decided before anything is written.
+/// D8 steps 1 and 3-5. It checks the name again itself: Existed is decided
+/// before anything is written.
 pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     -> std::io::Result<Created>;
 ```
@@ -1591,7 +1762,10 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     startup;
   - `Client`: `active_generation` not 0; every `Lost`; the version mismatch;
   - `AgentLoop`: the reconnect times for each `Lost`; `wake_at`, never later
-    than 10 s, also during the 60 s after a version mismatch;
+    than 10 s, also during the 60 s after a version mismatch; an answer whose
+    status ends the connection: `turn` returns `Some(BadResponse)`, and
+    `take_answer` then gives that answer once and `None` after it; after
+    `connected`, no answer of an earlier connection;
   - `HangCheck`: 29 unchanged ticks, 30, a change in between, the counter
     wrapping around;
   - `WATCHDOG=1` in the Helper's loop: `EAGAIN` for 25 s, then success: tried
@@ -1603,6 +1777,8 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     generation and connection; `protected` 0 always gives a text that begins
     `UNPROTECTED`;
   - `NoticeLog`: each kind's first failure, later ones, and after `sent`;
+  - `ConnectLog`: the first failure, the same one within and after 60 s, another
+    errno or UID, the two kinds alternating, and after `connected`;
   - (#42) `resolve_pending` and `repair`: every row of D9, equal and smaller
     generations included; `repair` never chooses a ruleset with another
     digest than the reported one, in particular not the one being sent;
@@ -1624,23 +1800,98 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     sync, rename and directory sync all come before `SYNC_BEGIN`, and a
     directory sync follows the rename to `ruleset.bin`;
   - `Privileges`, the datagrams, the host-ID text;
-  - the dependency list of `surma-helper` (D11);
-  - the unit files, once they exist (#55): values this ADR pins.
+  - the dependency list of `surma-helper` (D11), dev- and build-dependencies
+    included; from step 3 on;
+  - `surma-agent`'s dependencies in `Cargo.lock`, dev- and build-dependencies
+    included and followed to the end, do not include `surma-helper`, which
+    holds the only `Notifier`, nor `surma-nlsock`; from step 4 on, because
+    the single process uses `surma-nlsock`;
+  - the unit files, once they exist (#30): values this ADR pins.
 - **Tier 2** (Linux, as in `docs/development.md`):
   - a listening socket made by the test: `Listener` checks, wrong UID, a
     connection already hung up, a second connection, reconnect;
-  - the built `surma-helper` with a listening socket as standard input: a
-    client commits, disconnects and connects again, and the table is
-    repaired in between;
+  - **the two programs together**, without either crate depending on the other
+    (D11). Each side's logic is in the shared crates, so each service's own
+    loop is tested against the other side's real logic, and the two built
+    programs against each other:
+    - in `surma-helper/tests`: `surma_helper::serve` in a thread, with a
+      listening socket the test made and the real kernel. The client is the
+      Network Agent's own, `AgentLoop` and `Client` over a
+      `surma_agent_io::Channel`. It commits, disconnects and connects again,
+      and the table is repaired in between. The test ends the loop by
+      shutting down the listening socket (exit 24);
+    - in `surma-agent/tests`: `surma_agent::serve` in a thread. The Helper's
+      side is its own logic, `HelperLoop` and `Machine` over a `Channel` that
+      the test accepted, with a stand-in for the kernel behind
+      `HelperBackend`, because `surma-nlsock` may not be used there;
+    - in `surma-agent/tests`: both built programs over one socket, as root
+      (whole programs, below);
   - `connect_helper` with a wrong peer UID, no listener and a full queue;
-  - commit G2, restart the Helper, the reload sends G2: the Network Agent
+  - commit G2, restart the Helper, the reload sends G2, in
+    `surma-agent/tests` with the Helper's side as above: the Network Agent
     side starts with G1 in `ruleset.bin`, the file is replaced by G2, the
     Helper side is created anew, and the same running Network Agent side
     offers G2 on its next connection (in #29 the test writes the file; from
     #42 on the Network Agent does);
-  - the built `surma-agent` sends nothing to a socket named by
-    `NOTIFY_SOCKET`; `start_watchdog` calls `on_hang` when the counter
-    stands still, and not while it moves;
+  - `start_watchdog` calls `on_hang` when the counter stands still, and not
+    while it moves;
+  - **the Network Agent sends systemd nothing (U11), through `serve`.** The
+    test binds a datagram socket and a listening socket, and starts itself
+    again with `NOTIFY_SOCKET` naming the first. The child sends one datagram
+    `control` to the socket named in its environment and then calls
+    `surma_agent::serve`. The parent answers the connection until the Network
+    Agent is in Steady, keeps it open for longer than `BEAT_INTERVAL`, closes
+    it and waits for the next `HELLO`. It must have received `control` and
+    nothing else. `control` shows that a message would have arrived, and the
+    second `HELLO` that the loop ran on;
+  - **whole programs.** Tests whose names begin with `whole_program_` run as
+    root in a private network namespace and start the built programs with
+    `setpriv`: another UID and GID, no supplementary groups,
+    `--no-new-privs`, and for the Helper inheritable, ambient and bounding
+    sets of exactly `CAP_NET_ADMIN`, for the Network Agent all empty. The test
+    copies the program to a directory that UID can reach. It creates
+    `/etc/surma`, `/run/surma` and, where the Network Agent needs a saved
+    ruleset, `/var/lib/surma`, removes them at the end, and fails without
+    touching anything if one of them exists. These tests run one at a time
+    (`--test-threads=1`), because they share these paths.
+    - Not as root, each of them SHALL fail with a message that says so. It
+      SHALL NOT pass or return early. The ordinary Tier 2 command runs as an
+      ordinary user with `--include-ignored` and would therefore fail on
+      them, so it gets `--skip whole_program_`, in `docs/development.md` and
+      in CI, in the step that adds the first such test (step 3). A further
+      command, also with `--workspace`, runs only them, as root;
+    - Helper: with a listening socket as standard input it passes its checks and
+      answers `HELLO` and `GET_STATUS` from a client with the socket owner's
+      UID. With one capability more in the bounding set, or without
+      `no_new_privs`, it exits with 10.
+    - Network Agent: it passes its checks and completes `HELLO` with the test's
+      listening socket, which root made. With `NOTIFY_SOCKET` set as above, the
+      notify socket stays empty for longer than `BEAT_INTERVAL` and past a
+      second `HELLO`. First, a control process with the same user and
+      privileges sends one datagram to it, which must arrive. With a
+      capability left, or without `no_new_privs`, it exits with 10.
+    - Both together (from step 4 on, in `surma-agent/tests`): the Helper and
+      the Network Agent, each with its own user and privileges, over one
+      listening socket that root made. A signed ruleset in
+      `/var/lib/surma/ruleset.bin` is applied to the kernel. Then the file is
+      replaced by one with a higher generation and the Helper is ended and
+      started again: the Network Agent, still the same process, connects
+      again, and the new ruleset is applied. The test finds `surma-helper` by
+      its path, in the directory of `CARGO_BIN_EXE_surma-agent`. That is not a
+      dependency, so D11's tests are not affected. Cargo puts it there if the
+      command covers the whole workspace (`--workspace`), as the Tier 2
+      commands are to do from step 3 on ("Implementation steps"; in CI only
+      with the user's approval); otherwise it may be missing or old. If it is
+      missing, the test SHALL fail and say which command builds it;
+    - They run in the virtual machine and, if the user approves it, in CI;
+    - Running tests as root in CI departs from ADR 0002, D2: the user decided
+      on 2026-12-13 that the CI job's tests run without root. CI therefore
+      needs a new decision of the user's, which has not been made. ADR 0002 is
+      amended only if it is given;
+  - as an ordinary user, each of the three built programs gives exit 2 for an
+    argument. Without one, the two services give exit 10 for unexpected
+    privileges, and `surma-host-id`, on a host without `/etc/surma`, gives
+    exit 14 after `host_id_not_created errno=2`;
   - after `disable_core_dumps`, in a process of its own: `PR_GET_DUMPABLE`
     gives 0, also after `clear_inheritable_and_ambient` and in a second
     thread; `/proc/self/fd` can still be listed; its parent, a process of the
@@ -1770,6 +2021,56 @@ under a seccomp filter; a flood longer than 50 s with the 100 ms retry;
 systemd 249 and 252; RHEL 9 with SELinux; the real programs; an `/etc` that
 is read-only as a whole.
 
+### Implementation steps
+
+1. `surma-agent-io` and `Machine::disconnect`; the program does not change.
+2. The new logic in `surma-agent-core`. The single process runs on it.
+   `combined_step` stays for now: it calls `accepted` before the first turn
+   and turns `Disconnect` and `Lost` into the exits 20 to 23 of ADR 0004.
+   **The single process reads `surma.conf` instead of `agent.conf` from this
+   step on**, with `[timers] boot_wait_limit`, which the new `HelperLoop`
+   needs. The name changes here and not later, because from step 3 on two
+   programs use the same parser and the same label. The same pull request
+   corrects what the other documents say about the code on `main`: spec,
+   status note and §9; ARCHITECTURE.md §24.1 and §25.1; `docs/development.md`.
+   `AgentLoop`, with `take_answer`, comes in this step too, with its Tier 1
+   tests, although the single process does not use it: the tests of
+   `surma-helper` in step 3 need it as their client. What no earlier step
+   needs comes with the program that uses it: `Privileges` in step 3,
+   `HangCheck` and `ConnectLog` in step 4, the host-ID functions in step 5.
+3. `surma-helper`, beside the single process, which keeps its own
+   `read_helper_inputs`, `Notifier` and `/var/lib/surma/host-id`.
+4. `surma-agent` becomes the Network Agent. What steps 2 and 3 kept is
+   removed.
+5. `surma-host-id`. This completes #29.
+
+The units follow in #30 (spec §57 step 6).
+
+On 2026-12-23 the user approved five points with "yes to all five":
+
+- starting the code for the two services, in the five pull requests above;
+- the internal crates `surma-agent-io`, `surma-helper` and `surma-host-id`;
+- no separate audit for a change that only adds internal crates, once the
+  session has verified that nothing from outside changes;
+- that the session deletes files which both the brief and the worker's
+  report name, because no agent can delete a file;
+- the systemd units (#30) directly afterwards, before any controller code.
+
+Not decided: the change to CI in step 3. It has two parts:
+
+- The two existing Tier 2 commands, the one that builds and the one that
+  runs the tests, cover the whole workspace (`--workspace`) instead of
+  naming `surma-nlsock` and `surma-agent`, and the second gets
+  `--skip whole_program_`. With names, the kernel tests of a crate that is
+  not named are skipped and nothing shows it. That would happen in step 3 to
+  those of `surma-helper` and to the channel tests, which move from
+  `surma-agent` to `surma-agent-io`, and in step 5 to those of
+  `surma-host-id`. The cost is that the ordinary tests of every crate run a
+  second time in that job. `docs/development.md` gets the same commands.
+- Whether tests run as root in CI ("Test plan", whole programs).
+
+The first is needed whatever is decided about the second.
+
 ## What this ADR supersedes
 
 - **ADR 0001:**
@@ -1797,11 +2098,14 @@ is read-only as a whole.
   - D5: where the loop returns an `Exit` for the channel or the heartbeat,
     and `R`, which gains the boot wait limit. The order of work stays.
   - D6 (the combined loop) ends.
-  - D7: the exits; the rule for `active_generation`; the version check. The
-    rest stays.
+  - D7: the exits; the rule for `active_generation`; the version check; and
+    the answers: the Network Agent takes them from `AgentLoop`, which keeps
+    them past the end of a connection, and a response with `BAD_VERSION` is
+    no longer recorded. The rest stays.
   - D8: the notices gain `STATUS=` and `EXTEND_TIMEOUT_USEC=`. Only the Helper sends notices and reads
     `NOTIFY_SOCKET`.
-  - D9: codes 20-23 are retired, 24 is new.
+  - D9: codes 20-23 are retired, 14 and 24 are new. Code 0 is used by
+    `surma-host-id`.
   - D10: `side=` in `channel_failed` names the service; the exit lines for a
     lost channel become lines for a lost connection (D7).
   - D10, A45: an unusable `host-id` is logged as an error, no longer as a
@@ -1894,6 +2198,9 @@ Later on 2026-12-23 the user answered Q1, Q2, Q3 and Q5:
   alerts an operator (`docs/controller-recovery-design.md`, Sends without an
   outcome). The number three, a default, is my choice.
 
+Later on 2026-12-23 the user also approved five points about carrying out
+this design. They are recorded under "Implementation steps".
+
 Everything else in this ADR is a design decision of its author, not the
 user's.
 
@@ -1923,7 +2230,8 @@ the spec or an earlier ADR.
 - **A3.** On a first start, `surma-host-id` may take up to 30 s before the
   Helper starts, if the kernel's random generator is not seeded. The network
   waits for both. This can happen once per host.
-- **A4.** The unit and program names, the status texts, and exit code 24.
+- **A4.** The unit and program names, the status texts, exit codes 14 and 24,
+  and `surma-host-id`'s use of the services' codes.
 - **A5.** The Helper learns the Network Agent's UID from the socket file.
   Looking up the name would need a parser for `/etc/passwd` or the C
   library's name service in the privileged process.
@@ -1972,6 +2280,15 @@ the spec or an earlier ADR.
   with a new one (D8).
 - **A20.** The codes `state.ruleset_not_saved`,
   `state.older_ruleset_restored` and `state.host_id_mismatch`.
+- **A21.** The interface of `serve`, `take_limit_reached`, `wait`,
+  `ConnectLog` and the module `log`; the log lines of D7 that are not in ADR
+  0004; `CONNECT_LOG_INTERVAL` 60 s; `Notifier` in `surma-helper` only; the
+  place of the packaging files; tests of the whole programs as root; where
+  the tests of both programs together are, and that dev-dependencies count in
+  D11's lists; `AgentLoop::take_answer`; and the content of the
+  implementation steps, `surma.conf` and `AgentLoop` in step 2 included. The
+  user approved starting the code in five pull requests in this order
+  ("Implementation steps").
 
 ## Consequences
 

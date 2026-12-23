@@ -481,5 +481,35 @@ fn ipc_session() -> Vec<Seed> {
     r.push((ST_REJECTED, 8, 0));
     out.push(seed_session("spec-x17", s, r, [0, 0, 0, 0, 0]));
 
+    // The connection ends after a commit: the committed generation still
+    // counts, so the same ruleset is refused.
+    let load: Vec<Vec<u8>> = (3..=7).map(e).collect();
+    let mut s = Session::new(0);
+    s.msg(&e(1)).msgs(&load);
+    s.with(0x20, None, &e(1)).msg(&e(3));
+    let mut r = ok(7);
+    r.push((ST_REJECTED, 5, 0));
+    out.push(seed_session("disconnect-committed", s, r, [1, 1, 0, 0, 0]));
+
+    // The connection ends during staging: the old session ID is refused, and
+    // the ruleset can be staged again from the start.
+    let mut s = Session::new(0);
+    s.msgs(&[e(1), e(3), e(4)]).with(0x20, None, &e(2));
+    s.msg(&e(1)).msgs(&load);
+    let mut r = ok(3);
+    r.push((ST_BAD_SESSION, 0, 0));
+    r.extend(ok(6));
+    out.push(seed_session("disconnect-staging", s, r, [1, 1, 0, 0, 0]));
+
+    // The connection ends after an accepted STARTUP_COMPLETE: a second one
+    // is refused.
+    let startup = message(OP_STARTUP_COMPLETE, &SESSION, 2, &[1]);
+    let mut s = Session::new(0);
+    s.msg(&e(1)).msg(&startup);
+    s.with(0x20, None, &e(1)).msg(&startup);
+    let mut r = ok(3);
+    r.push((ST_BAD_STATE, 0, 0));
+    out.push(seed_session("disconnect-startup", s, r, [0, 0, 0, 0, 1]));
+
     out
 }

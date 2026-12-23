@@ -8,6 +8,7 @@ use rustix::event::{Nsecs, PollFd, PollFlags, Secs, Timespec, poll};
 use rustix::io::Errno;
 use surma_agent_core as agent;
 use surma_agent_core::{Exit, Notice};
+use surma_agent_io::{errno, log};
 use surma_ipc as ipc;
 use surma_ipc::MAX_IPC_MESSAGE;
 use surma_ipc::ruleset::DEFAULT_LIMITS;
@@ -15,8 +16,6 @@ use surma_nft as nft;
 use surma_nft::Millis;
 use surma_nlsock::NetlinkSocket;
 
-use crate::log;
-use crate::sys::errno;
 use crate::{Channel, Clock, Notifier};
 
 type Kernel = nft::NetlinkKernel<NetlinkSocket, NetlinkSocket>;
@@ -67,7 +66,7 @@ pub(crate) fn start() -> Exit {
     if let Some(reason) = host_id_reason {
         // Every ruleset is rejected until host-id is repaired (ADR 0004 D4,
         // D4 Reasons, A45).
-        log::unusable("host_id_unusable", &reason);
+        log::unusable(log::WARNING, "host_id_unusable", &reason);
     }
     let (host, config) = match agent::helper_config(inputs, agent_uid, DEFAULT_LIMITS) {
         Ok(pair) => pair,
@@ -132,7 +131,7 @@ pub(crate) fn start() -> Exit {
             log::line(log::NOTICE, format_args!("saved_ruleset_missing"));
         }
         (agent::Saved::Invalid, Some(reason)) => {
-            log::unusable("saved_ruleset_unusable", reason);
+            log::unusable(log::WARNING, "saved_ruleset_unusable", reason);
         }
         _ => {}
     }
