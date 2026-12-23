@@ -5,7 +5,7 @@
 # - Toolchains come from pinned versions verified by checksum: Go via
 #   GOTOOLCHAIN and the Go checksum database, Rust via rust-toolchain.toml (the fuzz job: agent/fuzz/rust-toolchain.toml, and it checks the nightly's release manifest against a SHA-256 recorded here).
 #   Three uses of the runner's own compilers, linker and C library are not
-#   pinned. The first two are recorded exceptions, decided by the user:
+#   pinned. All three are recorded exceptions, decided by the user:
 #   1. The C++ compiler, which only the fuzz job uses, builds libFuzzer's
 #      sources into the fuzz targets; nothing it compiles reaches the
 #      shipped agent (ADR 0003 assumption 39).
@@ -13,11 +13,14 @@
 #      library: the Rust toolchain links every binary through that
 #      toolchain and against that library. A shipped agent is linked in the
 #      same way on its build host (CLAUDE.md, Supply chain).
-#   3. The C compiler, in the Go job: the race tests need cgo, so Go
-#      compiles C code of its own distribution (runtime/cgo) into the test
-#      binaries. The job's other steps leave cgo at its default, on when a C
-#      compiler is found, so they may use it too. Nothing the job builds is
-#      shipped. No exception is recorded for this use.
+#   3. The C toolchain, which includes the system linker, and the C
+#      library, in the Go job's race tests only: on Linux the race detector
+#      needs cgo, so Go compiles C code of its own standard library
+#      (runtime/race, runtime/cgo and net) with that toolchain and links it
+#      against that library for the test run. Nothing the job builds is
+#      shipped. Its other steps build with CGO_ENABLED=0, and one of them
+#      fails if a package outside the standard library brings C code to the
+#      race tests, or a prebuilt object file (CLAUDE.md, Supply chain).
 # - Tools are pinned in tools/go.mod, or downloaded at a fixed version and
 #   checked against a SHA-256 recorded here. The one exception is the
 #   nftables (Tier 2) job's test oracle: three Ubuntu packages at exact
@@ -64,6 +67,12 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      # Without cgo, Go uses no C compiler, system linker or C library for
+      # our packages and tools. Only the race tests turn it on, and the check
+      # before them, which compiles nothing. That check also finds prebuilt
+      # object files, which this setting does not stop.
+      CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,8 +96,33 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # The race tests may compile C code of Go's standard library only
+      # (point 3 at the top of this file). Fails if another package that
+      # they build has C or SWIG code or a prebuilt object file (.syso), or
+      # if a package that the other steps build, or one of the build tools,
+      # has such an object file, which Go links even with CGO_ENABLED=0.
+      # The other steps get a listing of their own, because a package can be
+      # imported only without cgo or -race. go list compiles nothing here.
+      # If it fails, bash -e ends the step at the assignment.
+      - name: No C code or object files from dependencies
+        run: |
+          f='{{if not .Standard}}{{if or .CgoFiles .SwigFiles .SwigCXXFiles .SysoFiles}}{{.ImportPath}}{{end}}{{end}}'
+          race="$(CGO_ENABLED=1 go list -race -deps -test -f "$f" ./...)"
+          other="$(go list -deps -test -f "$f" ./...)"
+          tools="$(go -C tools list -deps -f "$f" tool)"
+          if [ -n "$race$other$tools" ]; then
+            echo "Packages outside Go's standard library with C or SWIG code or prebuilt object files:"
+            printf '%s\n' "$race" "$other" "$tools"
+            exit 1
+          fi
+
       # Also checks that testdata/ruleset/vectors.txt matches the generator.
+      # The race detector needs cgo on Linux, so this is the one step that
+      # uses the runner's C toolchain and C library (point 3 at the top of
+      # this file).
       - name: Test
+        env:
+          CGO_ENABLED: '1'
         run: go test -race -count=1 ./...
 
       - name: Fuzz the ruleset decoder
