@@ -12,7 +12,8 @@ Nothing is installed globally except:
   the Rust agent);
 - the system's C toolchain, which includes the system linker, and its C
   library. The Rust toolchain links every binary, including the shipped
-  agent, through the first and against the second.
+  agent, through the first and against the second. On Linux, Go's race
+  tests use both too.
 
 None of the last three is pinned (ADR 0003, assumptions 38 and 39; Pinned
 toolchains and dependencies, below).
@@ -65,6 +66,42 @@ library are the host's either way
 compiler's, does reach the shipped agent. It is recorded too, the user's
 decision of 2026-12-17 (`CLAUDE.md`, Supply chain; see also ADR 0003,
 assumption 39).
+
+The build host's C toolchain, which includes the system linker, and its C
+library are also a recorded exception for Go's race tests on Linux only. The
+race detector needs cgo there, so `go test -race` compiles C code of the Go
+standard library (in `runtime/race`, `runtime/cgo` and `net`) with the
+host's C compiler and links it against the host's C library. The C sources
+are pinned with the Go toolchain; the host's toolchain and library are not.
+What they build serves the test run, and none of it is shipped. CI sets
+`CGO_ENABLED=0` for its whole Go job and `CGO_ENABLED=1` for the race tests,
+so no other step of that job builds with them.
+
+The exception covers the standard library's C code only. Before the race
+tests, a CI step therefore fails, naming the packages, if a package outside
+the standard library has C or SWIG code that the race tests would compile,
+or a prebuilt object file (`.syso`). Go links such a file without a C
+compiler, even with `CGO_ENABLED=0`, so the step looks for them in every way
+CI builds Go code: our module as the race tests build it, our module as the
+other steps build it, without cgo and `-race`, and the build tools
+(`tools/`). It only lists packages (`go list`), for the platform CI runs on,
+and compiles nothing. It is not part of the local merge
+bar: only a Go dependency, or such code of our own, can make it fail, and CI
+runs it on every pull request.
+
+The exception, the CI setting and having such a check are the user's
+decisions of 2026-12-23 (`CLAUDE.md`, Supply chain); the check's form is
+the architect's. To keep to the exception on your own Linux machine, set
+`CGO_ENABLED` as CI does (the architect's addition):
+
+```bash
+export CGO_ENABLED=0
+CGO_ENABLED=1 go test -race ./...
+```
+
+On macOS nothing needs setting: there the race detector and the standard
+library's `net` and `os/user` need no C compiler
+([Go 1.20 release notes](https://go.dev/doc/go1.20)).
 
 Before adding or upgrading a dependency:
 
@@ -698,9 +735,11 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
 request, in four jobs, and every night on `main`, where only the fuzzing
 job runs (Nightly fuzzing, below):
 
-- **Go:** module checksums and tidiness (both modules), formatting, vet, tests
-  with the race detector (including the ruleset test vectors), 60 seconds of
-  fuzzing, `buf lint`, a check that the generated code is up to date, and
+- **Go:** module checksums and tidiness (both modules), formatting, vet, a
+  check that no package outside the Go standard library brings C code to the
+  race tests, or a prebuilt object file (Pinned toolchains and dependencies,
+  above), tests with the race detector (including the ruleset test vectors),
+  60 seconds of fuzzing, `buf lint`, a check that the generated code is up to date, and
   `govulncheck`.
 - **Rust:** formatting, clippy with warnings as errors, tests (including the
   shared vectors), and `cargo-deny` (RustSec advisories, licenses, duplicate
@@ -798,7 +837,7 @@ Supply-chain rules for the workflow:
   action.
 - `cargo-deny` is the released binary at a fixed version, checked against a
   SHA-256 recorded in the workflow.
-- There are three exceptions to pinning in the workflow. The first is the
+- There are four exceptions to pinning in the workflow. The first is the
   `nft` test oracle of the Tier 2 job: three Ubuntu packages (`nftables`,
   `libnftables1`, `libnftnl11`) at exact versions, verified only by apt's
   archive signatures, with no committed checksum, and with their own
@@ -809,7 +848,11 @@ Supply-chain rules for the workflow:
   assumption 39). The third is the runner's C toolchain, which
   includes the system linker, and its C library: the Rust toolchain links
   every binary it builds through the first and against the second (the
-  user's decision; Pinned toolchains and dependencies, above).
+  user's decision; Pinned toolchains and dependencies, above). The fourth
+  is the same C toolchain and C library in the Go job, for the race tests
+  only: the job sets `CGO_ENABLED=0`, and only the race tests, and the check
+  before them, which compiles nothing, set it to 1 (the user's decision;
+  same section).
 - The Tier 2 job uses `sudo` to install the oracle, to set
   `net.core.rmem_default`, to load the modules and to create the test
   namespace (ADR 0002, D2). Its network namespace and `CAP_NET_ADMIN`

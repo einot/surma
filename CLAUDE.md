@@ -24,7 +24,7 @@ few well-audited dependencies as possible, especially in the privileged
 Firewall Helper. Never rely on "latest" or floating ranges. CI actions are
 pinned to full commit SHAs, workflows run with least privilege, and
 dependency updates are reviewed changes, never auto-merged.
-Four recorded exceptions: the Tier 2 CI job installs `nft` as a test oracle
+Five recorded exceptions: the Tier 2 CI job installs `nft` as a test oracle
 from three Ubuntu packages at exact versions, verified by apt's archive
 signatures only, without committed checksums and with their dependencies
 from the archive (the user's decision, ADR 0002 D3); `gpg`, used only by a
@@ -33,6 +33,13 @@ does not use it (the user's decision, ADR 0003 assumption 38); the system
 C++ compiler, which builds libFuzzer's C++ sources into the fuzz targets
 only, is not pinned, on the condition that no code it compiles reaches the
 shipped agent in any way (the user's decision, ADR 0003 assumption 39);
+the build host's C toolchain, which includes the system linker, and its C
+library are not pinned for Go's race tests on Linux only, for which Go
+compiles C code of its own standard library: nothing built there is
+shipped, every other Go step in CI builds with `CGO_ENABLED=0`, and CI
+fails if a dependency brings C code to those tests, or a prebuilt object
+file (the user's decision of 2026-12-23; `docs/development.md`, Pinned
+toolchains and dependencies);
 and the build host's C toolchain, which includes the system linker, and its
 C library, through and against which the Rust toolchain links every binary
 including the shipped agent, are not pinned (the user's decision of
@@ -257,8 +264,10 @@ and will report a red gate as green:
   `cargo clippy --locked --all-targets -- -D warnings`,
   `cargo test --locked`, and `cargo deny --locked check`
 
-CI (`.github/workflows/ci.yml`) runs the same set, plus the Tier 2 tests
-against a real kernel, which need Linux, and the Rust fuzzing job in
+CI (`.github/workflows/ci.yml`) runs the same set, plus the Go job's check
+for C code and object files from dependencies, 60 seconds of fuzzing the Go
+ruleset decoder, the Tier 2 tests against a real kernel, which need Linux,
+and the Rust fuzzing job in
 `agent/fuzz/`: its lock check against `agent/Cargo.lock`, `cargo fmt
 --check`, clippy, `cargo deny --locked check`, the instrumented build, a
 replay of every seed and regression input, and 30 seconds of fuzzing per

@@ -146,6 +146,9 @@ go tool -modfile=tools/go.mod buf generate   # must leave gen/ unchanged
 go tool -modfile=tools/go.mod govulncheck ./...
 ```
 
+On Linux, set `CGO_ENABLED=0` for every Go command except `go test -race`,
+as CI does (`docs/development.md`, "Pinned toolchains and dependencies").
+
 In `agent/`:
 
 ```bash
@@ -186,7 +189,7 @@ schedule, with only the fuzzing job.
 Every dependency, tool, code generator and toolchain is pinned to an exact
 version with committed checksums (`go.sum`, `tools/go.sum`,
 `agent/Cargo.lock`, `rust-toolchain.toml`, and for the fuzz targets only,
-`agent/fuzz/Cargo.lock` and `agent/fuzz/rust-toolchain.toml`). Four
+`agent/fuzz/Cargo.lock` and `agent/fuzz/rust-toolchain.toml`). Five
 exceptions are recorded, each the project owner's decision:
 
 - the `nft` test oracle of the Tier 2 CI job, installed at exact versions
@@ -195,10 +198,13 @@ exceptions are recorded, each the project owner's decision:
 - the system C++ compiler that builds libFuzzer into the fuzz targets, which
   is not pinned;
 - the build host's C toolchain, which includes the system linker, and its C
-  library, which are not pinned. The Rust toolchain links every binary
-  through the first and against the second.
+  library, for Go's race tests on Linux only. They are not pinned, and
+  nothing they build for those tests is shipped. CI fails if a Go dependency
+  brings C code to those tests, or a prebuilt object file;
+- the same C toolchain and C library, not pinned, for the Rust toolchain,
+  which links every binary through the first and against the second.
 
-The first three do not reach the shipped agent. The fourth does, because the
+The first four do not reach the shipped agent. The fifth does, because the
 shipped agent is linked in the same way. On some targets the Rust toolchain
 may use the linker it ships, which is pinned with it, instead of the
 system's, but the host's C toolchain still runs it and the host's C library
