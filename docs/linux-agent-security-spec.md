@@ -869,7 +869,7 @@ The helper then accepts no other connection until this one ends (§41). Others w
 
 `SO_PEERCRED` proves which user opened the connection. It proves neither which program did nor which process holds the descriptor now. The peer check is therefore defence in depth: every message is still untrusted (SO-5).
 
-The Network Agent connects without blocking and SHALL check that the peer's UID is 0. On the connecting side the kernel reports the process that made the socket listen, which is systemd. If it cannot connect or the check fails, it tries again after 1 second (`RECONNECT_INTERVAL`).
+The Network Agent connects without blocking and SHALL check that the peer's UID is 0. On the connecting side the kernel reports the process that made the socket listen, which is systemd. If it cannot connect or the check fails, it tries again after 1 second (`RECONNECT_INTERVAL`). It sends nothing on a connection whose check failed, logs that as an error, and repeats the log entry while the failure lasts (ADR 0005, D4).
 
 ### Exchange model
 
@@ -3410,15 +3410,15 @@ They share libraries:
 ```
 surma-agent-core   parsers, the helper's loop, the Network Agent's IPC client;
                    no I/O
-surma-agent-io     Linux I/O that both services use: channel, file checks,
-                   notifications, clock, logging, capability queries
+surma-agent-io     Linux I/O that the programs share: channel, file checks,
+                   clock, logging, capability queries, random bytes
 surma-ipc          IPC parser and state machine (§24)
 surma-ruleset      ruleset format (§20)
 surma-nft          nftables translation, codec and backend (§25)
 surma-nlsock       the helper's netlink sockets (§25)
 ```
 
-Only `surma-helper` uses `surma-nlsock`.
+Only `surma-helper` uses `surma-nlsock`. Only `surma-helper` contains the code that sends notifications to systemd (§4), so that the Network Agent does not have it (ADR 0005, D11 and U11).
 
 `surma-helper` SHALL NOT depend on:
 

@@ -3,16 +3,17 @@
 - Status: Proposed
 - Date: 2026-12-16
 - Affected by ADR 0005 (two services), noted on 2026-12-23. The text below
-  is unchanged and describes the targets as they are. With issue #29:
+  describes the targets as they are. With issue #29:
   - the IPC target also ends and restarts the connection between messages,
     and checks that the committed ruleset stays and nothing of the session
-    does;
+    does. This change is made, and D4 describes it;
   - `host-id` is created by root and read by the helper from
     `/etc/surma/identity/`, so no unprivileged user can write it any more.
     The `agent_inputs` target stays, and stays required before the first
     release;
-  - `agent.conf` is called `surma.conf` (ADR 0005, U9). Its grammar does not
-    change; the parser interprets one key more, `[timers] boot_wait_limit`.
+  - `agent.conf` is called `surma.conf` (ADR 0005, U9), from step 2 of ADR
+    0005's "Implementation steps" on. Its grammar does not change; the parser
+    interprets one key more, `[timers] boot_wait_limit`.
 - Scope: Milestone 1a; the fuzz targets that
   `docs/linux-agent-security-spec.md` §57 step 2 and §44 "Test harness"
   call for, and that ADR 0001 (Consequences) deferred until a pinned
@@ -159,7 +160,7 @@ variable (assumption 20).
 | `ruleset_verify` | `verify`, `verify_digest` | `verify` equals `verify_digest` over `digest` and byte 35. No keys gives `unknown_key`; a known key with a signature that is not 64 bytes gives `bad_signature`. `Ok` only for a pair that `vectors.txt` lists as `verify ok` (no forgery, no malleability). |
 | `ruleset_validator` | `Validator` | The staging order of §23, predicted from the sequence of record kinds and the counts in the accepted header's bytes: a record before the header, a second header, a set after n_sets sets or after any element or rule, an element before n_sets sets, after n_elements elements or after any rule, and a rule before n_sets sets, before n_elements elements or after n_rules rules are `unexpected_record`, whatever their contents; no other record is. The first header's result is predicted from its bytes as for `ruleset_decode`, with `limit_exceeded` for counts above the limits. If every record was accepted, `finish` is `bad_length` exactly when fewer records were staged than announced, succeeds exactly when `decode` accepts the same bytes, and on success the two agree on header, digest and records. |
 | `ipc_frame` | `Machine::handle` | One message in one of four prepared states (no session; idle; staging; idle with `minimal` committed). The model below. |
-| `ipc_session` | `Machine::handle` | A sequence of messages, with table changes by "other tools" and refused batches between them. The model below. |
+| `ipc_session` | `Machine::handle`, `Machine::disconnect` | A sequence of messages, with table changes by "other tools", refused batches and ended connections between them. The model below. |
 | `nft_acks` | `AckCollector` | A batch's first and acknowledged sequence numbers, then datagrams and receive errors. Each datagram is split into messages (assumption 40). An `NLMSG_ERROR` (2) with at least 20 body bytes is a reply: a negative error is a refusal, with its absolute value as errno, or 0 above 65535; error 0 whose `nlmsg_seq` and echoed sequence number (body offset 12) both equal the acknowledged one is the acknowledgement. Every other message, a framing defect (which ends the datagram), an empty datagram and a receive error is something else. `finish` is `Refused` with the first refusal's errno if there was one; else `Ok` exactly when there was one acknowledgement and nothing else; else `Ambiguous`; never `EventsLost` (§25 Outcome of a batch; ADR 0002, Public API for tests). |
 | `nft_events` | `classify_events`, `NetlinkKernel::drain_events` | Initial `Events`, then datagrams, truncated datagrams, receive errors and empty receives. Each datagram is classified from the initial value, and the same items are drained through a fake event socket. A message of a subsystem other than nf_tables (10), with a body under 4 bytes or with malformed attributes is lost events (`overrun`). `NEWGEN` (15) sets `generation` from a 4-byte `NFTA_GEN_ID`, the last one winning, and is lost events without one. Any other message without a table name (attribute 1) is lost events; family `inet` (1) with table `surma` sets `surma_touched`; otherwise `NEWTABLE`, `DELTABLE`, `NEWCHAIN` and `DELCHAIN` (0, 2, 3, 5) set `foreign_chains_touched`. A framing defect is lost events and ends the datagram; an empty datagram is lost events. No field is ever cleared. Draining, a truncated datagram and `ENOBUFS` (105) are lost events, another receive error is `Err` with its errno, and `WouldBlock` ends the pass with `Ok`; the command socket, `leave` and `join` are not used (§27; §42 Changes by other tools; ADR 0002, Public API for tests). |
 | `nft_marker` | `Marker::parse`, `Marker::encode` | The input is the text. `parse` gives a marker exactly when the text has §25's form: at most 112 bytes, each 0x20 to 0x7E; `surma1 g=<G> s=<S> m=<e|a> f=<0|1> d=<D>` with `G` and `S` decimal without leading zeros, `G` at most 2^64-1, `S` from 1 to 65535 (assumption 49), `D` 64 lowercase hex digits; nothing appended when `S` is 1, and otherwise nothing or text that starts with a space. Its fields are the text's, and `encode` gives the text without what was appended. |
@@ -181,6 +182,12 @@ checks:
 - the heartbeat (§24, §41) and request-ID consumption (§22);
 - the state transitions (§23), including "any non-OK response in STAGING
   returns to IDLE";
+- after an ended connection (bit 0x20 of a frame's `ctl`, handled before the
+  frame's table event and message): the state is NO_SESSION, the last request
+  ID is 0, and the committed ruleset and the buffers' capacities are as
+  before. That the session ID and the staged ruleset are gone, and that an
+  accepted `STARTUP_COMPLETE` is not forgotten, shows in the answers to the
+  messages that follow;
 - that the record buffers are at least the configured limits and never
   change capacity (§18);
 - that each backend call happens exactly when the model says it should, and
@@ -373,10 +380,15 @@ run from `testdata/ruleset/vectors.txt` and from the worked examples of
 vector, so they cannot drift. The tool runs each seed through its harness
 and checks the expected outcomes of the session seeds: E1-E9, X14, X15,
 X16, X17, X20 and X24 of §24, a commit of every signed vector that fits the
-session's limits, the failsafe, and a ruleset rejected with
-`limit_exceeded` at the `SYNC_RULE` that passes the ICMP-types limit, a rule
-found by counting the types in the raw records. So the corpus provably
-reaches a successful commit. `ruleset_validator` also gets record sequences
+session's limits, two commits in one session, the failsafe, a second
+`FAILSAFE_ENTER` after a change of the table's generation, and a ruleset
+rejected with `limit_exceeded` at the `SYNC_RULE` that passes the ICMP-types
+limit, a rule found by counting the types in the raw records. Three more
+seeds end the connection and go on with a new one: after a commit, whose
+ruleset is then refused as not newer; during staging, after which the old
+session ID is refused and the ruleset is staged again from the start; and
+after an accepted `STARTUP_COMPLETE`, after which a second one is refused. So
+the corpus provably reaches a successful commit. `ruleset_validator` also gets record sequences
 from `minimal` that break each rule of §23's staging order.
 
 The nftables targets' seeds are built by the harness's own netlink
@@ -1338,7 +1350,8 @@ earlier ADR, except where an item names a decision of the user.
       call it;
     - the agent workspace's members are the crates under `agent/crates/`:
       four on that day, six since ADR 0004 added `surma-agent-core` and
-      `surma-agent`. `agent/fuzz/` is a separate workspace (D3);
+      `surma-agent`, seven since ADR 0005 added `surma-agent-io`.
+      `agent/fuzz/` is a separate workspace (D3);
     - no shipped crate has a build script (`build.rs` or a `build` key);
     - of the 28 crates the shipped crates depend on, five have build
       scripts: `curve25519-dalek` 5.1.0, `libc` 0.2.189, `proc-macro2`
@@ -1361,10 +1374,16 @@ earlier ADR, except where an item names a decision of the user.
       pinned is an exception of its own in `CLAUDE.md` (the user's decision
       of 2026-12-17, worded more exactly on 2026-12-23).
     On 2026-12-23 the architect checked the first four points again, by
-    reading the files, for all six crates, and they hold: `cc` is not in
-    `agent/Cargo.lock`, none of the six has a build script or a `#[link]`
-    attribute, and they still depend on 28 crates, of which the same five,
-    at the same versions, have build scripts (Sources).
+    reading the files, for the six crates there were then, and they hold:
+    `cc` is not in `agent/Cargo.lock`, none of the six has a build script or
+    a `#[link]` attribute, and they still depend on 28 crates, of which the
+    same five, at the same versions, have build scripts (Sources).
+    The seventh crate, `surma-agent-io`, was not part of that check. It holds
+    code moved from `surma-agent`, which had neither a build script nor a
+    `#[link]` attribute, and is to have neither itself. Its only direct
+    outside dependency is `rustix`, at the same version and with features the
+    workspace already used, so the 28 crates stay the same. The pull request
+    that adds the crate checks both.
     The exception lasts only while that stays true. A change that brings
     `cc`, or any other C or C++ compilation, or that links a C or C++
     library beyond the system C library above, into `agent/Cargo.lock` or

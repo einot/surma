@@ -168,6 +168,18 @@ impl Model {
         }
     }
 
+    /// The connection has ended (ADR 0005 D5): the session ID, the last
+    /// request ID, the staged ruleset and the state are reset. The committed
+    /// ruleset, and that a `STARTUP_COMPLETE` was accepted, are kept.
+    pub fn disconnect(&mut self) {
+        self.session = [0; 16];
+        self.last_request_id = 0;
+        self.state = State::NoSession;
+        self.shadow = None;
+        self.staged.clear();
+        self.counts = Counts::default();
+    }
+
     /// Predicts the outcome of one message and moves the model to the state
     /// the machine must be in afterwards. `view` is the table view when the
     /// message arrives; `refuse` says whether the backend refuses batches.

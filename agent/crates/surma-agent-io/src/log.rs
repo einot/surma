@@ -12,43 +12,40 @@ use surma_agent_core::Exit;
 
 /// A fatal exit.
 const FATAL: u8 = 2;
-#[cfg(target_os = "linux")]
-pub(crate) const ERROR: u8 = 3;
-#[cfg(target_os = "linux")]
-pub(crate) const WARNING: u8 = 4;
-#[cfg(target_os = "linux")]
-pub(crate) const NOTICE: u8 = 5;
+pub const ERROR: u8 = 3;
+pub const WARNING: u8 = 4;
+pub const NOTICE: u8 = 5;
 
 /// Writes `<priority>` and the line. A failed write is ignored: there is
 /// nowhere else to report it.
-pub(crate) fn line(priority: u8, args: fmt::Arguments<'_>) {
+pub fn line(priority: u8, args: fmt::Arguments<'_>) {
     let text = format!("<{priority}>{args}\n");
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
 /// The exit line, with the `Exit` name and code (ADR 0004 D10).
-pub(crate) fn exit(exit: Exit) {
+pub fn exit(exit: Exit) {
     let code = exit.code();
     line(FATAL, format_args!("exit name={exit:?} code={code}"));
 }
 
 /// A failed call: the event and the errno (ADR 0004 D10).
 #[cfg(target_os = "linux")]
-pub(crate) fn failure(event: &str, errno: u16) {
+pub fn failure(event: &str, errno: u16) {
     line(ERROR, format_args!("{event} errno={errno}"));
 }
 
 /// A refusal: the event and its fixed kind, an enum of numbers and names
 /// only (ADR 0004 D10).
 #[cfg(target_os = "linux")]
-pub(crate) fn refusal(event: &str, kind: &dyn fmt::Debug) {
+pub fn refusal(event: &str, kind: &dyn fmt::Debug) {
     line(ERROR, format_args!("{event} kind={kind:?}"));
 }
 
 /// A failed bootstrap input: the file's label, the kind, the line and the
 /// errno (ADR 0004 D10).
 #[cfg(target_os = "linux")]
-pub(crate) fn input_error(error: &crate::InputError) {
+pub fn input_error(error: &crate::InputError) {
     let file = error.file.label();
     let (kind, number, errno) = input_fields(error.kind);
     line(
@@ -57,15 +54,15 @@ pub(crate) fn input_error(error: &crate::InputError) {
     );
 }
 
-/// Why `host-id` or `ruleset.bin` is unusable, at warning level: the event,
-/// the file's label, the kind and the errno (ADR 0004 D4 Reasons, D10, A45).
-/// The start goes on.
+/// Why `host-id` or `ruleset.bin` is unusable, at the level `priority`: the
+/// event, the file's label, the kind and the errno (ADR 0004 D4 Reasons,
+/// D10, A45). The start goes on.
 #[cfg(target_os = "linux")]
-pub(crate) fn unusable(event: &str, error: &crate::InputError) {
+pub fn unusable(priority: u8, event: &str, error: &crate::InputError) {
     let file = error.file.label();
     let (kind, _, errno) = input_fields(error.kind);
     line(
-        WARNING,
+        priority,
         format_args!("{event} file={file} kind={kind} errno={errno}"),
     );
 }

@@ -9,12 +9,13 @@ publish.workspace = true
 
 [dependencies]
 surma-agent-core = { path = "../surma-agent-core", version = "=0.1.0" }
+surma-agent-io = { path = "../surma-agent-io", version = "=0.1.0" }
 surma-ipc = { path = "../surma-ipc", version = "=0.1.0" }
 surma-nft = { path = "../surma-nft", version = "=0.1.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 surma-nlsock = { path = "../surma-nlsock", version = "=0.1.0" }
-rustix = { workspace = true, features = ["event", "process", "rand"] }
+rustix = { workspace = true, features = ["event", "process"] }
 
 [lints]
 workspace = true

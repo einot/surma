@@ -130,7 +130,8 @@ goal without it is design only.
 | `agent/crates/surma-nft/` | nftables backend: rulesets to netlink messages, and the kernel's replies |
 | `agent/crates/surma-nlsock/` | The Firewall Helper's netlink sockets (Linux only) |
 | `agent/crates/surma-agent-core/` | Agent logic that needs no operating system: input parsers, helper loop, IPC client |
-| `agent/crates/surma-agent/` | The `surma-agent` binary: files, sockets, logging and the main loop |
+| `agent/crates/surma-agent-io/` | Linux code the agent's programs share: sockets, file checks, clock, logging |
+| `agent/crates/surma-agent/` | The `surma-agent` binary: start order, bootstrap inputs and the main loop |
 | `agent/fuzz/` | libFuzzer targets, a separate workspace that is not part of the shipped agent |
 | `agent/packaging/` | List of the kernel modules the agent needs loaded at boot (modules-load.d) |
 | `testdata/ruleset/vectors.txt` | Test vectors both implementations must pass |

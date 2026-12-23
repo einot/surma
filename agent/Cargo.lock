@@ -210,6 +210,7 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "surma-agent-core",
+ "surma-agent-io",
  "surma-ipc",
  "surma-nft",
  "surma-nlsock",
@@ -219,6 +220,16 @@ dependencies = [
 name = "surma-agent-core"
 version = "0.1.0"
 dependencies = [
+ "surma-ipc",
+ "surma-nft",
+]
+
+[[package]]
+name = "surma-agent-io"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "surma-agent-core",
  "surma-ipc",
  "surma-nft",
 ]
