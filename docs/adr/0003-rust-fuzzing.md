@@ -476,10 +476,9 @@ push to `main`, every pull request and every night (below):
    that ran fewer than 1,000 inputs; on libFuzzer's warning that no input
    was interesting, which it prints, and then carries on, when it sees no
    coverage; on a target whose log lacks the harness's self-check line
-   (D4); on a target whose coverage once the seeds and regression
+   (D4); and on a target whose coverage once the seeds and regression
    inputs have run (the `cov:` figure of the `INITED` line) is below its
-   floor; and, while any floor is provisional, in every case, after the
-   last target (assumption 28);
+   floor;
 9. after any failure, prints each crashing input as hex with the command
    that saves it as a regression input.
 
@@ -514,9 +513,10 @@ target output, because libFuzzer prints input bytes as text. A count read
 from libFuzzer's output must be one decimal integer without a sign or a
 leading zero, or the step fails, so a malformed log cannot pass a
 comparison. A target's coverage floor is 80% of its `INITED` figure on the
-runner, rounded down to a multiple of ten. A provisional floor, which only
-assumption 28 allows and which is never merged, is half of a local figure
-instead. The floor is written next to the target's
+runner, rounded down to a multiple of ten. The provisional floors that
+assumption 28 describes were used only within two pull requests, until CI
+had measured the figures; the job has none now, nor the check that failed
+it while one was left. The floor is written next to the target's
 `-max_len` in the workflow. Both are cleared before each target's are set,
 so that a target written without them fails instead of taking the previous
 target's. `docs/development.md` (Fuzzing the Rust agent, Coverage floors)
@@ -1052,10 +1052,10 @@ earlier ADR, except where an item names a decision of the user.
     is no precedent. The user was asked whether it should be general and
     gave no specific answer, so the session chose the narrow form.
 
-    The pull request that adds `agent_inputs` and `saved_ruleset` follows
+    The pull request that adds `agent_inputs` and `saved_ruleset` followed
     the same procedure for these two targets: a
     provisional floor of half the local `INITED` figure with the check that
-    keeps the job red, then 80% of the CI figure, with the same record, the
+    kept the job red, then 80% of the CI figure, with the same record, the
     same two logs for the reviewer and the same need for the user's approval
     of a final floor below its provisional value. The user decided on
     2026-12-23 to reuse the procedure, with a first CI run that fails on
@@ -1066,13 +1066,23 @@ earlier ADR, except where an item names a decision of the user.
     I then set each minimum to 80% of that figure. The earlier approval
     covered only that one PR." The user answered "yes to all three"; the
     other two questions were about `CLAUDE.md` and pushing. The architect
-    adds one point, which the user was not asked about: the commit that
+    added one point, which the user was not asked about: the commit that
     sets the floors also takes the provisional floors out of the `Fuzz`
-    step's comment. The record:
-    - not yet measured. The commit that sets the floors replaces this line
-      with the measured commit, the commit of `main` it was merged with,
-      the run's URL and attempt and, for each of the two targets, the local
-      figure, the CI figure and the floor.
+    step's comment.
+    The two floors were set from commit
+    e9453b2416a0b4734c2a8e03e0ff56f43385d93e of pull request 128, merged
+    with `main` at 1ef33653ac7ed074bf0fe5f19ac3c496aeaa798f, in
+    https://github.com/einot/surma/actions/runs/51192322661, attempt 1 (the
+    session's reading of the job log). The `Fuzz` step was the only one that
+    failed, and only because the two floors were provisional. The local
+    figures are from the same code on aarch64-apple-darwin, with all 258
+    seeds of the two targets.
+    - `agent_inputs`: local 1487, CI 1479, floor 1180;
+    - `saved_ruleset`: local 203, CI 202, floor 160.
+    The provisional floors were 740 and 100. The 740 was half of 1485, the
+    local figure before the last six seeds of `agent_inputs` were added;
+    half of 1487 rounds down to the same value. Both final floors are above
+    their provisional values, so they needed no further approval.
 
     The pull request that introduces the floors may raise any of them to
     80% of the figure from its own CI run, chosen as above (until

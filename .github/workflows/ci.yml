@@ -550,16 +550,11 @@ jobs:
       # input was interesting, which it prints, and then carries on, when it
       # sees no coverage; on a log without the harness's self-check line,
       # which says that debug assertions and overflow checks are on (ADR
-      # 0003, D4); on a target whose INITED coverage (the cov: figure
-      # once the seeds and regression inputs have run) is below its floor;
-      # and, while any floor is provisional, in every case, after the last
-      # target. A floor is 80% of the target's INITED coverage on this
-      # runner, rounded down to a multiple of ten (ADR 0003, D7;
-      # docs/development.md, Coverage floors). The two marked provisional=1
-      # are instead half of the target's INITED coverage in a local run on
-      # another architecture, rounded down in the same way, until this job
-      # has measured it (ADR 0003, assumption 28).
-      # Counts must be plain decimal integers, or the step
+      # 0003, D4); and on a target whose INITED coverage (the cov: figure
+      # once the seeds and regression inputs have run) is below its floor. A
+      # floor is 80% of the target's INITED coverage on this runner, rounded
+      # down to a multiple of ten (ADR 0003, D7; docs/development.md,
+      # Coverage floors). Counts must be plain decimal integers, or the step
       # fails. max_len and cov_floor are unset for each target, so that a
       # target without them fails instead of taking the previous target's.
       - name: Fuzz
@@ -585,10 +580,8 @@ jobs:
           esac
           w="$RUNNER_TEMP/fuzz"
           mkdir -p "$w/logs"
-          provisional_floors=""
           for t in $FUZZ_TARGETS; do
             unset max_len cov_floor
-            provisional=0
             case "$t" in
               ruleset_decode) max_len=4096; cov_floor=900 ;;
               ruleset_verify) max_len=4161; cov_floor=500 ;;
@@ -599,8 +592,8 @@ jobs:
               nft_events) max_len=4096; cov_floor=340 ;;
               nft_marker) max_len=128; cov_floor=160 ;;
               nft_read) max_len=8192; cov_floor=1130 ;;
-              agent_inputs) max_len=4096; cov_floor=740; provisional=1 ;;
-              saved_ruleset) max_len=4096; cov_floor=100; provisional=1 ;;
+              agent_inputs) max_len=4096; cov_floor=1180 ;;
+              saved_ruleset) max_len=4096; cov_floor=160 ;;
               *) echo "No -max_len or coverage floor for $t"; exit 1 ;;
             esac
             log="$w/logs/$t.log"
@@ -649,14 +642,7 @@ jobs:
               echo "Fuzz target $t executed only $runs inputs, fewer than 1,000."
               exit 1
             fi
-            if [ "$provisional" -ne 0 ]; then
-              provisional_floors="$provisional_floors $t"
-            fi
           done
-          if [ -n "$provisional_floors" ]; then
-            echo "Provisional coverage floors:$provisional_floors. Set them from this run (ADR 0003, assumption 28)."
-            exit 1
-          fi
 
       # After a failure, prints each crashing input as hex with the command
       # that saves it as a regression input (docs/development.md). Workflow
