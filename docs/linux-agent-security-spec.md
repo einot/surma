@@ -533,9 +533,10 @@ Path                             Owner:group                Mode  Read by
 /etc/surma/ca.pem                root:surma-agent           0640  agent
 /etc/surma/bootstrap-token       root:surma-agent           0640  agent
 /var/lib/surma/                  surma-agent:surma-agent    0700  agent
-  agent-key.pem, agent.pem, ca-chain.pem,
+  enroll-key.pem, credentials.pem,
+  credentials.new.pem, continuity,
   ruleset.bin, ruleset.bin.new,
-  ruleset.bin.tmp                surma-agent:surma-agent    0600  agent
+  and <name>.tmp of each         surma-agent:surma-agent    0600  agent
 /run/surma/                      root:root                  0755  everyone
 /run/surma/helper.sock           surma-agent:surma-agent    0600  agent connects
 /usr/lib/surma/ and programs     root:root                  0755  everyone
@@ -565,7 +566,7 @@ The grammar of the files is in ADR 0004, D4: `surma.conf` (its `[controller]` ke
 
 Whether a failsafe policy is configured is one value, read once. The IPC state machine's check (§19, `UNSUPPORTED`) and the nftables backend's (§25) SHALL both be derived from it: the helper sets the state machine's `failsafe_configured` from the backend's parsed host configuration (`Host::has_failsafe`, ADR 0002), never from a second reading. If they disagreed anyway, the backend refuses rather than exits (§19 Startup and failsafe).
 
-The Network Agent reads everything else: its own settings from `surma.conf`, which it also checks as a whole, the pinned CA certificate, the bootstrap token, the host ID, its certificate and private key, and the saved ruleset.
+The Network Agent reads everything else: its own settings from `surma.conf`, which it also checks as a whole, the pinned CA certificate, the bootstrap token, the host ID, its certificate and private key, the continuity value, and the saved ruleset.
 
 ### Host ID
 
@@ -583,9 +584,61 @@ The program is the only one of Surma's that runs with UID 0. It has no capabilit
 
 The helper reads the host ID once, at its start. The Network Agent SHALL read it again before every connection to the helper and before every attempt to enroll, because it can keep running while an administrator repairs the file. Without a usable host ID it SHALL NOT try to enroll.
 
-At enrollment, the Network Agent sends the host ID to the controller, which binds it to the host's inventory record, and then checks that the certificate it receives carries the same ID (ADR 0005, D8). It saves and syncs its private key before the first attempt, after it has read the host ID, and the certificate before it first uses it. It uses the same key for every attempt until it has a certificate. A bootstrap token works exactly once. If the controller's answer is lost, the host needs a new token from an administrator, who replaces the token file; the host ID and the key stay, and nothing has to be removed (ARCHITECTURE.md §10.2; ADR 0005, D8 and Q4).
+At enrollment, the Network Agent sends the host ID to the controller, which binds it to the host's inventory record, and then checks that the certificate it receives carries the same ID (ADR 0005, D8). The rest of the enrollment is under Credentials, below.
 
-If `host-id` is missing on an enrolled host, Surma SHALL NOT create a new one (ADR 0005, U4). The Network Agent can still reach the controller, because it uses its certificate. But once the helper has restarted, it refuses every ruleset; it leaves the table in the kernel and no longer repairs it, and after a reboot the host has none of Surma's rules. Both services log the missing file at error level, and the Network Agent reports it. The administrator restores the file from the controller's record and restarts the helper, or enrolls the host again.
+If `host-id` is missing on an enrolled host, Surma SHALL NOT create a new one (ADR 0005, U4). The Network Agent can still reach the controller, because it uses its certificate. But once the helper has restarted, it refuses every ruleset; it leaves the table in the kernel and no longer repairs it, and after a reboot the host has none of Surma's rules. Both services log the missing file at error level, and the Network Agent reports it. The administrator restores the file from the controller's record and restarts the helper, or resets the host (ARCHITECTURE.md §10.5, Full reset).
+
+An image or template SHALL contain no `host-id`, no bootstrap token and nothing in `/var/lib/surma`.
+
+### Credentials
+
+The Network Agent's private key, certificate and CA chain are its *credentials*. They are kept in one file, so that they always belong together (ADR 0006, D6 and D15). To save one of the files below means to write `<name>.tmp`, sync it, rename it and sync the directory. A leftover temporary file is deleted.
+
+```
+enroll-key.pem        the private key, from before the first request until the
+                      host has a certificate
+credentials.pem       key, certificate and chain in use
+credentials.new.pem   the same after a renewal, until the controller has
+                      accepted them
+```
+
+*Enrollment.*
+
+* The Network Agent SHALL save its key before the first request, after it has read the host ID, and use the same key for every attempt until it has a certificate. If the controller's answer is lost, it asks again with the same token and key and gets the same certificate (ARCHITECTURE.md §10.2).
+* It reads the token file again before every attempt. The token is 64 lower-case hexadecimal digits, with at most one line feed after them; anything else is an unusable token.
+* It SHALL check that the answer carries its host ID and public key and chains to the pinned root. Then, in this order, it deletes a `continuity` file left from before and syncs the directory, saves `credentials.pem`, deletes `enroll-key.pem`, and connects. After an enrollment the controller refuses an old continuity value.
+* If it starts with credentials and `enroll-key.pem` still exists, it SHALL delete that file and sync the directory. Otherwise a later enrollment, for example because the key was stolen, would use the old key again.
+* While it has credentials, it SHALL NOT enroll, whatever the token file says. Expired ones count: it goes on connecting with them, so that the controller can raise an alert, and logs an error that says that the host needs a new certificate (ARCHITECTURE.md §10.5). A `credentials.pem` that is malformed, or whose key and certificate do not belong together, counts as missing, and is logged as an error.
+
+*Renewal.*
+
+* It saves the renewed credentials as `credentials.new.pem`, closes its stream, and connects with them.
+* When `ContinuityQuery` arrives on that stream, it renames the file to `credentials.pem` and syncs the directory. It SHALL NOT do so earlier: the end of its own TLS handshake does not prove that the controller has accepted the certificate.
+* If `credentials.new.pem` exists, it is tried first. The old credentials are tried only after a refusal (below) that came before `ContinuityQuery`, and then each in turn; never after a failed handshake or `UNAVAILABLE`. If the controller answers with `ContinuityQuery` on the old ones, it does not know the new ones: they are deleted, and the certificate is renewed again.
+* A `CertRenewalResponse` without a certificate means "not now". The Network Agent keeps the stream and asks again after `retry_after_seconds`, but not before 60 seconds and not later than a day. It does not ask while its last `ContinuityResult` had `stored` false.
+
+*Refusal.* Only the gRPC status `PERMISSION_DENIED` from the controller, at enrollment or on the stream, is a refusal. The controller also refuses revoked and unknown certificates in this way; an expired one already fails the TLS handshake (ADR 0006, D3). Every other status means "try again later", with the usual backoff, and a failed TLS handshake is a network fault, whatever alert came with it. After a refusal the Network Agent SHALL leave the rules, the saved ruleset and the failsafe as they are, and SHALL try again about every 60 seconds. It logs the change of state once, with the controller's reference number if it has the expected form, and, if it had shown a continuity value, with the SHA-256 of that value, by which an administrator can recognise it (ADR 0006, D4 and D12).
+
+*The failsafe,* where a timeout is configured. The failsafe timer starts again with each TLS handshake in which the Network Agent has authenticated the controller, that is, verified its certificate and its Finished message. What the controller does then does not matter, also if it rejects the agent's certificate with a TLS alert. The timer does not run while a stream is alive. The Network Agent sends `FAILSAFE_LEAVE` (§19, §42) only once it has received a `ContinuityIssue`: the controller has then accepted this machine. A refusal therefore neither starts nor ends the failsafe.
+
+### Continuity value
+
+On each stream the controller gives the host a new value, which the host shows on the next one. This is how it notices two machines that use one certificate (ADR 0006, Part 2). The Network Agent keeps the last value in `continuity`:
+
+```
+offset  size
+0       8     "SURMACV1"
+8       8     counter, big-endian
+16      32    value
+48      32    SHA-256 of bytes 0 to 47
+```
+
+* After `ContinuityQuery`, it SHALL read the file again, sync the file and the directory, and only then send `ContinuityShow`. Without the sync, it could show a value that a power failure then takes from the disk, and would be refused afterwards. If the sync fails, it logs an error and shows what it has read.
+* A missing file is shown as `ABSENT`. A file of another length, with another beginning or a wrong checksum, or one that cannot be read, is shown as `UNUSABLE`.
+* After `ContinuityIssue`, at any time, it saves the new value and SHALL report `stored` as true only if all steps of saving succeeded. Otherwise it reports false, logs an error, and keeps the stream. It then tries to save the same value again every 10 minutes, and once that has worked, sends a second `ContinuityResult` on the same stream.
+* It checks that the counter is from 1 to 2^62 and the value has 32 bytes, and closes the stream otherwise. It does not compare the counter with earlier ones.
+* It has at most one stream to the controller. It SHALL close it before it opens another, and SHALL NOT save a value that came from a stream it has closed.
+* It closes the stream if anything other than `ContinuityQuery` arrives first, or nothing within 30 seconds.
 
 ### Per-process setup
 
@@ -2427,6 +2480,8 @@ Log messages SHALL NOT include attacker-controlled strings without bounded encod
 
 Particularly sensitive data such as raw IPC payloads should not be logged by default.
 
+Private keys, the bootstrap token and the continuity value (§9) SHALL NOT appear in a log line, an error message, an `AgentError` or the debug output of a type that holds them. The SHA-256 of a continuity value is not a secret.
+
 ---
 
 # 37. Environment
@@ -2686,7 +2741,7 @@ Controller sends a newer signed ruleset if its desired generation is higher
 
 Reading the saved ruleset. The Network Agent SHALL read the saved ruleset from disk anew before every connection, after any repair that is due (Reboots, below), and SHALL NOT offer a copy it read earlier. It can outlive many helper processes. With an old copy it would offer a restarted helper an outdated ruleset, which the helper accepts where the table is absent (§19, generation rule case a), and the host would return to an older policy.
 
-New connection. A Network Agent that connects to a helper which already holds a ruleset, for example after a restart of `surma-agent.service` alone, SHALL send neither its saved ruleset nor `STARTUP_COMPLETE`. The helper would refuse both: the generation is not greater than the one it holds, and it has committed. If the failsafe is active, it stays active until the Network Agent has reached the controller. The Network Agent then sends `FAILSAFE_LEAVE`, or a newer ruleset's `SYNC_COMMIT` ends the failsafe.
+New connection. A Network Agent that connects to a helper which already holds a ruleset, for example after a restart of `surma-agent.service` alone, SHALL send neither its saved ruleset nor `STARTUP_COMPLETE`. The helper would refuse both: the generation is not greater than the one it holds, and it has committed. If the failsafe is active, it stays active until the controller has accepted the host, that is, until the Network Agent has received a `ContinuityIssue` (§9, Credentials). The Network Agent then sends `FAILSAFE_LEAVE`, or a newer ruleset's `SYNC_COMMIT` ends the failsafe.
 
 Reload. After a service restart the rules are still in the kernel, but the new helper process holds no ruleset in memory. Until it holds one, it cannot restore the ruleset after another tool changes the table (Changes by other tools, below) and cannot perform `FAILSAFE_LEAVE` (§19); unless a `FAILSAFE_ENTER` has succeeded in the meantime, it can only detect and report the change. The Network Agent therefore sends its saved ruleset even though the table is present. If that ruleset is the one the marker records, with the same generation and digest, the helper accepts it (§19, generation rule case d), replaces the table with it in one batch, and holds it from then on. The replacement changes no policy. Like every commit it re-creates the table, so the rules' counters start again from zero, and it ends the failsafe if the failsafe was active (§19). If the saved ruleset is not the one the marker records, for example because `ruleset.bin.new` could not be written before the commit (Reboots, below), the helper rejects it with `bad_generation`, the table stays as it is, and the helper holds no ruleset until the controller's ruleset is committed (Resend, below).
 
@@ -3070,6 +3125,36 @@ write or renaming of the saved ruleset fails → repeated until the file has
     ruleset.bin
 host-id replaced while the Network Agent runs → used from its next
     connection and its next attempt to enroll
+crash or power loss after each file operation of an enrollment, a renewal and
+    the saving of a continuity value (§9) → on restart the files are in one of
+    the states the controller accepts; the key of an earlier attempt is used
+    again (a simulated disk that forgets what was not synced)
+continuity: read and synced after the query and before the show; missing →
+    ABSENT; each kind of damage → UNUSABLE; disk full or read-only → stored
+    false, stream kept, old value shown next time; space again → saved, and a
+    second result with stored true
+continuity left from an earlier enrollment → deleted before the new
+    credentials are saved
+credentials.new.pem → renamed when ContinuityQuery arrives, not before; old
+    credentials tried after PERMISSION_DENIED before the query, not after a
+    failed handshake, UNAVAILABLE or a refusal after the query
+renewal declined → stream kept, asks again after the time given, within limits
+credentials.pem with a key that does not match, or cut short → counts as
+    missing; valid or expired → no attempt to enroll although a token is
+    there, and a connection is attempted; expired → an error is logged
+enroll-key.pem left behind by a crash after credentials.pem was saved →
+    deleted at the next start; credentials deleted and a new token placed
+    then → the request has another public key
+refused by the controller, at enrollment, before the query and after the show
+    → rules, saved ruleset and failsafe unchanged, retry about every 60 s, one
+    log line, in the last case with the SHA-256 of the value
+failsafe timer → starts again after a handshake with the real controller,
+    whatever it answers, also a TLS alert for an expired client
+    certificate; not after one with a wrong server certificate;
+    failsafe left at ContinuityIssue, not before
+first message on a stream other than ContinuityQuery, or a malformed
+    ContinuityIssue → the stream is closed
+key, token and continuity value → in no log line, error or debug output
 WATCHDOG=1 fails with EAGAIN → repeated every 100 ms, no exit
 Network Agent's loop stands still for 30 looks of its watchdog → the process
     ends; for fewer → it does not
@@ -3125,6 +3210,9 @@ hostile program in place of surma-agent → finds no socket in /run but
 systemd's notify socket flooded by a program outside Surma → the kernel's
     rules stay; what happens to the helper is recorded
 host-id deleted on an enrolled host → not created again
+enrolled virtual machine cloned → the first to connect is served, the other is
+    refused and keeps its rules; set back by a snapshot after it had connected
+    again → refused, and served once accepted at the controller
 every module of the modules-load.d file loaded before the helper starts (§39)
 SIGTERM: the process ends at once, the table stays unchanged (§43, §54)
 nftables.service enabled at boot: Surma's table is present afterwards
@@ -3535,7 +3623,13 @@ Within `table inet surma`, the attacker can:
 
 Every ruleset the attacker can install was signed by the controller for this host. The host ID is a root-owned file that the Network Agent can read but not write (§9). While the Network Agent's user could write it, an attacker could make the helper accept rulesets signed for a different host; this is no longer possible. At enrollment, the attacker could send the controller another host ID; the helper then refuses the rulesets signed for it, which equals withholding updates. An attacker that holds an unused enrollment token could enroll under another host's name, and the controller then signs that host's policy for this one. The controller prevents this by checking the connection's source address or, where it cannot, by accepting only a token that names its host (ADR 0005, U7).
 
+The attacker can read the host's credentials and continuity value, and give them to someone else. If that other machine connects, one of the two is refused at its next connection (§9, Continuity value). An attacker who stays on the host and passes on every new value is not noticed, but could act from the host just as well.
+
 The attacker can keep the Network Agent's own watchdog quiet (§4), and can write to the journal through standard error. The attacker can also connect to Unix sockets outside `/run` and to abstract ones, if their owners let any user connect, and use whatever the Network Agent itself can do: outbound connections allowed by `IPAddressAllow=`, and files in `/var/lib/surma`.
+
+### A copy of the machine
+
+A copy of an enrolled virtual machine can connect as the host. Nothing on the host can prevent this. The controller notices it once both have connected (§9, Continuity value; ADR 0006, Threats). It serves the one that connected first after the copy was made and refuses the other, which can be the original. A refused host is still protected by its rules, also after a reboot, but gets no updates, urgent ones included, until an administrator acts.
 
 ### Compromise of the Firewall Helper
 
@@ -3648,6 +3742,12 @@ The implementation is considered security-architecture compliant only if all of 
 [ ] The helper reports ready only once the host's starting state is settled (§4): the table was present at startup with the current schema and table flags 0, the first `SYNC_COMMIT` succeeded, or the agent reported that nothing can be restored. The one accepted exception is that it reports ready at the boot wait limit (30 seconds unless configured) in any case, and then says that the host is unprotected if it is.
 
 [ ] A missing host ID on an enrolled host is reported and never replaced by a new one.
+
+[ ] A crash or power failure at any moment of an enrollment, a renewal or the saving of a continuity value leaves files with which the host is accepted again.
+
+[ ] A host that the controller refuses keeps its rules, and restores them at boot.
+
+[ ] Private keys, the bootstrap token and the continuity value appear in no log.
 
 [ ] The helper rejects rulesets with an invalid signature, another host's ID, an older generation, or unknown required features. The one accepted exception for an older generation is the window of §56: nothing committed yet by this helper process, and the table absent or its marker at generation 0.
 

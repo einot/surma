@@ -15,6 +15,31 @@ option go_package = "github.com/einot/surma/gen/go/surma/agent/v1;agentv1";
 service AgentService {
   // Connect opens the long-lived bidirectional stream. The host's identity is
   // taken from the client certificate; no message carries a host ID.
+  //
+  // Every stream begins with the continuity check, which notices two machines
+  // that use one certificate (ADR 0006, D9):
+  //
+  //   controller: ContinuityQuery
+  //   agent:      ContinuityShow
+  //   controller: ContinuityIssue
+  //   agent:      ContinuityResult
+  //
+  // Neither side sends anything else before the check has ended. For the agent
+  // it ends when it has sent its ContinuityResult; the first AgentStatus may
+  // follow at once. For the controller it ends when it has recorded that result.
+  // Until then it does not handle later messages, which is not an error, and
+  // sends none.
+  //
+  // The controller ends a stream with UNAVAILABLE if the agent should try again
+  // with its usual backoff, and with PERMISSION_DENIED if it refuses the host.
+  // This includes a certificate that is revoked or unknown: it is refused here
+  // and not in the TLS handshake, before any message is read. An expired one
+  // already fails the handshake (ADR 0006, D3). The agent treats every other
+  // status like UNAVAILABLE. A connection carries one stream only and is closed
+  // when that has ended.
+  // The message that comes with PERMISSION_DENIED is "refused " and a reference
+  // of 16 lower-case hexadecimal digits, which the agent logs. A refused agent
+  // keeps its rules and tries again about every 60 seconds (ADR 0006, D4, D12).
   rpc Connect(stream ConnectRequest) returns (stream ConnectResponse);
 }
 
@@ -25,18 +50,80 @@ message ConnectRequest {
     Heartbeat heartbeat = 2;
     CertRenewalRequest cert_renewal_request = 3;
     Pong pong = 4;
+    ContinuityShow continuity_show = 5;
+    ContinuityResult continuity_result = 6;
   }
 }
 
 // Controller to agent. An agent that receives a message with no body set (a
-// type it does not know) ignores it and reports it in AgentStatus.errors.
+// type it does not know) ignores it and reports it in AgentStatus.errors,
+// except before the continuity check has ended, where it closes the stream.
 message ConnectResponse {
   oneof body {
     PolicySnapshot policy_snapshot = 1;
     Heartbeat heartbeat = 2;
     CertRenewalResponse cert_renewal_response = 3;
     Ping ping = 4;
+    ContinuityQuery continuity_query = 5;
+    ContinuityIssue continuity_issue = 6;
   }
+}
+
+// The first message on every stream. It asks for the continuity value and says
+// that the controller has accepted the agent's certificate: an agent that
+// connected with renewed credentials now puts them in the place of the old
+// ones (ADR 0006, D15). It has no fields.
+message ContinuityQuery {}
+
+// What the agent has as its continuity value. After the query, it reads the
+// saved value from disk again and syncs it before it sends this.
+enum ContinuityState {
+  // Not set. The controller treats it as CONTINUITY_STATE_UNUSABLE.
+  CONTINUITY_STATE_UNSPECIFIED = 0;
+  // The agent shows a value.
+  CONTINUITY_STATE_HELD = 1;
+  // The agent has no saved value, as after an enrollment.
+  CONTINUITY_STATE_ABSENT = 2;
+  // There is a saved value, but it is damaged or cannot be read.
+  CONTINUITY_STATE_UNUSABLE = 3;
+}
+
+// The controller treats a message that breaks a rule below as
+// CONTINUITY_STATE_UNUSABLE.
+message ContinuityShow {
+  ContinuityState state = 1;
+  // The counter received with the value, 1 to 2^62; 0 unless state is
+  // CONTINUITY_STATE_HELD. It is never a reason to accept a value.
+  uint64 counter = 2;
+  // The value from the last ContinuityIssue that the agent has saved: exactly
+  // 32 bytes, or empty unless state is CONTINUITY_STATE_HELD. A secret: neither
+  // side logs it or puts it in an error.
+  bytes value = 3;
+}
+
+// A new continuity value. The agent saves it durably (ADR 0006, D10) and then
+// answers with ContinuityResult. It does so whenever this message arrives, not
+// only at the start of a stream. It closes the stream if a field is not valid.
+message ContinuityIssue {
+  // 1 to 2^62. The agent checks this range and nothing else: the counter is
+  // normally higher than in earlier issues, but not always after the
+  // controller's database was restored.
+  uint64 counter = 1;
+  // Exactly 32 random bytes. A secret, as in ContinuityShow.
+  bytes value = 2;
+}
+
+// The agent's answer to ContinuityIssue. Once it has recorded a result with
+// stored set to true, the controller accepts only the new value. After a result
+// with stored set to false, the agent tries again to save the same value, and
+// sends a second result on the same stream if that works (ADR 0006, D11).
+message ContinuityResult {
+  // The counter from the ContinuityIssue.
+  uint64 counter = 1;
+  // True only if the value is saved and synced, directory included. False, for
+  // example on a full disk: the old value stays valid, the host gets rulesets
+  // but no renewed certificate, and the controller alerts an operator.
+  bool stored = 2;
 }
 
 // A complete, signed ruleset for this host.
@@ -80,9 +167,10 @@ enum HelperState {
   HELPER_STATE_VERSION_MISMATCH = 3;
 }
 
-// What the helper reports (fields 1 to 11) is current only while helper_state
-// is HELPER_STATE_CONNECTED. In every other state, host_protected is false and
-// the other fields hold the last known values, or are unset if there are none.
+// What the helper reports (fields 1 to 11 and 19) is current only while
+// helper_state is HELPER_STATE_CONNECTED. In every other state, host_protected is
+// false and the other fields hold the last known values, or are unset if there
+// are none.
 // The controller then shows the host's protection as unknown and sends no
 // PolicySnapshot. When the agent loses a connection it has reported as
 // HELPER_STATE_CONNECTED, it closes the stream and opens a new one
@@ -117,6 +205,11 @@ message AgentStatus {
   string kernel_version = 16;
   uint64 uptime_seconds = 17;
   HelperState helper_state = 18;
+  // The digest of the active ruleset as the helper reports it (spec §19 Status,
+  // ruleset_digest): 32 bytes, or empty if no ruleset is active. The controller
+  // shows a host as compliant only if this and active_generation are those of
+  // the desired ruleset (ADR 0006, D16). Any other length counts as empty.
+  bytes active_ruleset_digest = 19;
 }
 
 message Drift {
@@ -168,12 +261,25 @@ message Pong {
   uint64 active_generation = 2;
 }
 
+// The controller issues a certificate only if this stream is still the host's,
+// its continuity value is confirmed, and its own certificate is neither revoked
+// nor expired and carries the host's present host ID (ADR 0006, D16). The agent
+// does not send this while its last ContinuityResult has stored set to false.
 message CertRenewalRequest {
   // PKCS#10 CSR, DER, for a newly generated key pair.
   bytes csr = 1;
 }
 
+// The agent saves key, certificate and chain as one file, syncs it, and opens a
+// new stream with them. It keeps the old ones until ContinuityQuery arrives on
+// that stream (ADR 0006, D15).
+//
+// If certificate is empty, the renewal is declined for now. The stream stays
+// open, and the agent keeps its credentials (ADR 0006, D16).
 message CertRenewalResponse {
   bytes certificate = 1;
   repeated bytes ca_chain = 2;
+  // Used only if certificate is empty: the seconds after which the agent may ask
+  // again. The agent takes a value below 60 as 60 and one above 86400 as 86400.
+  uint32 retry_after_seconds = 3;
 }

@@ -70,8 +70,8 @@ listed here exist.
   ([ADR 0005](docs/adr/0005-two-services.md)).
 - **Connection**: the agent opens an outbound gRPC stream over mTLS; the
   controller pushes rulesets over it. Enrollment uses a separate port and a
-  single-use bootstrap token, which names its host unless the controller can
-  check the host's address; the agent generates its key pair locally.
+  bootstrap token for one key, which names its host unless the host is new and
+  the controller can check its address; the agent generates its key pair locally.
 - **Rulesets**: canonical fixed-format records, not nftables text and not
   protobuf messages. The controller signs exactly the bytes the helper
   verifies, and rulesets carry required feature bits so that an agent

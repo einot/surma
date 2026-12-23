@@ -121,9 +121,18 @@
     Agent enrollment        Key pair generated on the host;
                             CSR sent to the controller.
                             Private keys never leave the host.
+                            If the answer is lost, the same
+                            key may fetch the same certificate
+                            again until its first use (ADR
+                            0006).
     Agent certificates      30-day lifetime, renewed
                             automatically; the previous
                             certificate is revoked.
+    Copies of a host        Noticed by a random value that
+                            changes at every connection. The
+                            machine with the old value is
+                            refused until an administrator
+                            decides (Section 10.8, ADR 0006).
     Failure behaviour       Fail-static: keep enforcing the
                             last committed ruleset, including
                             across reboots. The helper also
@@ -248,12 +257,32 @@ spec overlap, the spec governs the agent implementation.
        runs as root once, and is sent to the controller at
        enrollment (Sections 8.4, 9.3, 10.2, 20.1).
     2. A bootstrap token names its host where the controller does
-       not check the connection's source address (Section 10.2).
+       not check the connection's source address, and always if
+       the host was enrolled before (ADR 0006, D2; Section 10.2).
     3. The controller sees whether a host's helper is running
        (Section 9.3).
     4. Users, packages, files and configuration (Sections 24, 25).
        The agent's configuration is in /etc/surma, the
        controller's in /etc/surma-controller (ADR 0005, U9).
+
+    ADR 0006, of the same day, adds (its U1 to U8 are the user's
+    decisions, the rest is proposed):
+
+    5. A lost answer at enrollment no longer needs a new token
+       (Section 10.2).
+    6. Two machines that use one certificate are noticed (Sections
+       9.2, 9.3, 10.8, 18.5).
+    7. Renewal, revocation, re-enrollment and a restored controller
+       database are defined more strictly (Sections 10.3 to 10.5,
+       10.9, 20.1).
+    8. The audit period begins when the host first reports a
+       ruleset. A host that only gets a new certificate keeps its
+       mode (Section 4.4).
+    9. Whether a host's certificate is revoked or known is checked
+       when its stream opens, and no longer in the TLS handshake,
+       which still checks the CA and the validity (Section 10.4).
+       A host is shown as compliant only if the digest of its ruleset
+       matches too (Section 9.3).
 
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -579,11 +608,26 @@ ends in an unconditional drop.
               layer, the preamble and the self-preservation
               rules apply as usual.
 
-Every newly enrolled host starts in AUDIT for audit_period
+Every new installation starts in AUDIT for audit_period
 (default 24 hours) and then switches to ENFORCE automatically,
-with a new generation. Platform admins can end or extend the
-period for a host, and can put an enforcing host back into
-AUDIT; every change is audit-logged.
+with a new generation. The period begins when the host first
+reports as active an AUDIT ruleset compiled after this enrollment,
+not at enrollment: until then nothing is logged that could show a
+gap in the policy (ADR 0006, D20). Platform admins can end or
+extend the period for a host, and can put an enforcing host back
+into AUDIT; every change is audit-logged. Putting a host into AUDIT
+by hand starts a new period in the same way: audit_until is cleared,
+and set with the first reported AUDIT ruleset compiled after this
+change and after the last enrollment, whichever is later.
+
+A new installation is an enrollment with a host ID other than the
+one the controller has for the host, the first enrollment included.
+A host that enrolls again with the same host ID only gets a new
+certificate: it keeps its mode, and an audit period that is under way
+goes on unchanged. That it has no new trial period is the user's
+decision (ADR 0006, U6); that the host ID decides is a proposal
+(D20). An enrollment that moves a host from ENFORCE to AUDIT raises
+an alert.
 
 Why: without it, the first ruleset on a new host is an instant
 default deny. If the platform policy does not yet cover the
@@ -973,9 +1017,28 @@ authoritative and most precise enforcement point.
           applied_generation;
         * compile_jobs, claimed with SELECT ... FOR UPDATE
           SKIP LOCKED, so each job runs once, on one
-          instance.
+          instance;
+        * enrolled hosts, not decommissioned, with neither an
+          open compile job nor a ruleset of their desired
+          generation for their present host ID. A job is
+          created for them;
+        * every 10 seconds, the streams the instance holds: it
+          closes those that are no longer the host's
+          (hosts.stream_id, Section 10.3).
     - Only the instance that holds a host's stream pushes to
-      that host.
+      that host. It reads the ruleset in a query that also
+      checks that the stream is still the host's, and that the
+      ruleset was signed for the host's present host ID.
+    - In maintenance mode (Section 10.9), no instance opens an
+      agent port, claims a compile job or deploys anything.
+      Every instance checks the mode in the database, in the
+      same transaction or query, whenever it enrolls, renews,
+      records a first use, handles a continuity check, claims a
+      job, stores a compiled ruleset or reads one for sending,
+      and before it deploys to a network device. It also checks
+      every 10 seconds, with its streams, and then closes its
+      agent ports and streams, or opens the ports again once the
+      mode has ended (ADR 0006, D17).
     - Heartbeats are kept in memory and written to the
       database in batches every few seconds. They never go
       through NOTIFY.
@@ -1031,6 +1094,8 @@ be shipped (spec §57).
     - Receive signed rulesets, check them, and pass their
       records to the helper unchanged.
     - Save the last committed ruleset for restore at boot.
+    - Save the continuity value of each connection and show it
+      at the next one (Section 10.8).
     - Connect to the helper, and connect again whenever the
       connection has ended.
     - Poll the helper's status and report the applied
@@ -1113,6 +1178,8 @@ Properties:
        /etc/surma/bootstrap-token (provisioned by Ansible or
        placed manually, readable only by the Network Agent's
        user).
+       If it has credentials, even expired ones, it does not
+       enroll, whatever the token file says.
        Generates an ECDSA P-256 key pair in /var/lib/surma/,
        once it has read the host ID, and saves it before the
        first request. Every further attempt uses the same key.
@@ -1124,13 +1191,15 @@ Properties:
        Sends an EnrollRequest: token, CSR, host ID, hostname,
        reported addresses, OS, kernel and nftables versions.
        The controller:
-           - validates the token (single-use, time-limited,
+           - validates the token (for one key, time-limited,
              optionally restricted to a source range). If its
-             answer is lost, the host needs a new token
+             answer is lost, the agent asks again with the same
+             token and key and gets the same certificate
              (Section 10.2);
            - checks that the token names this host. A token that
              names no host is accepted only if the controller
-             checks the source address (below);
+             checks the source address (below) and the host has
+             never enrolled (Section 10.2);
            - checks the host ID: 16 bytes, not all zero, and not
              one that another host has or has had;
            - matches the host against the inventory (Netbox,
@@ -1143,18 +1212,30 @@ Properties:
              then name their host);
            - records the host ID with the inventory record;
            - issues a certificate for the CSR (Section 10);
-           - invalidates the token;
-           - sets the host to AUDIT mode (Section 4.4).
+           - marks the token used, and revokes other unused
+             tokens for this host;
+           - sets a new installation to AUDIT mode; a host that
+             only gets a new certificate keeps its mode. A
+             change from ENFORCE to AUDIT raises an alert
+             (Section 4.4);
+           - resets the applied generation and digest, raises the
+             desired generation to at least the present time in
+             seconds since 1970, and creates the job that compiles
+             its first ruleset (Section 10.2).
        The agent checks that the response and the certificate
-       carry the host ID it sent.
+       carry the host ID it sent, and saves key, certificate and
+       chain as one file before it connects.
        Agent-reported addresses are informational only. Policy
        compilation, anti-spoofing and "self" always use
        inventory addresses.
        Re-enrolling an existing host (for example after a
-       re-install) is allowed with a valid token. It replaces
-       the host ID, revokes all earlier certificates of the host
-       and resets its applied generation, and is audit-logged
-       (Section 10.5).
+       re-install) is allowed with a valid token that names
+       the host. It replaces
+       the host ID, revokes all earlier certificates of the host,
+       ends its stream, resets its applied generation and digest,
+       raises its desired generation as above, and is
+       audit-logged (Section 10.5, which also says what to do on
+       the host).
        If host-id is deleted on an enrolled host, no new one is
        created. The administrator restores it from the
        controller's record or enrolls the host again
@@ -1194,7 +1275,12 @@ Properties:
     3. CONNECT
        Agent opens the mTLS gRPC stream (the agent is the TCP
        client). The controller validates the certificate
-       against its CA and its certificate table (Section 10.4).
+       against its CA and its validity in the handshake, and
+       against its certificate table when the stream opens
+       (Section 10.4).
+       The continuity check follows (Sections 9.2, 10.8). A host
+       that does not pass it is refused: it keeps its rules, gets
+       no updates, and tries again about every 60 seconds.
        Agent sends AgentStatus with the active generation, the
        record format version and the supported feature bits.
        If the controller's desired generation is higher, it
@@ -1282,19 +1368,26 @@ Properties:
        or route change, so an agent that started before the
        network was up (or before the clock was synchronized)
        connects promptly once it is. During disconnection the
-       last committed ruleset stays in effect.
+       last committed ruleset stays in effect. The agent closes a
+       stream before it opens another. After a refusal it waits
+       about 60 seconds (ADR 0006, D4).
 
     8. CERTIFICATE RENEWAL
        Certificates are valid for 30 days. With 10 days left,
        the agent generates a new key pair, sends a CSR on the
-       authenticated stream, receives the new certificate, and
-       reconnects with it. (TLS cannot replace a client
-       certificate on an open connection.) Once the new
-       certificate has completed a handshake, the controller
-       revokes the previous one.
+       authenticated stream, receives the new certificate, saves
+       it with its key as one file, and reconnects with it. (TLS
+       cannot replace a client certificate on an open
+       connection.) Once the first stream with the new
+       certificate has passed the continuity check, the
+       controller revokes the previous one (Section 10.3).
        If a certificate expires anyway (host offline for
-       weeks), the host must be re-enrolled with a new
-       bootstrap token (see Open Question 16).
+       weeks), or was revoked because the machine was restored
+       from before its last renewal, the host needs a new
+       certificate (Section 10.5; see also Open Question 16).
+       The agent logs an error if its certificate has expired by
+       its own clock; the controller raises an alert when it is
+       presented (Section 10.4).
 
 ### 8.5 Failsafe
 
@@ -1316,8 +1409,17 @@ Properties:
         * allow SSH from the management network
         * default deny, always built as in ENFORCE: in AUDIT
           mode too, it drops instead of logging and accepting
-      When the controller is reachable again, the helper
-      re-applies the committed ruleset (FAILSAFE_LEAVE).
+      The timer starts again with every TLS handshake in which
+      the agent has authenticated the controller, whatever the
+      controller then answers, and also if it then rejects the
+      agent's certificate. It does not run while a stream is
+      alive. A host that the controller refuses (Section 10.8)
+      therefore does not enter the failsafe.
+      The agent leaves the failsafe when the controller has
+      accepted it, that is, when it receives a ContinuityIssue:
+      the helper then re-applies the committed ruleset
+      (FAILSAFE_LEAVE). A refusal does not end it (ADR 0006,
+      D12).
 
     - The failsafe policy comes from local configuration
       installed with the agent (Section 25.3), which only the
@@ -1386,6 +1488,16 @@ Stream settings:
     - The controller's keepalive enforcement policy allows
       pings at the agent's keepalive interval. Otherwise the
       server closes the connection (GOAWAY, "too_many_pings").
+    - The stream port requires TLS 1.3 and issues no session
+      tickets, so every connection presents its certificate. It
+      refuses clients without a certificate that is signed by
+      the controller's CA and within its validity (Go's
+      RequireAndVerifyClientCert); what only the database knows
+      is checked when the stream opens (Section 10.4).
+    - A connection to the stream port that carries no open stream
+      10 seconds after it was accepted is closed. A connection
+      carries one stream only, and is closed when that has ended
+      (ADR 0006, Load and limits).
     - Both sides set explicit maximum message sizes derived
       from the helper's limits, instead of the 4 MiB default.
     - Load balancers in front of the controller work at layer
@@ -1403,12 +1515,19 @@ real deployment needs it.
         │                                        │
         │   TLS handshake ─────────────────────► │
         │   (agent presents client certificate;  │
-        │    controller checks CA and its        │
-        │    certificate table)                  │
+        │    controller checks CA and validity)  │
         │   (agent validates controller cert     │
         │    against pinned CA)                  │
         │                                        │
         │   AgentService.Connect stream opened   │
+        │   (controller checks its certificate   │
+        │    table)                              │
+        │                                        │
+        │◄────────────────────── ContinuityQuery │
+        │   ContinuityShow (value 7) ──────────► │
+        │◄──────────── ContinuityIssue (value 8) │
+        │   (agent saves value 8)                │
+        │   ContinuityResult (8, stored) ──────► │
         │                                        │
         │   AgentStatus (active gen 41) ───────► │
         │◄────────────── PolicySnapshot (gen 42) │
@@ -1428,6 +1547,9 @@ real deployment needs it.
     The agent NEVER listens on any port.
     The controller CANNOT reach the agent except by
     responding on the agent-initiated stream.
+
+The first four messages are the continuity check (Section 10.8).
+Until it has ended, neither side sends anything else.
 
 Rulesets are complete: every ruleset carries all layers for the
 host. A lost or reordered message can never leave a host with a
@@ -1456,7 +1578,27 @@ added later if measurements justify it.
         certificate         bytes (DER)
         ca_chain            []bytes (DER)
 
+    Errors, on both ports (ADR 0006, D4): UNAVAILABLE for "try
+    again later"; PERMISSION_DENIED for every refusal, with a
+    reference number under which the audit log has the reason.
+
     Stream (bidirectional RPC on the stream port, mTLS):
+
+    ContinuityQuery (controller → agent; first on every stream):
+        (no fields)
+
+    ContinuityShow (agent → controller):
+        state               HELD | ABSENT | UNUSABLE
+        counter             uint64
+        value               bytes (32; secret)
+
+    ContinuityIssue (controller → agent):
+        counter             uint64
+        value               bytes (32; secret)
+
+    ContinuityResult (agent → controller):
+        counter             uint64
+        stored              bool
 
     PolicySnapshot (controller → agent):
         ruleset             bytes   canonical ruleset (below)
@@ -1483,11 +1625,18 @@ added later if measurements justify it.
         uptime              uint64
         helper_state        CONNECTED | NOT_CONNECTED |
                             VERSION_MISMATCH
+        active_ruleset_digest bytes (32, or empty)
 
     What a status says about the helper is current only while
     helper_state is CONNECTED. Otherwise, and also if the field is
     not set, the controller treats the host's protection as unknown
     and sends no ruleset.
+
+    A host is compliant only if both the active generation and the
+    digest are those of the desired ruleset. A higher generation
+    than the desired one, or the same with another digest, raises
+    an alert: the controller's database was set back (Section
+    10.9), or the report is false.
 
     Heartbeat (bidirectional):
         timestamp           int64
@@ -1497,8 +1646,9 @@ added later if measurements justify it.
         csr                 bytes (PKCS#10, DER)
 
     CertRenewalResponse (controller → agent):
-        certificate         bytes (DER)
+        certificate         bytes (DER); empty: declined for now
         ca_chain            []bytes (DER)
+        retry_after_seconds uint32 (if declined)
 
 The canonical ruleset. The ruleset is not a protobuf structure.
 It is the exact byte sequence the helper verifies and applies,
@@ -1588,6 +1738,8 @@ Rules:
       64 characters, which long FQDNs exceed.)
     - Serial numbers are 128-bit random values; the
       certificate table is keyed on them.
+    - The validity of a certificate begins 5 minutes before it
+      is issued, for hosts whose clock is slightly slow.
     - Agents verify the controller's hostname against the
       server certificate's DNS SAN. The CN is ignored.
 
@@ -1596,11 +1748,16 @@ Rules:
     1. An admin creates a bootstrap token:
        surma-cli token create --tenant research --team genomics \
            --host web01.example.com
-       → single-use, time-limited (e.g. 24h); only its hash is
-         stored.
+       → 256 random bits, written as 64 lower-case hexadecimal
+         digits; valid for 24 hours unless given otherwise, at
+         most 7 days; only its hash is stored.
        The token names its host. --host may be omitted only
        where the controller checks the source address (step 4);
-       otherwise the controller refuses to create the token.
+       otherwise the controller refuses to create the token. A
+       token without a host works only for a host that has never
+       enrolled. For a host that was enrolled before, the answer
+       shows its mode and the end of its audit period (Section
+       10.5).
 
     2. The token is provisioned to the host out of band
        (Ansible or manual placement) in
@@ -1608,15 +1765,21 @@ Rules:
 
     3. surma-host-id creates the host ID (spec §9). The agent
        reads it, generates its key pair locally, saves the key
-       in /var/lib/surma/agent-key.pem, syncs the file and the
-       directory, and only then connects to the enrollment port (TLS only; the
-       agent has no certificate yet). While it has a key but no
-       certificate, it uses that key for every attempt.
+       in /var/lib/surma/enroll-key.pem, syncs the file and the
+       directory, and only then connects to the enrollment port
+       (TLS only; the agent has no certificate yet). While it has
+       a key but no certificate, it uses that key for every
+       attempt.
 
     4. The controller validates:
-       - The token is valid, unexpired and unused.
+       - The token is known, unexpired, not revoked, and unused
+         (or used by this very key; see below).
+       - The host is not decommissioned (Section 10.4).
        - The token names this host. If it names none, the
-         source address must have been checked (below).
+         source address must have been checked (below), and, if
+         the token is unused, the host must never have enrolled
+         (hosts.agent_host_id is NULL, checked on the locked
+         row).
        - The host ID in the request is 16 bytes, not all zero,
          and has never belonged to another host.
        - The hostname exists in the inventory (Netbox, or a
@@ -1634,36 +1797,67 @@ Rules:
        used; the controller never sees the private key.
 
     6. In one database transaction, the controller stores the
-       host ID and the certificate, marks the token used, and
-       sets the host to AUDIT mode (Section 4.4). It locks the
-       token's row, so that of two simultaneous requests with
-       one token only one succeeds. Then it returns the host
-       ID, the certificate and the CA chain.
+       host ID, the certificate and its CA chain, marks the
+       token used, revokes the host's other unused tokens and
+       earlier certificates, clears its continuity value
+       (Section 10.8), sets a new installation to AUDIT mode,
+       with an alert if the host was in ENFORCE (Section 4.4),
+       resets the applied generation and digest,
+       raises the desired generation to at least the present time
+       in seconds since 1970 (ADR 0006, D21) and creates the
+       compile job for its first ruleset. It locks the host's
+       row and then the token's, as every transaction does, so
+       that simultaneous requests are handled one after the
+       other. Then it returns the host ID, the certificate and
+       the CA chain.
 
     7. The agent checks that the certificate carries its host
-       ID and its public key, stores the certificate and chain
-       in /var/lib/surma/, syncs them and the directory, and
-       connects to the stream port with mTLS.
+       ID and its public key, deletes a continuity value left
+       from before, stores key, certificate and chain together as
+       /var/lib/surma/credentials.pem, syncs the file and the
+       directory, deletes enroll-key.pem, and connects to the
+       stream port with mTLS.
 
-A token works exactly once. If a request does not reach the
-controller, the token stays unused and the agent tries again, with
-the usual backoff. If the answer is lost after step 6, the token is
-used: the host has no certificate, and every further attempt with
-that token is refused. An administrator then
+    8. At the start of the first authenticated stream, after the
+       TLS handshake, the controller records the first use of
+       the certificate (first_used_at). From then on the token
+       is closed.
 
-    1. checks the host ID that the controller has recorded for
-       the host. If it is not the one in
-       /etc/surma/identity/host-id, somebody else has used the
-       token;
-    2. creates a new token and replaces
-       /etc/surma/bootstrap-token with it.
+A token gives one certificate to one key. If a request does not
+reach the controller, or its answer is lost, the agent tries again
+with the same token and key, with the usual backoff. The controller
+then repeats its answer, byte for byte, if (ADR 0006, D1)
 
-Nothing has to be removed on the host, and nothing restarted. The
-agent keeps its host ID and key and reads the new token at its next
-attempt. The controller treats the request as a re-enrollment
-(Section 10.5) with the same host ID and the same key, and revokes
-the certificate that was lost. Whether to spare the administrator
-this is open (ADR 0005, Q4).
+    - the token is neither expired nor revoked, and was used for
+      this host;
+    - the host is not decommissioned, and the host ID is the one
+      in the certificate and the host's present one;
+    - the public key in the CSR is the certificate's;
+    - the checks of step 4 pass again;
+    - the certificate is neither revoked nor expired, and has
+      never been used.
+
+It refuses every other request with a used token. Nothing makes a
+used token unused, and no second key is ever accepted. A used token
+that arrives with another key or host ID, or more than 2 minutes after
+the certificate's first use, raises an alert: somebody else may have
+the token, or a copy of the machine. A host whose token has expired in
+the meantime needs a new one, and nothing else (Section 10.5).
+
+Every first issue, every repeat, and every refusal of a token the
+controller knows is audited. The agent is told only "try again
+later" or "refused", with a reference number (ADR 0006, D4, D5).
+Operators can list the hosts whose certificate was issued more than
+10 minutes ago and never used.
+
+Whatever placed the token, as root, removes it once the host is
+connected or /var/lib/surma/credentials.pem exists, and not earlier.
+The agent cannot: /etc/surma belongs to root.
+
+The drawback: a virtual machine copied after its key exists and
+before the first use can fetch the certificate as well. It is
+noticed when it connects (Section 10.8), or when it asks after the
+first use.
 
 Because of the checks in step 4, a leaked token alone does not let an
 attacker enroll as an arbitrary host: the identity must match the
@@ -1678,53 +1872,158 @@ token of the same tenant and team could otherwise enroll under
 another host's name and receive that host's policy, signed for the
 attacker's own host ID.
 
+Why it must always name a host that was enrolled before (ADR 0006, D2):
+an enrollment revokes the other tokens that name the host, but cannot
+revoke those that name none. A hijacked Network Agent with two of them
+could enroll with a made-up host ID and then with the real one, and
+so put its host into AUDIT without an administrator.
+
 ### 10.3 Renewal
 
     1. With 10 days of validity left, the agent generates a
        new key pair.
     2. It sends a CertRenewalRequest with the CSR on the
        existing mTLS stream.
-    3. The controller checks that the host is active and
-       issues a new certificate (new serial, new expiry).
-    4. The agent writes the certificate and key to disk and
+    3. The controller locks the host's row and checks that
+       - this stream is still the host's (hosts.stream_id), its
+         certificate is neither revoked nor expired and carries
+         the host's present host ID, and the host is not
+         decommissioned. Otherwise it closes the stream;
+       - its continuity value is confirmed (Section 10.8), and
+         the host got no other certificate in the last 10
+         minutes. Otherwise it declines: the stream stays open,
+         and the answer says when the agent may ask again.
+       It then issues a new certificate (new serial, new
+       expiry), and revokes an earlier renewed one that was
+       never used.
+    4. The agent writes key, certificate and chain to one file,
+       credentials.new.pem, syncs it and the directory, and
        reconnects with them. TLS cannot swap a client
        certificate on an open connection; a reconnect is
        cheap.
-    5. After the first successful handshake with the new
-       certificate, the controller revokes the previous one.
+    5. When the new stream has passed the continuity check, the
+       controller revokes the previous certificate.
+    6. When the first message of the controller arrives on the
+       new stream, the agent renames the file to
+       credentials.pem, which replaces the old key and
+       certificate in one step. The end of its own TLS handshake
+       does not prove that the controller has accepted the
+       certificate. Until then it keeps the old ones, and uses
+       them if the controller answers the new certificate with a
+       refusal.
+
+A host has one stream. Every action on it that changes something
+for the host, or gives it something, checks in the same transaction
+or query that it is still the host's stream (ADR 0006, D15, D16).
 
 ### 10.4 Revocation
 
     1. An admin decommissions a host:
        surma-cli host decommission <host_id>
-    2. The controller marks the host's certificates revoked
-       in agent_certificates.
-    3. The controller closes the host's active stream.
-    4. On every handshake, the controller looks up the
-       certificate serial in agent_certificates and rejects
-       revoked or unknown serials. The controller is the only
-       party that verifies agent certificates, so no CRL or
-       OCSP responder needs to be published.
+    2. The controller locks the host's row, records the time
+       (decommissioned_at), marks the host's certificates
+       revoked in agent_certificates, and revokes its unused
+       tokens.
+    3. In the same transaction it clears the host's stream_id.
+       The active stream can do nothing from then on, whichever
+       controller instance holds it, and is closed within 10
+       seconds at the latest.
+    4. When a stream opens, before it reads any message, the
+       controller looks up the certificate serial in
+       agent_certificates. It refuses unknown and revoked
+       certificates, those with an earlier host ID, and those of
+       decommissioned hosts. If the database does not answer, the
+       stream ends with "try again later".
+       This is not done in the TLS handshake, because only
+       afterwards has the client proved that it has the key. The
+       handshake checks the key, the CA, the usage and the
+       validity (ADR 0006, D3).
+       An expired certificate thus fails the handshake. It can be
+       that of the original, whose copy has renewed. If it was
+       signed by the issuing CA and is the same, byte for byte,
+       as one in agent_certificates, the controller raises one
+       alert for its host, marked as unproven. It opens no case,
+       and the connection is closed in any event. If more come
+       than are looked up (ten per second), an alert says so.
+       The controller is the only party that verifies agent
+       certificates, so no CRL or OCSP responder needs to be
+       published.
     5. The 30-day lifetime limits how long a stolen
-       certificate stays usable if the database check is ever
-       misconfigured or bypassed.
+       certificate stays usable if the lookup is ever
+       misconfigured or bypassed. The expiry is checked from the
+       certificate itself, without the database.
+
+A decommissioned host cannot enroll, and no token is created for it.
+A platform administrator can reactivate it, which is audited:
+
+    surma-cli host reactivate <host_id>
+
+This changes nothing else. The host then needs a token that names it.
 
 ### 10.5 Re-enrollment
 
 A host that is re-installed, or has lost its key, enrolls again
-with a new bootstrap token. The controller matches it to the
+with a new bootstrap token, which must name the host (Section 10.2).
+The controller matches it to the
 existing host record, replaces its host ID, revokes all of the
-host's earlier certificates, resets its applied generation, sets it
-to AUDIT mode, compiles its ruleset for the new host ID, and writes
-an audit log entry. The host keeps its inventory key (hosts.id) and
-everything that refers to it. A re-installed host creates a new
-host ID; the old one is never given to another host.
+host's earlier certificates and other tokens, ends its stream on
+whichever controller instance holds it, clears its continuity value,
+resets its applied generation and digest, raises its desired generation
+to at least the present time in seconds since 1970, creates the job that
+compiles its ruleset for the present host ID, and writes an audit log
+entry. A ruleset signed for an earlier host ID is never sent again. The
+host keeps its inventory key (hosts.id) and everything that refers to
+it. A re-installed host creates a new host ID; the old one is never
+given to another host.
 
-On an enrolled host that is not re-installed, the administrator
-first stops surma.target and removes /etc/surma/identity/host-id
-and the contents of /var/lib/surma (ADR 0005, D8). The same steps
-reset a cloned virtual machine. A host whose certificate was lost
-at enrollment needs only a new token (Section 10.2).
+The host ID also decides the mode (Section 4.4; ADR 0006, D20). With a
+new one, the host is a new installation and goes to AUDIT with a new
+audit period; if it was in ENFORCE, this raises an alert. With the one
+the controller has for it, it keeps its mode and its audit period. A re-installed host that was given its old host ID
+therefore enforces at once; put it into AUDIT before it enrolls if it
+needs a trial. The same holds if a copy had the host's place during the
+audit period: the period has run, and the original may never have had a
+trial. The controller therefore shows the mode when a token is created
+for the host and when a case is resolved. If somebody else has enrolled
+in the host's place with a new host ID, the genuine host counts as a new
+installation afterwards; find out why, and end its audit period by hand
+if it was enforcing.
+
+What to do on the host depends on the case (ADR 0006, D18):
+
+    NEW TOKEN: it never got its certificate
+        Replace /etc/surma/bootstrap-token. No restart. The
+        agent keeps its host ID and key.
+
+    NEW CERTIFICATE: its certificate is expired, revoked or
+    unknown to the controller, or its key may be in someone
+    else's hands, and it is still the same installation. For
+    example: offline for weeks, or restored from before its last
+    renewal
+        1. Place a new token.
+        2. Stop surma-agent.
+        3. Delete credentials.pem, credentials.new.pem and
+           enroll-key.pem in /var/lib/surma, as far as they
+           exist. The agent then makes a new key.
+        4. Start surma-agent.
+        The host ID, the saved ruleset and the mode stay. The
+        helper keeps running and the rules stay in force.
+
+    FULL RESET: a copy that becomes a host of its own (never the
+    original), or a host whose host ID cannot be restored
+        1. Stop surma.target.
+        2. Delete /etc/surma/identity/host-id and the contents
+           of /var/lib/surma.
+        3. Place a new token.
+        4. Reboot, or delete table inet surma and start
+           surma.target. The old table's marker would otherwise
+           make the helper refuse a lower generation.
+        The host has none of Surma's rules until it has
+        enrolled, and then starts in AUDIT. Do this for a copy
+        while it has no network.
+
+An agent with credentials never enrolls, even if they have expired, so
+placing a token is not enough in the second case.
 
 ### 10.6 Ruleset Signing Key
 
@@ -1756,6 +2055,135 @@ at enrollment needs only a new token (Section 10.2).
 
     Vault PKI:  HashiCorp Vault PKI secrets engine. If Vault
                 is already deployed in the environment.
+
+### 10.8 Detecting Copies of a Host
+
+A copy of an enrolled virtual machine has its key, certificate and
+host ID. ADR 0006, D7 to D14, defines how the controller notices it.
+In short:
+
+    - On every stream the controller gives the host a new
+      continuity value: a counter and 32 random bytes. The host
+      saves it and shows it on its next stream. The controller
+      keeps only a hash of the current value, and of the new one
+      until the host has confirmed that it is saved.
+    - A machine and its copy have the same value at first. The
+      first to connect gets a new one. The other shows the old
+      one, and is refused.
+    - A single host is never refused because of a crash or a lost
+      message: until it confirms the new value, both are
+      accepted. A disk or a database that loses what it reported
+      as saved is the exception.
+    - A refused machine keeps its rules, and restores them at
+      boot. It gets no updates, urgent ones included, and no
+      renewal. It cannot disturb the stream of the other one.
+    - A machine that comes with a revoked or unknown certificate
+      of the host is refused and recorded in the same way. This
+      is how a copy that has renewed is noticed. If the
+      certificate has expired, there is only an alert (Section
+      10.4).
+    - There is one open case per host. While it is open, the
+      controller shows the host's protection as unknown. A case
+      with evidence of two machines has an alert of its own; all
+      others share one.
+    - A platform administrator decides first which machine is the
+      original, and then: accepts what the refused machine showed
+      (it was restored, or it is the original), closes the case
+      as a copy, or gives the genuine machine a new certificate
+      (Section 10.5). Accepting takes effect at once and
+      disconnects the other machine, but does not lock it out: if
+      it has kept the accepted value, it can take the place
+      again. Accept only if the other machine is known to be off;
+      otherwise the genuine one needs a new certificate. The
+      protection is shown as unknown until the accepted machine
+      has reported. The case shows the host's mode: the other
+      machine may have used up the audit period, so the host may
+      have to be put into AUDIT first (Section 10.5).
+    - Closing a case as a copy settles its revoked certificates:
+      they open no more cases. The original may have the same
+      one, so a settled certificate that is refused more than an
+      hour later raises an alert, and settling can be undone.
+    - Many cases after one event can be accepted together, given
+      the time when it was over. The controller leaves out those
+      with evidence of two machines, and those for which any
+      machine was accepted or heard since that time.
+    - A host whose saved value is lost is refused as well, until
+      it is accepted. A host that cannot save a new value, for
+      example with a full disk, is served but gets no new
+      certificate, with an alert.
+
+What it does not do:
+
+    - It does not prevent a copy. It notices one once both have
+      connected.
+    - It cannot tell which machine is the original. If the copy
+      connects first, the copy is served and the original is
+      refused, until an administrator acts.
+    - It does not notice a copy that never connects, one whose
+      original never comes back, or someone who controls the
+      hypervisor and keeps copying the value.
+
+### 10.9 Restoring the Controller's Database
+
+A restored database is older than the hosts. The policy lacks the
+latest changes, emergency blocks among them. Used tokens are unused
+again, revoked certificates are valid, newer ones are unknown,
+generations are too low, and hosts show newer continuity values than
+the controller expects. The procedure is in ADR 0006, D17:
+
+    1. Stop every controller instance, and only then restore the
+       database. Start one instance in maintenance mode, and the
+       others after it: the agent ports stay closed, and nothing
+       is compiled or deployed, on hosts or network devices.
+       Starting the mode (not an ordinary restart, or an instance
+       that finds it in the database) deletes the
+       confirmation of step 4 and the record of step 5 that the
+       backup may hold from an earlier restore.
+    2. Revoke every token.
+    3. Apply again, from the controller's own log, what happened
+       to hosts, certificates, continuity values and generations
+       since the backup. By hand, a host whose certificate has
+       changed since is decommissioned and reactivated, which
+       revokes its certificates, and gets a new one in step 8.
+    4. Make the policy changes since the backup again, or review
+       the whole policy. A platform administrator confirms that
+       the policy is the intended one. The controller does not go
+       on without this.
+    5. Raise every host's generation to the highest of its own,
+       the highest in the log, and the present time in seconds
+       since 1970. This creates a compile job for every host.
+    6. End maintenance mode, which lets the jobs run and opens
+       the ports, and wait 15 minutes.
+    7. Accept the hosts that show a newer value, together, with
+       the time of step 6 (Section 10.8). Decide those that are
+       left out one by one.
+    8. Give a new certificate (Section 10.5) to the hosts whose
+       certificate is unknown.
+
+An instance left running between the restore and the start of the
+maintenance mode works with the old data: it accepts old tokens and
+revoked certificates, issues certificates, and compiles, signs and sends
+the old policy. If this has happened, stop every instance, restore the
+same backup again and begin with step 1. While the mode is on, every
+instance finds it in the database at each action and within 10 seconds
+at the latest (Section 7.7).
+
+The commands that read the log back in (step 3) and accept many hosts
+at once (step 7) are built after Milestone 1a, but are required before a
+large rollout (Section 23.1). Until then these steps are done by hand,
+host by host.
+
+The hosts keep enforcing their rules throughout. The controller SHALL
+write its own log outside the database, without secrets: every change
+to policy, objects, modes and audit periods with its content; every
+certificate with its first use and revocation; every enrollment,
+decommissioning, reactivation and revoked token; the generation and
+digest of every host ruleset; and the hash of every confirmed or
+accepted continuity value.
+
+A failover to a replica that has lost commits is a small restore. An
+automatic failover SHALL be made only to a synchronous replica (Open
+Question 15); after any other, the procedure applies.
 
 
 ## 11. Policy Compiler
@@ -3016,6 +3444,36 @@ invisible. The agent:
 All migration-related enforcement changes happen at the network
 layer, managed by the controller using topology data.
 
+### 18.5 Snapshots, Restores, Copies and Templates
+
+Surma notices when an enrolled VM has been set back or copied
+(Section 10.8). What an administrator sees (ADR 0006, D14):
+
+    Live migration, suspend and resume
+        Nothing.
+    Rollback or restore; the VM has not connected since the
+    snapshot was taken
+        Nothing.
+    Rollback or restore; the VM has connected since
+        The VM is refused until it is accepted at the
+        controller. Nothing to do on the VM.
+    Rollback or restore to before its last certificate renewal
+        The VM is refused and needs a new certificate
+        (Section 10.5). If that old certificate has expired, the
+        VM cannot connect, and there is an alert.
+    A copy of an enrolled VM beside the original
+        The first to connect is served, and the other refused.
+        That may be the original.
+
+    - A copy that should be a host of its own needs a full reset
+      (Section 10.5) before it is on the network.
+    - Templates and images SHALL hold no bootstrap token, no
+      /etc/surma/identity/host-id and nothing in /var/lib/surma.
+      Make them from a VM that has never been enrolled, or after
+      a full reset.
+    - Whoever administers the hypervisor can read a VM's key and
+      can hide a copy. Surma does not protect a VM against them.
+
 
 ## 19. Netbox Integration
 
@@ -3058,7 +3516,10 @@ topology service (Section 17).
 ### 19.4 Data Pushed to Netbox
 
     Custom field: surma_policy_status
-        Values: compliant | drifted | unreachable | unmanaged
+        Values: compliant | drifted | unreachable | unmanaged |
+                unknown (the host has an open continuity case, or
+                was accepted and has not reported since,
+                Section 10.8)
 
     Custom field: surma_last_sync
         Value: ISO 8601 timestamp
@@ -3126,14 +3587,69 @@ firewall-administrator access.
                              'version_mismatch')
         helper_state_since TIMESTAMP
         policy_status   ENUM('compliant','drifted','pending',
-                             'error')
+                             'error','unknown')
+                        ('unknown' while the host has an open
+                         continuity case, and after an acceptance
+                         until the first AgentStatus on a stream
+                         opened afterwards, Section 10.8)
         last_seen       TIMESTAMP
         cert_serial     VARCHAR
         cert_expires    TIMESTAMP
+        enrolled_at     TIMESTAMP       (last enrollment)
+        decommissioned_at TIMESTAMP     (NULL: active; cleared
+                                         only by reactivation)
+        stream_id       UUID
+                        (the host's one stream; NULL if none.
+                         Checked by every action on a stream,
+                         Section 10.3)
+        stream_instance VARCHAR
+        stream_opened_at TIMESTAMP
+                        (when a stream last passed the
+                         continuity check; kept when it ends)
+        stream_seen_at  TIMESTAMP       (its last message)
+        continuity_issued BIGINT NOT NULL DEFAULT 0
+                        (highest counter issued, Section 10.8.
+                         The next is one higher; never taken
+                         from what a host shows)
+        continuity_current_hash    BYTEA
+                        (SHA-256 of the value, never the value.
+                         NULL means "no value", which is what the
+                         host must then show: after an
+                         enrollment, or if accepted)
+        continuity_pending_counter BIGINT
+        continuity_pending_hash    BYTEA
+        continuity_confirmed_at TIMESTAMP
+        continuity_unsaved_since TIMESTAMP
+                        (the host reports that it cannot save)
+        continuity_unfinished INTEGER NOT NULL DEFAULT 0
+                        (streams in a row without a show or a
+                         result; an alert at 3)
+        continuity_overtaken INTEGER NOT NULL DEFAULT 0
+        continuity_overtaken_since TIMESTAMP
+                        (overtaken shows of another value within
+                         an hour)
+                        (An enrollment clears all continuity
+                         columns except continuity_issued)
         desired_generation BIGINT
+                        (an enrollment raises it to at least the
+                         present time in seconds since 1970)
         applied_generation BIGINT
+        applied_digest  BYTEA
+                        (both as last reported in AgentStatus;
+                         NULL after an enrollment and after an
+                         acceptance, Section 10.8)
         enforcement_mode ENUM('enforce','audit')
+        audit_since     TIMESTAMP
+                        (when the host was last put into AUDIT, by
+                         an enrollment or by hand)
         audit_until     TIMESTAMP
+                        (it and the mode change at an enrollment
+                         only if the host ID is a new one: AUDIT,
+                         and NULL. Also NULL when a host is put
+                         into AUDIT by hand. Set when the host
+                         first reports as active an AUDIT ruleset
+                         compiled after both enrolled_at and
+                         audit_since, Section 4.4)
         agent_features  BIGINT
         created_at      TIMESTAMP
         updated_at      TIMESTAMP
@@ -3262,12 +3778,21 @@ firewall-administrator access.
         filter_type     ENUM('host_ruleset','port_acl',
                              'interface_filter')
         generation      BIGINT
+        agent_host_id   UUID            (hosts only: the host ID
+                                         the ruleset is signed
+                                         for. Sent only while it
+                                         is the present one)
         ruleset_content BYTEA NOT NULL
                         (canonical ruleset for hosts,
                          configuration text for devices)
         signature       BYTEA           (hosts only)
         signing_key_id  SMALLINT        (hosts only)
         ruleset_hash    VARCHAR(64) NOT NULL
+                        (hexadecimal. For hosts, the ruleset
+                         digest of spec §19, which the signature
+                         covers and with which
+                         active_ruleset_digest is compared; for
+                         devices, SHA-256 of the content)
         compiled_at     TIMESTAMP
         applied_at      TIMESTAMP
         applied_hash    VARCHAR(64)
@@ -3341,36 +3866,147 @@ firewall-administrator access.
 
     bootstrap_tokens
         id              UUID PRIMARY KEY
-        token_hash      VARCHAR(64) NOT NULL
+        token_hash      VARCHAR(64) NOT NULL UNIQUE
+                        (SHA-256 of the token's 32 bytes)
         tenant_id       UUID REFERENCES tenants(id)
         team_id         UUID REFERENCES teams(id)
         host_id         UUID REFERENCES hosts(id)
                         (the host the token is for. NULL only
                          where the controller checks the
                          connection's source address; checked
-                         again when the token is used,
-                         Section 10.2)
+                         again when the token is used, which then
+                         works only for a host whose agent_host_id
+                         is NULL, Section 10.2)
         created_by      VARCHAR NOT NULL
         created_at      TIMESTAMP NOT NULL
         expires_at      TIMESTAMP NOT NULL
+                        (24 hours after created_at by default,
+                         at most 7 days; enforced by a CHECK)
         used_at         TIMESTAMP
         used_by_host    UUID REFERENCES hosts(id)
+        certificate_id  UUID REFERENCES agent_certificates(id)
+                        (the certificate issued for it, repeated
+                         until its first use, Section 10.2)
         revoked         BOOLEAN DEFAULT FALSE
 
     agent_certificates
         id              UUID PRIMARY KEY
         host_id         UUID REFERENCES hosts(id)
+                        (NULL only for a certificate of our CA
+                         found after a restore whose host ID no
+                         host has, Section 10.9)
         agent_host_id   UUID NOT NULL
                         (the host ID in this certificate. An
                          agent_host_id that appears here for one
                          host is refused for every other, so
                          rows are kept after revocation)
         serial_number   VARCHAR NOT NULL UNIQUE
+        certificate     BYTEA NOT NULL          (DER)
+        ca_chain        BYTEA[] NOT NULL
+                        (DER, exactly as sent with it; empty for
+                         an unknown certificate, below)
+        public_key_hash BYTEA NOT NULL
+                        (SHA-256 of the SubjectPublicKeyInfo)
         issued_at       TIMESTAMP NOT NULL
         expires_at      TIMESTAMP NOT NULL
+        first_used_at   TIMESTAMP
+                        (start of the first authenticated stream
+                         with it, not the TLS handshake)
         revoked_at      TIMESTAMP
         revoke_reason   VARCHAR
+                        ('unknown': of our CA but not in the
+                         database; added when it was shown)
+        settled_at      TIMESTAMP
+                        (an administrator closed a case about it
+                         as a copy: refusals open no case, but
+                         raise an alert from one hour after that
+                         on. Cleared by an audited undo. Never
+                         set by an enrollment)
+        refusals        BIGINT NOT NULL DEFAULT 0
+        last_refused_at TIMESTAMP
+        last_refused_ip INET
         is_active       BOOLEAN DEFAULT TRUE
+
+    continuity_cases    (Section 10.8; at most one open per host,
+                         by a unique index on host_id where
+                         resolved_at is NULL. There is evidence
+                         of two machines if entries show more than
+                         one different value, or if the host's
+                         stream_opened_at or stream_seen_at is
+                         later than opened_at)
+        id              UUID PRIMARY KEY
+        host_id         UUID NOT NULL REFERENCES hosts(id)
+        opened_at       TIMESTAMP NOT NULL
+        last_seen_at    TIMESTAMP NOT NULL
+        refusals        BIGINT NOT NULL
+        other_values    BIGINT NOT NULL DEFAULT 0
+                        (refusals of values beyond the entries)
+        resolved_at     TIMESTAMP
+        resolution      ENUM('accepted','copy','re_enrolled',
+                             'decommissioned')
+        resolved_by     VARCHAR
+
+    continuity_case_entries
+                        (what refused machines showed; at most 8
+                         per case)
+        id              UUID PRIMARY KEY
+        case_id         UUID NOT NULL
+                        REFERENCES continuity_cases(id)
+        kind            ENUM('behind','ahead','missing',
+                             'certificate')
+        counter         BIGINT
+        value_hash      BYTEA
+        certificate_serial VARCHAR NOT NULL
+        source_ips      INET[]          (at most 8)
+        first_seen_at   TIMESTAMP NOT NULL
+        last_seen_at    TIMESTAMP NOT NULL
+        refusals        BIGINT NOT NULL
+
+    alerts              (at most one open per kind, host and
+                         token)
+        id              UUID PRIMARY KEY
+        kind            ENUM('token_misuse','two_machines',
+                             'refused_hosts','unknown_hosts',
+                             'continuity_unsaved',
+                             'continuity_unfinished',
+                             'expired_certificate',
+                             'expired_unchecked',
+                             'settled_certificate',
+                             'enforce_to_audit',
+                             'ruleset_mismatch',
+                             'needs_attention')
+                        ('expired_certificate' is unproven,
+                         Section 10.4; 'expired_unchecked' (more of
+                         these than are looked up) is one for the
+                         controller; 'enforce_to_audit' is raised
+                         by an enrollment, Section 4.4;
+                         'refused_hosts' and
+                         'unknown_hosts' stand for all hosts
+                         together;
+                         'needs_attention' is that of
+                         docs/controller-recovery-design.md)
+        host_id         UUID REFERENCES hosts(id)
+        token_id        UUID REFERENCES bootstrap_tokens(id)
+        opened_at       TIMESTAMP NOT NULL
+        last_seen_at    TIMESTAMP NOT NULL
+        occurrences     BIGINT NOT NULL
+        details         JSONB           (bounded; no secrets)
+        closed_at       TIMESTAMP
+        closed_by       VARCHAR
+                        ('two_machines' and 'refused_hosts' close
+                         with their cases; all others are closed
+                         by an operator)
+
+    controller_state    (one row)
+        maintenance_since TIMESTAMP     (Section 10.9)
+        maintenance_by  VARCHAR
+        policy_confirmed_at TIMESTAMP
+        policy_confirmed_by VARCHAR
+        generations_raised_at TIMESTAMP
+                        (every operator start in maintenance mode
+                         sets maintenance_since to the present
+                         time and the last three to NULL, in one
+                         transaction, before anything else)
 
     ruleset_signing_keys
         key_id          SMALLINT PRIMARY KEY
@@ -3417,7 +4053,9 @@ firewall-administrator access.
         Authorization:  Host found by the certificate's serial
                         number (Section 10.4); the host ID in
                         its SAN must be the one recorded for
-                        that certificate and for the host
+                        that certificate and for the host.
+                        Each stream must then pass the
+                        continuity check (Section 10.8)
 
     Roles:
         platform_admin  Full access to all layers, objects,
@@ -3434,7 +4072,9 @@ firewall-administrator access.
     Milestone 1a:
         The same REST API with a subset of endpoints (hosts,
         tokens, platform policy and objects, compile and
-        deploy, audit log), authenticated with static admin
+        deploy, continuity cases without accepting many at once,
+        alerts, maintenance mode without reading the log back in,
+        audit log), authenticated with static admin
         tokens stored hashed in the database. surma-cli uses
         only this API and never connects to the database.
         OIDC and RBAC replace admin tokens in Milestone 1b.
@@ -3448,6 +4088,17 @@ firewall-administrator access.
         GET     /api/v1/hosts/{id}/enforcement-chain
         GET     /api/v1/hosts/{id}/status
         POST    /api/v1/hosts/{id}/sync
+        POST    /api/v1/hosts/{id}/decommission
+        POST    /api/v1/hosts/{id}/reactivate
+                (both platform_admin; Section 10.4)
+        POST    /api/v1/hosts/{id}/continuity/accept
+                (platform_admin; the SHA-256 of the value, or
+                 "missing". A confirmation is needed if there is
+                 evidence of two machines or the value is in no
+                 entry of the case; Section 10.8)
+        POST    /api/v1/hosts/{id}/continuity/unsettle
+                (platform_admin; the serial number of a settled
+                 certificate, which then opens cases again)
 
     Host Groups:
         GET     /api/v1/host-groups
@@ -3504,8 +4155,46 @@ firewall-administrator access.
 
     Bootstrap Tokens:
         POST    /api/v1/tokens
+                (without a host only where source addresses are
+                 checked, and then only for hosts that have never
+                 enrolled. For a host that was enrolled before,
+                 the answer has its mode and audit_until)
         GET     /api/v1/tokens
         DELETE  /api/v1/tokens/{id}
+
+    Continuity Cases (Section 10.8; changes by platform_admin
+    only):
+        GET     /api/v1/continuity-cases
+        GET     /api/v1/continuity-cases/{id}
+                (with the host's mode and audit_until, as in the
+                 answer to accepting)
+        POST    /api/v1/continuity-cases/{id}/close
+                (closed as a copy. A confirmation is needed if
+                 this settles a certificate)
+        POST    /api/v1/continuity-cases/accept
+                (after Milestone 1a, Section 23.1.
+                 Many: a list of case IDs, and the time since
+                 which no machine may have been accepted or heard
+                 for the host, required. The controller checks
+                 each case itself and returns those it left out,
+                 with the reason)
+        GET     /api/v1/continuity-cases/unknown-certificates
+                (certificates whose host ID no host has)
+
+    Alerts:
+        GET     /api/v1/alerts
+        POST    /api/v1/alerts/{id}/close
+
+    Maintenance mode (platform_admin; Section 10.9):
+        GET     /api/v1/maintenance
+        POST    /api/v1/maintenance/confirm-policy
+        POST    /api/v1/maintenance/raise-generations
+                (refused unless policy_confirmed_at is set. An
+                 optional lower limit: the highest generation in
+                 the controller's log)
+        POST    /api/v1/maintenance/end
+                (refused unless policy_confirmed_at and
+                 generations_raised_at are both set)
 
     Audit:
         GET     /api/v1/audit-log
@@ -3547,8 +4236,9 @@ firewall-administrator access.
       are fixed in the helper; the controller cannot remove
       them.
     - Private keys are generated on the host and never leave
-      it. Bootstrap tokens are single-use, time-limited and, by
-      Section 10.2, bound to a host.
+      it, except in a copy of the whole machine (Section 10.8).
+      Bootstrap tokens give one certificate to one key, are
+      time-limited and, by Section 10.2, bound to a host.
     - Binaries are distributed as signed packages, installed
       root-owned and not writable by either service's user.
 
@@ -3559,8 +4249,12 @@ firewall-administrator access.
     - mTLS for the agent stream; enrollment on a separate
       listener. Host identity is taken from the client
       certificate only.
+    - Tokens, private keys and continuity values are never
+      logged. The database holds only hashes of tokens and
+      continuity values.
     - All policy changes logged in audit_log with actor,
-      timestamp, and full change details.
+      timestamp, and full change details, and in the
+      controller's own log outside the database (Section 10.9).
     - Policy compilation happens server-side. Agents receive
       only validated, signed rulesets.
     - Changes to Layer 0 policies and platform objects require
@@ -3673,15 +4367,22 @@ service separate from the controller (Open Question 14).
                                   switch enforcement, not
                                   guess.
 
-    Rogue agent enrollment        Single-use, time-limited
-                                  tokens; identity, tenant and
+    Rogue agent enrollment        Time-limited tokens, each for
+                                  one key; identity, tenant and
                                   team matched against the
                                   inventory; source address
                                   checked, or a token that
-                                  names its host.
+                                  names its host, as it always
+                                  must for a host enrolled
+                                  before.
 
     Agent cert compromise         30-day lifetime. Revocation
-                                  checked on every handshake.
+                                  checked on every stream.
+
+    Copy of an enrolled VM        Noticed once both machines have
+                                  connected; one is refused and
+                                  an alert is raised. Not
+                                  prevented (Section 10.8).
 
     Lockout at enrollment         New hosts start in audit
                                   mode (Section 4.4).
@@ -3707,6 +4408,11 @@ service separate from the controller (Open Question 14).
               allocation
             * Agent stream; fan-out with LISTEN/NOTIFY as
               wake-up plus reconciler
+            * Detection of copied hosts: the continuity check,
+              cases and alerts (Section 10.8; ADR 0006, U4)
+            * The controller's own log outside the database, and
+              the maintenance mode for a restored database
+              (Section 10.9; ADR 0006, U8)
             * Minimal REST API with static admin tokens
         - Policy model with the Platform layer and the fixed
           default deny; dual-stack; AUDIT and ENFORCE modes
@@ -3714,7 +4420,8 @@ service separate from the controller (Open Question 14).
             * Network Agent and Firewall Helper as two services
               with separate users (ADR 0005), with seccomp
               enforcing and Landlock enabled; surma-host-id
-            * Enrollment, stream, reconnection, renewal
+            * Enrollment, stream with the continuity check,
+              reconnection, renewal
             * Typed IPC, signature verification, atomic
               netlink apply (spec §25, ADR 0002)
             * Saved ruleset and restore at boot; the helper's
@@ -3724,13 +4431,21 @@ service separate from the controller (Open Question 14).
               counts
             * Self-preservation rules
         - surma-cli: tokens, hosts (pre-registered until
-          Netbox sync exists), platform policy; uses the API
+          Netbox sync exists), platform policy, continuity
+          cases (one at a time), alerts, maintenance mode; uses
+          the API
         - Packaging: systemd units, sysusers.d, tmpfiles.d,
           modules-load.d, CA and ruleset public keys
         - Test harness: namespace-based nftables tests, golden
           rulesets, fuzzing, boot tests in virtual machines
           (spec §44)
         - Audit logging
+
+    Later, but required before a large rollout (the user's
+    decision, ADR 0006, U8; no number of hosts was decided):
+        - A command that reads the controller's log back in after
+          a database restore
+        - Accepting many hosts at once (Section 10.8)
 
     Value:
         Every enrolled host gets a centrally managed, audited,
@@ -3874,7 +4589,8 @@ extra group.
       ca.pem                   root:surma-agent     0640
         Pinned controller root CA
       bootstrap-token          root:surma-agent     0640
-        Single-use token
+        Enrollment token; removed by root once the host has
+        enrolled (Section 10.2)
       ruleset-keys/            root:surma-helper    0750
         <id>.pub               root:surma-helper    0640
         Ruleset signature public keys
@@ -3885,9 +4601,16 @@ extra group.
                                surma-agent
       Each file                surma-agent:         0600
                                surma-agent
-        agent-key.pem    Private key (generated locally)
-        agent.pem        Client certificate
-        ca-chain.pem     Chain returned at enrollment
+        enroll-key.pem   Private key (generated locally), until
+                         the host has a certificate
+        credentials.pem  Private key, client certificate and CA
+                         chain, in one file
+        credentials.new.pem
+                         The same after a renewal, until the
+                         controller has accepted it (Section 10.3)
+        continuity       Continuity value of the last stream
+                         (Section 10.8)
+        Each of these is written as <name>.tmp first.
         ruleset.bin      Last committed canonical ruleset and its
                          signature (restored at boot)
         ruleset.bin.new  The same for a ruleset whose commit is
@@ -4250,12 +4973,19 @@ but are anticipated as possible future work.
         owned by one instance (Section 7.7). Adding a
         controller address requires updating every host's
         surma.conf, because of the self-preservation rules.
+        An automatic database failover must not lose committed
+        transactions, so it needs a synchronous replica.
+        Otherwise revocations and policy changes would be undone
+        and generations used twice (Section 10.9; ADR 0006, D17).
 
     16. Hosts offline for longer than the certificate
         lifetime. Proposed: "grace re-enrollment", where the
         expired certificate of a known, non-revoked host plus
         a fresh bootstrap token re-enrolls it without manual
-        inventory work.
+        inventory work. Partly answered: such a host needs a new
+        token and its credentials deleted, and no inventory work
+        (Section 10.5, New certificate). Still open: whether it
+        could do so without the step on the host.
 
     17. Interface-scoped matches (iif/oif) for multi-homed
         hosts. Feature bits and record space are reserved

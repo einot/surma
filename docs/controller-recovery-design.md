@@ -18,6 +18,11 @@
   are independent (ADR 0005, U5), except "Sends without an outcome", which
   adds a cause for the alert. The user's decisions D1 and D3 are unchanged:
   outcomes are attributed without any new proto field.
+- Amended again 2026-12-23 for ADR 0006 (enrollment retry and copy
+  detection, proposed): a new stream replaces the old one only after the
+  continuity check (Streams); hosts with an open continuity case (new
+  section "A refused host"); a restored controller database (Recovery from
+  the alert); Controller state, the tests, and a note at assumption 66.
 
 ## Why this is a separate document
 
@@ -160,7 +165,19 @@ Added 2026-12-23. A ruleset that makes the helper fail never has an outcome. Wit
 
 ### Streams
 
-Streams. A host has at most one stream. When a host opens a new stream, the controller closes the host's existing one, and any snapshot outstanding on the old stream is unattributed. The host's identity is that of its client certificate (ARCHITECTURE.md §9), so this includes the reconnection after a certificate renewal. "The same stream" and "the next connection" above refer to this single stream.
+Streams. A host has at most one stream. When a host opens a new stream **and it passes the continuity check** (ADR 0006, D9), the controller closes the host's existing one, and any snapshot outstanding on the old stream is unattributed. A new stream that does not pass changes nothing for the existing one; otherwise anyone with an old copy of the machine could keep the host disconnected (changed 2026-12-23; before, every new stream closed the old one). The controller sends no `PolicySnapshot` before the check has ended with a `ContinuityResult`. The host's stream is recorded in the database (`hosts.stream_id`), and the query that reads a snapshot for sending also checks it, so an older stream on another controller instance can send nothing more. The same query reads only a ruleset that was signed for the host's present host ID; after a re-installation, the one of the earlier installation is never sent (ADR 0006, D16). The host's identity is that of its client certificate (ARCHITECTURE.md §9), so this includes the reconnection after a certificate renewal. "The same stream" and "the next connection" above refer to this single stream.
+
+### A refused host
+
+Added 2026-12-23 (ADR 0006, D12). The controller refuses a machine that cannot show the right continuity value, or that comes with a revoked or unknown certificate of the host, and opens a case for the host. (A machine with an expired certificate cannot connect; that raises an alert, D3.) Two machines may then stand behind one host: the refused one, and the one that holds the stream.
+
+* The procedure in this note goes on with the machine that holds the stream, as usual. If there is no stream, nothing is sent.
+* The case is not a cause of the "needs attention" alert, and neither closes the other.
+* While the case is open, the controller SHALL show the host's protection as unknown, whatever its stream reports, and since when the refused machine has had no updates.
+* If the administrator accepts the refused machine, the controller forgets the applied generation and digest that the other one reported, and shows the protection as unknown until the first `AgentStatus` on a stream opened afterwards. The accepted machine connects as any host does. It may report a lower `active_generation` than the controller has seen before, and is sent the desired ruleset by the usual rule.
+* A stream that ends because another machine took the host's place counts under "Sends without an outcome" like any other.
+
+`AgentStatus.active_ruleset_digest` (added with ADR 0006, D16) is not used to attribute an outcome, so the user's decision D3 stands. It decides only whether a host is shown as compliant, and raises an alert of its own if the generation is above the desired one, or equal with another digest. In the second case nothing would be sent by the rules of this note; the generation has to be raised first (Recovery from the alert).
 
 ### Recompile
 
@@ -175,14 +192,14 @@ A recompile is not a new rollback point: the controller records it against the s
 Recovery from the alert. The operator finds the cause from the host's reported `table_state` and drift and from the controller's own generation history, and then:
 
 * if another tool wrote the marker, with a generation the controller's ruleset does not exceed or a digest that does not match: stop `surma.target` on the host, delete `table inet surma`, and start the target again (§4 Stopping; §42 Changes by other tools). The table is then absent, so the saved ruleset is restored under case a, or the controller's next resend passes case a;
-* if the controller's generations went backwards, for example after it was restored from an older backup: advance the controller's generation counter above the highest generation it has ever issued and any host has reported, so that the next ruleset passes case c. Re-enrolling the host does not help. Re-enrolment resets the generation the controller records for the host, but the marker in the kernel is unchanged;
+* if the controller's generations went backwards, for example after it was restored from an older backup: advance the controller's generation counter above the highest generation it has ever issued and any host has reported, so that the next ruleset passes case c. Re-enrolling the host is not the remedy, although an enrollment also raises the desired generation to at least the present time in seconds since 1970 (ADR 0006, D21): it needs a token and work on the host. It resets the applied generation that the controller records, never the desired one, and the marker in the kernel is unchanged. After a restore of the whole database, do this for every host before the agent ports are opened. The highest value may no longer be known, so the new one is the highest of the host's own, the highest in the controller's log, and the present time in seconds since 1970, which cannot repeat at a second restore. It is one step of the procedure in ADR 0006, D17, which SHALL be followed as a whole: the restored policy is old too, and must be brought up to date and confirmed before anything is compiled (added 2026-12-23);
 * if the ruleset was sent without an outcome (added 2026-12-23): look in the host's journal for the reason why the helper or the connection ended, and correct the policy or the software. Changing the policy gives a greater generation, which is sent at once.
 
 The operator then closes the alert. Closing it does not reset the recompile window, so it cannot give an attacker another recompile within the window.
 
 ### Controller state
 
-Controller state. The controller persists these records, so that they survive its restart: the per-host recompile record (the time and generation of the last recompile, and which snapshot is a recompile), the open alert with its counter and causes, the outstanding snapshot (its generation and send time), and the count of its sends without an outcome. A controller restart therefore re-arms no recompile and loses no alert. A snapshot that was outstanding when the controller restarted is unattributed, because its stream has ended, and it stays marked as a recompile if it was one.
+Controller state. The controller persists these records, so that they survive its restart: the per-host recompile record (the time and generation of the last recompile, and which snapshot is a recompile), the open alert with its counter and causes, the outstanding snapshot (its generation and send time), and the count of its sends without an outcome. A controller restart therefore re-arms no recompile and loses no alert. A snapshot that was outstanding when the controller restarted is unattributed, because its stream has ended, and it stays marked as a recompile if it was one. The continuity values and cases are persisted too (ARCHITECTURE.md §20.1), by the stricter rules of ADR 0006, D9: each change is committed synchronously before the controller acts on it.
 
 ### Moved clauses from other spec sections
 
@@ -268,8 +285,20 @@ outcome codes: the agent's own header check refuses a ruleset, the
     status → ruleset.<rejection code>, ruleset.apply_failed or
     ruleset.ipc_error respectively, and the ruleset is no longer
     outstanding
-second stream from the same host → the controller closes the first; a
-    ruleset outstanding on it is unattributed
+second stream from the same host, continuity check passed → the controller
+    closes the first; a ruleset outstanding on it is unattributed
+second stream that does not pass the check (added 2026-12-23) → refused; the
+    first stays open, and a ruleset outstanding on it keeps its outcome;
+    protection shown as unknown while the case is open
+stream replaced on another controller instance → the old one sends no
+    ruleset from then on, also before it has been closed
+no ruleset before the ContinuityResult
+ruleset signed for an earlier host ID of the host → never sent
+host enrolled in a new row while its kernel holds a higher generation than a
+    new row would begin with → first ruleset accepted (ADR 0006, D21)
+refused machine accepted → protection unknown until its first AgentStatus
+desired generation reported with another digest, or a higher generation → not
+    compliant, alert
 helper missing (added 2026-12-23): helper_state not CONNECTED, or unset →
     no ruleset sent, protection shown as unknown; helper lost after a send →
     the agent closes the stream and opens a new one; unattributed, no
@@ -455,6 +484,10 @@ only restates D1 or D3.
       stream. Holding the certificate already allows impersonating the
       host until revocation (ARCHITECTURE.md §10.4), so this adds nothing
       worse.
+    - *Note of 2026-12-23:* the new stream must now pass the continuity check
+      first (ADR 0006). A stolen certificate alone, or with an old continuity
+      value, no longer displaces the host's stream. With the current value it
+      still does, and the host's next connection then raises an alert.
 67. **Recovery steps, window anchoring and persistence** (finding G4).
     - **Recovery for a foreign marker:** stop the unit, delete
       `table inet surma` and start the unit; case a then admits the saved

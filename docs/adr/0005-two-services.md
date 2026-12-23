@@ -1,14 +1,15 @@
 # ADR 0005: Two services: separate users, a systemd socket, independent life cycles
 
 - Status: Proposed, with the user's decisions made ("User decisions").
-  One question is open: Q4 (what a host does whose certificate was lost on
-  the way at enrollment). Until it is decided, a token works exactly once
-  (D8). Q1, Q2, Q3 and Q5 were answered on 2026-12-23 and are now U9 to U12.
+  No question is open here. Q1, Q2, Q3 and Q5 were answered on 2026-12-23
+  and are now U9 to U12. Q4 (a certificate lost at enrollment) and O3
+  (clones) are answered by ADR 0006.
 - Date: 2026-12-23
 - Amended the same day after three reviews and a flood test: D2-D11, the
   interfaces, the test plan and the virtual machine results. Amended again
-  for U9 to U12: the time the network waits is configurable (D6), and a
-  token works exactly once (D8).
+  for U9 to U12: the time the network waits is configurable (D6). Amended
+  for ADR 0006: the retry at enrollment and what follows from it (D2, D8,
+  Q4, A19, O1, O3), and when the failsafe is left (D5).
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -84,7 +85,7 @@ m surma-helper surma
 | `/etc/surma/ca.pem` | root:surma-agent | 0640 | Agent |
 | `/etc/surma/bootstrap-token` | root:surma-agent | 0640 | Agent |
 | `/var/lib/surma/` | surma-agent:surma-agent | 0700 | Agent |
-| `agent-key.pem`, `agent.pem`, `ca-chain.pem`, `ruleset.bin`, `ruleset.bin.new`, `ruleset.bin.tmp` in it | surma-agent:surma-agent | 0600 | Agent |
+| `enroll-key.pem`, `credentials.pem`, `credentials.new.pem`, `continuity` (ADR 0006, D8 and D15), `ruleset.bin`, `ruleset.bin.new`, and the `.tmp` file of each, in it | surma-agent:surma-agent | 0600 | Agent |
 | `/run/surma/` | root:root | 0755 | everyone |
 | `/run/surma/helper.sock` | surma-agent:surma-agent | 0600 | only the Agent may connect |
 | `/usr/lib/surma/` and the programs | root:root | 0755 | everyone |
@@ -451,8 +452,10 @@ If `active_generation` is 0, a pending ruleset is tried first (D9), and then
 the table of D7 applies as before.
 
 If the failsafe is active and the Helper holds a ruleset, the Network Agent
-leaves the failsafe active until it has reached the controller, and then
-sends `FAILSAFE_LEAVE` (#41). Under shared fate, every restart of the
+leaves the failsafe active until the controller has accepted it, and then
+sends `FAILSAFE_LEAVE` (#41). (Until ADR 0006: "until it has reached the
+controller". Its D12 names the event, because a controller that is reached
+can also refuse the host.) Under shared fate, every restart of the
 Network Agent ended the failsafe through the reload.
 
 **Version mismatch.** The two programs are separate files, so during an
@@ -883,22 +886,20 @@ decides about rulesets.
 **Enrollment** (interface: `proto/surma/agent/v1/enrollment.proto` and
 ARCHITECTURE.md §8.4, §10.2 and §20.1):
 
-- **A token works exactly once.** If the answer is lost after the controller
-  has used up the token, the host has no certificate, and every further
-  attempt with that token is refused. It then needs a new token from an
-  administrator. The gap is older than this ADR, and Q4 asks whether to close
-  it.
-  - Nothing has to be removed on the host. It keeps `host-id` and its key.
-    The administrator checks that the controller has recorded this host's ID
-    (if it is another one, somebody else used the token), creates a new token
-    and replaces the token file. The Network Agent reads it at its next
-    attempt, without a restart.
-  - For the controller this is a re-enrollment (below) with the same ID and
-    the same key. It accepts both, because both belong to this host, and
-    revokes the certificate that was lost.
+- **A token gives one certificate to one key** (ADR 0006, D1; this replaces
+  "a token works exactly once"). If the answer is lost, the Network Agent asks
+  again with the same token, key and host ID, and gets the same certificate,
+  until that certificate has been used for the first time.
+  - If the token has expired by then, the administrator replaces the token
+    file. Nothing has to be removed on the host, which keeps `host-id` and its
+    key. The Network Agent reads the new token at its next attempt, without a
+    restart. For the controller this is a re-enrollment (below) with the same
+    ID and the same key. It accepts both and revokes the certificate that was
+    lost.
 - The Network Agent saves its key, file and directory synced, before the first
-  request, and the certificate and chain in the same way before it first uses
-  them. A crash therefore never leaves a used certificate without its key.
+  request, and key, certificate and chain as one file in the same way before it
+  first uses them. A crash therefore never leaves a used certificate without
+  its key.
 - The Network Agent sends the ID in `EnrollRequest`. The controller rejects
   a request whose ID is not 16 bytes or is all zero.
 - The controller keeps it in its own field, `hosts.agent_host_id`, which is
@@ -913,7 +914,8 @@ ARCHITECTURE.md §8.4, §10.2 and §20.1):
   connection's source address. Otherwise a hijacked Network Agent that
   holds an unused token of the same tenant and team could enroll under
   another host's name with its own ID, and receive that host's policy signed
-  for itself.
+  for itself. Since ADR 0006 (D2) it must also name every host that has been
+  enrolled before.
 
 **Re-enrollment.** With a valid token, the controller replaces the stored
 ID, revokes the host's certificates, and compiles a new ruleset for the new
@@ -940,12 +942,12 @@ the missing file at error level, and the Network Agent reports it.
   which the Network Agent can write; or
 - the administrator enrolls the host again: stop `surma.target`, remove
   `identity/host-id` and the contents of `/var/lib/surma`, place a new
-  token, start `surma.target`.
+  token, and reboot (ADR 0006, D18, Full reset, which also gives the reason
+  for the reboot and the smaller procedures for other cases).
 
 The second procedure also resets a clone of a virtual machine. A clone of an
-*enrolled* machine has the original's key, certificate and ID, and the
-controller cannot tell them apart. This was so before this ADR and is left
-open (O3).
+*enrolled* machine has the original's key, certificate and ID. The controller
+notices it once both have connected (ADR 0006, Part 2).
 
 **An unusable `host-id` never stops the Helper,** as before: it runs with
 the all-zero ID and refuses every ruleset. A wrong owner or mode counts as
@@ -1154,7 +1156,7 @@ to #29.
 | The Helper feeds the watchdog only with a healthy peer | always | systemd no longer notices a Helper whose peer is missing. The Network Agent notices and reports it | U8 |
 | The IPC channel is a socketpair without a name | a socket in the file system | another process can try to connect. Owner, mode, the start checks and the peer check stand against it | U1 |
 | A response that fails its checks ends the process | it ends the connection | a Helper that keeps sending bad responses is not restarted; the Network Agent logs each one and reconnects | U5 |
-| An active failsafe ends when the Network Agent restarts, through the reload | it stays until the Network Agent has reached the controller | the host keeps the failsafe policy longer | follows from U5. The session told the user on 2026-12-23, before the answers to Q1-Q5; the user did not object and was not asked for a decision |
+| An active failsafe ends when the Network Agent restarts, through the reload | it stays until the Network Agent has reached the controller (now: until the controller has accepted the host, ADR 0006, D12) | the host keeps the failsafe policy longer | follows from U5. The session told the user on 2026-12-23, before the answers to Q1-Q5; the user did not object and was not asked for a decision |
 | No unit may use a network namespace of its own | the two services may not; the one-time program must | none: it has no network and configures no firewall | U3 ("no network access") |
 | A saved ruleset is one the Helper has accepted | one whose outcome is unknown, or that was refused, is kept and tried once per connection at a start | an attempt more. If it does not succeed and the table is absent, an older policy comes into force (D9). Before, that happened after every reboot between commit and saving | none; my design, stricter in effect |
 | The controller sends its ruleset whenever the host reports an older one | after three sends in a row without an outcome it stops and alerts an operator (`docs/controller-recovery-design.md`) | a host whose connection fails three times just after a send keeps its older ruleset, or none, until an operator acts or a newer ruleset is compiled | U12 |
@@ -1897,14 +1899,12 @@ user's.
 
 ### Open questions
 
-The other questions are answered (U9 to U12); Q4 keeps its number.
+None. The other questions are answered (U9 to U12); Q4 keeps its number.
 
-- **Q4. A certificate lost at enrollment.** If the controller has used up the
-  token and its answer does not arrive, the host cannot enroll with that
-  token again, and an administrator has to provide a new one (D8). I had
-  proposed that the same host may fetch its certificate once more with the
-  same token. The user answered: "This must be investigated more thoroughly".
-  The investigation is not finished. The proposal is not part of the design.
+- **Q4. A certificate lost at enrollment.** Closed: see ADR 0006, D1 to D6.
+  The user first answered: "This must be investigated more thoroughly". It was
+  investigated, and on 2026-12-23 the user had the retry written as a design,
+  together with a way to notice copies of a host (ADR 0006, User decisions).
 
 ## Assumptions
 
@@ -1968,7 +1968,8 @@ the spec or an earlier ADR.
   wait for a lock which the hung loop holds. SIGABRT would normally leave a
   core dump; D7 prevents that.
 - **A19.** A host whose answer was lost at enrollment keeps its ID and key,
-  and the controller accepts both again with the new token (D8).
+  and the controller accepts both again, with the same token (ADR 0006, D1) or
+  with a new one (D8).
 - **A20.** The codes `state.ruleset_not_saved`,
   `state.older_ruleset_restored` and `state.host_id_mismatch`.
 
@@ -1988,11 +1989,11 @@ the spec or an earlier ADR.
 
 ## Open items
 
-- **O1.** The answer to Q4.
+- **O1.** Closed: Q4 is answered by ADR 0006.
 - **O2.** #31 and #32: how much of Landlock and seccomp is left to systemd
   for the first release. #32 also denies io_uring to both services (D3).
-- **O3.** Clones of an enrolled virtual machine: the controller should
-  notice two hosts with one certificate.
+- **O3.** Closed: the controller notices two hosts with one certificate by the
+  continuity value of ADR 0006, Part 2.
 - **O4.** Whether the programs in `/usr/lib/surma` get the right SELinux
   label on RHEL 9, and which domain the services run in.
 - **O5.** The remaining virtual machine tests ("Not tested" above), on

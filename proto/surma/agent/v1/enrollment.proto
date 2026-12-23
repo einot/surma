@@ -8,19 +8,29 @@ option go_package = "github.com/einot/surma/gen/go/surma/agent/v1;agentv1";
 // TLS connections without a client certificate (ARCHITECTURE.md §9.1, §10.2).
 // It is the only RPC an agent can call before it has a certificate.
 service EnrollmentService {
-  // Enroll exchanges a single-use bootstrap token and a CSR for a client
-  // certificate. The controller never sees the agent's private key.
+  // Enroll exchanges a bootstrap token and a CSR for a client certificate. The
+  // controller never sees the agent's private key.
   //
-  // The controller refuses every request with a used token. If the response is
-  // lost, the host therefore needs a new token from an administrator
-  // (ARCHITECTURE.md §10.2).
+  // A token gives one certificate to one key. If the response is lost, the
+  // agent sends the request again with the same token, key and host ID, and gets
+  // the same certificate, until that certificate has been used for the first
+  // time. Every other request with a used token is refused (ARCHITECTURE.md
+  // §10.2; ADR 0006, D1).
+  //
+  // Errors: UNAVAILABLE means try again later. PERMISSION_DENIED means refused,
+  // for whatever reason; its message is "refused " and a reference of 16
+  // lower-case hexadecimal digits, under which the audit log has the reason
+  // (ADR 0006, D4).
   rpc Enroll(EnrollRequest) returns (EnrollResponse);
 }
 
 message EnrollRequest {
-  // Single-use, time-limited token provisioned out of band.
+  // Time-limited token provisioned out of band: 64 lower-case hexadecimal
+  // digits. A secret; never logged.
   string bootstrap_token = 1;
-  // PKCS#10 certificate signing request, DER. Only its public key is used.
+  // PKCS#10 certificate signing request, DER. Only its public key is used, and
+  // on a repeated request compared. The agent uses the same key until it has a
+  // certificate.
   bytes csr = 2;
   // Identity claims. The controller matches them against the inventory and
   // never uses them for policy (ARCHITECTURE.md §8.4).
@@ -46,7 +56,8 @@ message EnrollResponse {
   // CN and URI SAN. The controller never chooses it. The agent rejects the
   // response if this or the certificate carries another ID than it sent.
   bytes host_id = 1;
-  // Client certificate, DER.
+  // Client certificate, DER. A repeated response has the same bytes, here and in
+  // ca_chain.
   bytes certificate = 2;
   // Issuing CA first, DER. The agent validates the chain against its pinned
   // root before storing it.
