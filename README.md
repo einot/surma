@@ -13,7 +13,8 @@ policy on routers and switches in the forwarding path.
 **Surma is in early development. There is no runnable controller and nothing
 deployable yet. An agent binary exists, but it is a development build that
 must not be shipped or run on a production host:** it is still a single
-process, without the process separation and confinement described below
+process with one user, not the two separate services described below, and it
+is not confined
 ([`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md),
 Section 57, step 4). What exists today is:
 
@@ -46,7 +47,7 @@ listed here exist.
   | policy compiler    |   gRPC / mTLS    | Network Agent (no capabilities)|
   | CA, enrollment     | <--------------- |   holds the controller stream  |
   | ruleset signing    |  agent connects  |            |  typed IPC      |
-  +--------------------+   outbound only  |            v                   |
+  +--------------------+   outbound only  |            v  (Unix socket)    |
                                           | Firewall Helper (CAP_NET_ADMIN)|
                                           |   verifies signature, applies  |
                                           |   table inet surma via netlink |
@@ -56,15 +57,21 @@ listed here exist.
 - **Controller** (Go): holds the policy, compiles a complete ruleset for
   each host, signs it with an Ed25519 key, and acts as the certificate
   authority for agents.
-- **Agent** (Rust): one systemd unit, two processes, never root. The
-  *Network Agent* has no capabilities and talks to the controller. The
-  *Firewall Helper* holds only `CAP_NET_ADMIN`, treats everything from the
+- **Agent** (Rust): two independent systemd services, each with its own user,
+  neither of them root. The *Network Agent* (`surma-agent`) has no
+  capabilities and talks to the controller. The *Firewall Helper*
+  (`surma-helper`) holds only `CAP_NET_ADMIN`, treats everything from the
   Network Agent as untrusted, verifies the controller's signature on every
   ruleset, and applies it as one atomic netlink batch to its own nftables
-  table.
+  table. They talk over a Unix socket that systemd creates and that only the
+  Network Agent's user may connect to. If one stops, the other keeps running.
+  A third, tiny program (`surma-host-id`) runs as root once, without network
+  access, to create the host's ID
+  ([ADR 0005](docs/adr/0005-two-services.md)).
 - **Connection**: the agent opens an outbound gRPC stream over mTLS; the
   controller pushes rulesets over it. Enrollment uses a separate port and a
-  single-use bootstrap token; the agent generates its key pair locally.
+  single-use bootstrap token, which names its host unless the controller can
+  check the host's address; the agent generates its key pair locally.
 - **Rulesets**: canonical fixed-format records, not nftables text and not
   protobuf messages. The controller signs exactly the bytes the helper
   verifies, and rulesets carry required feature bits so that an agent
@@ -80,9 +87,11 @@ goal without it is design only.
   a port. See `ARCHITECTURE.md` Sections 1.1 and 9. *Today:* the agent opens
   no TCP or UDP socket at all, because its connection to the controller is
   not written yet.
-- **Least privilege on the host.** Never root; the Network Agent has no
-  capabilities, the Firewall Helper only `CAP_NET_ADMIN`, confined by
-  seccomp, Landlock and systemd sandboxing. See
+- **Least privilege on the host.** Two services with separate users, neither
+  of them root; the Network Agent has no capabilities, the Firewall Helper
+  only `CAP_NET_ADMIN`, confined by seccomp, Landlock and systemd
+  sandboxing. Only the program that creates the host's ID runs as root, once.
+  See
   [`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md).
   *Today:* the agent refuses to run as root, but it is one process, all of
   it with `CAP_NET_ADMIN`, and has no seccomp, Landlock or systemd

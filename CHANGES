@@ -1,3 +1,4 @@
 Surma changes, newest first. See CLAUDE.md for what belongs here.
 
+The agent's EnrollRequest message carries the host ID (host_id), and AgentStatus says whether the agent is connected to the Firewall Helper (helper_state).
 The Firewall Helper's GET_STATUS response and the agent's Limits message carry the limit on ICMP types in lists (max_icmp_types).

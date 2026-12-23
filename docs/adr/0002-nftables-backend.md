@@ -34,6 +34,16 @@
   of only checking it (T5, with notes in D2 and D4). The results of the
   job's first successful run on a GitHub runner, the same day, are recorded
   in D4, N1, T5, V1, Sources and Not verified.
+- **Partly superseded on 2026-12-23 by ADR 0005** (two services). The text
+  below is unchanged. No decision about the backend, the encoding or the
+  limits changes. What differs once ADR 0005 is implemented (issue #29):
+  - where the text says that shared fate, or a fatal outcome or missed
+    heartbeats, restart the unit or both processes, a fatal outcome or the
+    helper's own watchdog restarts `surma-helper.service` only, and a missed
+    heartbeat ends only the connection between the services;
+  - `agent_uid` is the Network Agent's user, which the helper takes from the
+    owner of the socket file, not the helper's own user;
+  - the event loop (N3) also polls the listening socket.
 - Date: 2026-12-13
 - Scope: Milestone 1a, implementation step 3 of
   `docs/linux-agent-security-spec.md` §57 ("nftables backend (typed

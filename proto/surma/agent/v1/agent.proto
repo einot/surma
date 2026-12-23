@@ -66,6 +66,27 @@ enum EnforcementMode {
   ENFORCEMENT_MODE_AUDIT = 2;
 }
 
+// Whether the Network Agent has a working connection to the Firewall Helper.
+// The two are separate services, and each can run without the other (spec §41).
+enum HelperState {
+  // Not reported. The controller treats it as HELPER_STATE_NOT_CONNECTED.
+  HELPER_STATE_UNSPECIFIED = 0;
+  // Connected, and the exchange that opens the connection has ended: GET_STATUS
+  // and, where needed, the restore or reload (spec §42 Startup).
+  HELPER_STATE_CONNECTED = 1;
+  // Not connected. The kernel may still hold Surma's rules.
+  HELPER_STATE_NOT_CONNECTED = 2;
+  // Not usable: the helper speaks another version of the IPC protocol.
+  HELPER_STATE_VERSION_MISMATCH = 3;
+}
+
+// What the helper reports (fields 1 to 11) is current only while helper_state
+// is HELPER_STATE_CONNECTED. In every other state, host_protected is false and
+// the other fields hold the last known values, or are unset if there are none.
+// The controller then shows the host's protection as unknown and sends no
+// PolicySnapshot. When the agent loses a connection it has reported as
+// HELPER_STATE_CONNECTED, it closes the stream and opens a new one
+// (docs/controller-recovery-design.md, The helper is missing).
 message AgentStatus {
   uint64 active_generation = 1;
   TableState table_state = 2;
@@ -95,6 +116,7 @@ message AgentStatus {
   string nftables_version = 15;
   string kernel_version = 16;
   uint64 uptime_seconds = 17;
+  HelperState helper_state = 18;
 }
 
 message Drift {
@@ -128,6 +150,8 @@ message ConntrackUsage {
 
 message Heartbeat {
   int64 sent_at_unix_millis = 1;
+  // The last known value, as in AgentStatus. The controller decides whether to
+  // send a ruleset from an AgentStatus only, never from this field.
   uint64 active_generation = 2;
 }
 
@@ -140,6 +164,7 @@ message Ping {
 
 message Pong {
   uint64 nonce = 1;
+  // The last known value, as in Heartbeat.
   uint64 active_generation = 2;
 }
 

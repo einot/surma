@@ -32,6 +32,10 @@ const (
 type EnrollmentServiceClient interface {
 	// Enroll exchanges a single-use bootstrap token and a CSR for a client
 	// certificate. The controller never sees the agent's private key.
+	//
+	// The controller refuses every request with a used token. If the response is
+	// lost, the host therefore needs a new token from an administrator
+	// (ARCHITECTURE.md §10.2).
 	Enroll(ctx context.Context, in *EnrollRequest, opts ...grpc.CallOption) (*EnrollResponse, error)
 }
 
@@ -63,6 +67,10 @@ func (c *enrollmentServiceClient) Enroll(ctx context.Context, in *EnrollRequest,
 type EnrollmentServiceServer interface {
 	// Enroll exchanges a single-use bootstrap token and a CSR for a client
 	// certificate. The controller never sees the agent's private key.
+	//
+	// The controller refuses every request with a used token. If the response is
+	// lost, the host therefore needs a new token from an administrator
+	// (ARCHITECTURE.md §10.2).
 	Enroll(context.Context, *EnrollRequest) (*EnrollResponse, error)
 	mustEmbedUnimplementedEnrollmentServiceServer()
 }

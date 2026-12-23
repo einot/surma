@@ -68,14 +68,26 @@
                             kernels with the required
                             backports, e.g. RHEL 9) and
                             systemd 249+.
-    Agent privileges        Never root. One systemd unit, two
-                            processes: Network Agent (no
+    Agent privileges        Two systemd services with separate
+                            users, neither of them root:
+                            Network Agent (surma-agent, no
                             capabilities) and Firewall Helper
-                            (CAP_NET_ADMIN only).
-    Agent service           Type=notify: ready only once the
-                            host's starting state is settled
-                            (spec §4). Watchdog.
-                            Never stops restarting.
+                            (surma-helper, CAP_NET_ADMIN
+                            only). They talk over a Unix
+                            socket that systemd creates
+                            (ADR 0005, decided by the user
+                            2026-12-23). A third, tiny program
+                            runs as root once to create the
+                            host ID.
+    Agent services          The network waits for the Firewall
+                            Helper (Type=notify), which is
+                            ready once the host's starting
+                            state is settled, and after 30
+                            seconds in any case
+                            (configurable, spec §4).
+                            Watchdogs. Never stop restarting.
+                            The Network Agent has no access to
+                            systemd (ADR 0005, U11).
     Connection model        Agents initiate the connection;
                             the controller streams updates
                             and commands over it.
@@ -119,10 +131,12 @@
                             it knows another tool deleted it
                             (spec §42). Failsafe timer off by
                             default.
-    Helper/agent failure    Shared fate: if either process
-                            dies or misses heartbeats, both
-                            exit and systemd restarts the
-                            unit.
+    Helper/agent failure    Independent: if one service dies or
+                            hangs, the other keeps running,
+                            and systemd restarts the failed
+                            one. They connect again by
+                            themselves (spec §41, ADR 0005).
+                            Replaces the earlier shared fate.
     IP versions             Dual-stack from Milestone 1a.
     Switch enforcement      Physical hosts only. VMs deferred
                             (Section 18).
@@ -222,6 +236,24 @@ spec overlap, the spec governs the agent implementation.
    13. Milestone 1a gains a minimal authenticated API, a test
        harness and packaging. arm64 and rule-by-rule drift
        comparison move to 1b (Section 23).
+
+### 0.4 Changes of 2026-12-23
+
+    ADR 0005 replaces the agent's single unit by two independent
+    services with separate users. Item 5 of Section 0.3 now holds
+    for the Firewall Helper only, with a limit of 30 seconds
+    that can be configured (Section 25.1). Changed with it:
+
+    1. The host ID is created on the host by a small program that
+       runs as root once, and is sent to the controller at
+       enrollment (Sections 8.4, 9.3, 10.2, 20.1).
+    2. A bootstrap token names its host where the controller does
+       not check the connection's source address (Section 10.2).
+    3. The controller sees whether a host's helper is running
+       (Section 9.3).
+    4. Users, packages, files and configuration (Sections 24, 25).
+       The agent's configuration is in /etc/surma, the
+       controller's in /etc/surma-controller (ADR 0005, U9).
 
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -957,13 +989,23 @@ authoritative and most precise enforcement point.
     Language:       Rust
     Platforms:      linux/amd64 (Milestone 1a),
                     linux/arm64 (Milestone 1b)
-    Privileges:     Never root. One systemd unit, two
-                    processes:
-                      Network Agent   — no capabilities;
-                                        talks to the controller
-                      Firewall Helper — CAP_NET_ADMIN only;
+    Privileges:     Two services, two users, never root:
+                      Network Agent   — user surma-agent, no
+                                        capabilities; talks to
+                                        the controller
+                      Firewall Helper — user surma-helper,
+                                        CAP_NET_ADMIN only;
                                         talks to nftables
-    Service:        Type=notify, watchdog, always restarted
+                    Once per host, before the helper:
+                      surma-host-id   — root, no capabilities,
+                                        no network; creates the
+                                        host ID and ends
+    Services:       surma-agent.service, surma-helper.service,
+                    grouped by surma.target. Each has a
+                    watchdog, is always restarted, and is
+                    independent of the other. Only the helper
+                    can notify systemd (spec §4)
+    Between them:   /run/surma/helper.sock, created by systemd
     Network:        Outbound connections ONLY.
                     Never listens on any port.
     Specification:  docs/linux-agent-security-spec.md
@@ -976,6 +1018,10 @@ netlink, never executes programs, and touches no nftables table
 other than inet surma. The spec defines the capability, seccomp,
 Landlock and systemd requirements.
 
+This describes the target. Until issue #29 is implemented, the
+code on main is one process with one user (ADR 0004), and must not
+be shipped (spec §57).
+
 ### 8.2 Responsibilities
 
     Network Agent:
@@ -985,8 +1031,11 @@ Landlock and systemd requirements.
     - Receive signed rulesets, check them, and pass their
       records to the helper unchanged.
     - Save the last committed ruleset for restore at boot.
+    - Connect to the helper, and connect again whenever the
+      connection has ended.
     - Poll the helper's status and report the applied
-      generation, errors, drift and restores.
+      generation, errors, drift and restores, and whether the
+      helper is there at all.
     - Renew its certificate before expiry.
 
     Firewall Helper:
@@ -997,8 +1046,11 @@ Landlock and systemd requirements.
       replaces table inet surma.
     - Build the fixed preamble, self-preservation rules and
       default deny (Sections 4.2, 8.3).
-    - Tell systemd the service is ready only once the host's
-      starting state is settled (spec §4).
+    - Tell systemd it is ready once the host's starting state is
+      settled, and after 30 seconds (configurable) in any case;
+      it then reports an unprotected host as such (spec §4).
+    - Keep the committed ruleset, and keep repairing the table,
+      whether or not the Network Agent is running (spec §41).
     - Watch nftables change events and restore its table from
       memory once it knows that another tool deleted or
       changed it (spec §42).
@@ -1013,8 +1065,8 @@ Platform layer:
     chain output {
         ...
         oif lo accept
-        meta skuid "firewall-agent" ip daddr { 10.46.10.5, 10.46.10.6 } tcp dport { 9443, 9444 } accept
-        meta skuid "firewall-agent" ip6 daddr { 2001:db8:46:10::5 } tcp dport { 9443, 9444 } accept
+        meta skuid "surma-agent" ip daddr { 10.46.10.5, 10.46.10.6 } tcp dport { 9443, 9444 } accept
+        meta skuid "surma-agent" ip6 daddr { 2001:db8:46:10::5 } tcp dport { 9443, 9444 } accept
         jump platform_out
         ...
     }
@@ -1035,57 +1087,89 @@ Properties:
     - No policy can override these rules, because they come
       before every layer in the same base chains. (A drop in
       another table on the host still can; Section 4.2.)
-    - The output rules match only the agent's own user, so they
-      do not open the controller to other processes on the
+    - The output rules match only the Network Agent's own user,
+      which the helper takes from the owner of the socket
+      between the two services (spec §25), so they do not open the controller to other processes on the
       host. The input rules match only replies on connections
       the host opened.
-    - Controller addresses and ports come from the local agent
-      configuration, read by the bootstrap before the processes
-      split (spec §9), never from the controller stream. A
-      compromised controller cannot redirect the exemption.
-    - The same addresses feed the unit's IPAddressAllow= list
-      (spec §39).
+    - Controller addresses and ports come from the local
+      configuration, which the helper reads itself at its start
+      (spec §9), never from the controller stream or the
+      Network Agent. A compromised controller cannot redirect
+      the exemption.
+    - The same addresses feed the IPAddressAllow= list of
+      surma-agent.service (spec §39).
 
 ### 8.4 Lifecycle
 
     1. ENROLLMENT (first start)
-       Reads the bootstrap token from /etc/surma/bootstrap-token
-       (provisioned by Ansible or placed manually, readable
-       only by the agent user).
-       Generates an ECDSA P-256 key pair in /var/lib/surma/.
+       Before the helper starts, surma-host-id creates the
+       host's ID in /etc/surma/identity/host-id. It does so only
+       if a token is in place, there is no ID yet and the host
+       has not been enrolled (spec §9). The token is therefore
+       placed before surma.target starts, or surma.target is
+       restarted afterwards.
+       The agent reads the bootstrap token from
+       /etc/surma/bootstrap-token (provisioned by Ansible or
+       placed manually, readable only by the Network Agent's
+       user).
+       Generates an ECDSA P-256 key pair in /var/lib/surma/,
+       once it has read the host ID, and saves it before the
+       first request. Every further attempt uses the same key.
        The private key never leaves the host.
+       Reads host-id and the token again before every attempt.
        Connects to the controller's enrollment port (TLS, no
        client certificate yet; the server certificate is
        validated against the pinned CA).
-       Sends an EnrollRequest: token, CSR, hostname, reported
-       addresses, OS, kernel and nftables versions.
+       Sends an EnrollRequest: token, CSR, host ID, hostname,
+       reported addresses, OS, kernel and nftables versions.
        The controller:
            - validates the token (single-use, time-limited,
-             optionally restricted to a source range);
+             optionally restricted to a source range). If its
+             answer is lost, the host needs a new token
+             (Section 10.2);
+           - checks that the token names this host. A token that
+             names no host is accepted only if the controller
+             checks the source address (below);
+           - checks the host ID: 16 bytes, not all zero, and not
+             one that another host has or has had;
            - matches the host against the inventory (Netbox,
              or a record pre-created with surma-cli): the
              hostname must exist, the token's tenant and team
              must match the inventory record, and, by default,
              the connection's source address must be one of
              the host's addresses (disable where NAT sits
-             between hosts and the controller);
+             between hosts and the controller; tokens must
+             then name their host);
+           - records the host ID with the inventory record;
            - issues a certificate for the CSR (Section 10);
            - invalidates the token;
            - sets the host to AUDIT mode (Section 4.4).
+       The agent checks that the response and the certificate
+       carry the host ID it sent.
        Agent-reported addresses are informational only. Policy
        compilation, anti-spoofing and "self" always use
        inventory addresses.
        Re-enrolling an existing host (for example after a
-       re-install) is allowed with a valid token. It revokes all
-       earlier certificates of the host and resets its applied
-       generation, and is audit-logged.
+       re-install) is allowed with a valid token. It replaces
+       the host ID, revokes all earlier certificates of the host
+       and resets its applied generation, and is audit-logged
+       (Section 10.5).
+       If host-id is deleted on an enrolled host, no new one is
+       created. The administrator restores it from the
+       controller's record or enrolls the host again
+       (spec §9).
 
     2. STARTUP (every start)
-       Before connecting, the agent asks the helper for its
-       status and then sends the saved ruleset from
+       The two services start independently. The Network Agent
+       connects to the helper, asks for its status and, if the
+       helper holds no ruleset yet, sends the saved one from
        /var/lib/surma/ruleset.bin, if there is one; the helper
-       verifies it as it would any ruleset. If table inet surma
-       is missing (the host rebooted) or was built by an older
+       verifies it as it would any ruleset. It does the same,
+       reading the file again, whenever it has connected to a
+       restarted helper. A helper that already holds a ruleset
+       is sent nothing.
+       If table inet surma is missing (the host rebooted) or was built by an older
        helper version, this restores it. If the table survived
        a service restart, the helper accepts only the ruleset
        its marker records, with the same generation and
@@ -1094,13 +1178,18 @@ Properties:
        restore the table after another tool deletes it and
        leave the failsafe (spec §19, §42). If that ruleset is
        rejected, the table stays as it is.
-       The helper tells systemd the service is ready only once
-       the host's starting state is settled: the table was
-       already present, the restore committed, or the agent
-       reported that there is nothing to restore. The unit is
-       ordered before network-pre.target, so network
-       configuration waits for this, for at most 30 seconds
-       (spec §4).
+       The helper tells systemd it is ready once the host's
+       starting state is settled: the table was already
+       present, the restore committed, or the agent reported
+       that there is nothing to restore. After 30 seconds
+       (boot_wait_limit, Section 25.1) it does so in any case,
+       logs that the host may be unprotected and reports it.
+       surma-helper.service is ordered before
+       network-pre.target, so network configuration waits for
+       this (spec §4). It waits longer only if the helper hangs
+       (45 seconds, or 15 seconds past a limit set above 30) or
+       on the start that creates the host ID (up to 30 seconds
+       more); the user accepted both (ADR 0005, U10).
 
     3. CONNECT
        Agent opens the mTLS gRPC stream (the agent is the TCP
@@ -1117,22 +1206,38 @@ Properties:
        the controller does with the outcome (attribution,
        resend limits, recompile, alert, recovery) is specified
        in docs/controller-recovery-design.md.
+       The agent connects to the controller also while the
+       helper is missing, and reports that. The controller then
+       sends no ruleset and shows the host's protection as
+       unknown, until the helper is back. When the agent loses
+       a helper it has reported as connected, it closes its
+       stream and opens a new one.
 
     4. APPLY
        Agent receives a PolicySnapshot: the canonical ruleset
        and its signature (Section 9.3). The agent checks the
        header (host ID, generation greater than the active
-       one, format version, required features) and passes the
+       one, format version, required features), writes the
+       ruleset and signature to
+       /var/lib/surma/ruleset.bin.new, and passes the
        records to the helper without re-encoding them. The
        helper verifies everything again, including the
        signature, and commits the ruleset as one netlink
        batch (spec §19, §42).
-       On success: the agent saves the ruleset and signature
-       to /var/lib/surma/ruleset.bin (temporary file, fsync,
-       rename) and reports the applied generation.
+       On success: the agent renames the file to ruleset.bin
+       and reports the applied generation.
        On rejection: the agent reports the error; the previous
-       ruleset stays active. Invalid input never makes the
-       agent exit.
+       ruleset stays active. The agent keeps the file until a
+       ruleset at least as new is saved as ruleset.bin, because
+       the cause may lie elsewhere and pass.
+       If the connection to the helper ends before the answer,
+       the agent finds out from the helper's next status
+       whether the ruleset was committed; if the helper has
+       restarted and holds none, the agent offers it the newer
+       of the two files first. If that one is not accepted
+       after a reboot, the older one is restored, and reported
+       as such (spec §42, Reboots).
+       Invalid input never makes the agent exit.
 
     5. HEARTBEAT
        gRPC keepalives detect dead connections within seconds.
@@ -1155,8 +1260,9 @@ Properties:
        failsafe is active. While other tools keep committing,
        a read may not be clear; the helper then re-applies
        nothing without evidence and reports the host as not
-       protected after a while (spec §42). After a service
-       restart it re-applies nothing until the reload, a
+       protected after a while (spec §42). It does all this
+       whether or not the Network Agent is running. After a
+       restart of its own it re-applies nothing until the reload, a
        commit or a FAILSAFE_ENTER has given it that target;
        until then it only detects and reports the change.
        The agent polls the helper's status every 30 seconds
@@ -1214,9 +1320,9 @@ Properties:
       re-applies the committed ruleset (FAILSAFE_LEAVE).
 
     - The failsafe policy comes from local configuration
-      installed with the agent (Section 25.3), read by the
-      bootstrap before the processes split. The controller
-      cannot change it.
+      installed with the agent (Section 25.3), which only the
+      helper reads, at its start. Neither the controller nor
+      the Network Agent can change it.
 
     - The failsafe touches only table inet surma. It never
       flushes the host's whole ruleset, which would delete
@@ -1233,8 +1339,13 @@ Properties:
     - The agent has no listener, so there is nothing to
       scrape. Its metrics are pushed in AgentStatus: applied
       generation, restores from memory, drift, rejected
-      rulesets, IPC and stream errors, and connection-tracking
-      table usage.
+      rulesets, IPC and stream errors, whether the helper is
+      connected, and connection-tracking table usage.
+    - On the host, systemctl status surma-helper shows a short
+      text: whether the host is protected and whether the
+      Network Agent is connected (spec §4). The Network Agent
+      has no such text; its log is in the journal. There are
+      no status files.
     - The controller exports Prometheus metrics: connected
       agents, hosts pending a generation, compile latency,
       heartbeat lag.
@@ -1335,10 +1446,13 @@ added later if measurements justify it.
         fqdn                string
         reported_addresses  []bytes (informational only)
         os_info             string
+        kernel_version      string
         nftables_version    string
+        agent_version       string
+        host_id             bytes (16; created on the host)
 
     EnrollResponse (controller → agent):
-        host_id             string (UUID)
+        host_id             bytes (16; the one from the request)
         certificate         bytes (DER)
         ca_chain            []bytes (DER)
 
@@ -1365,7 +1479,15 @@ added later if measurements justify it.
         conntrack_usage     entries, maximum
         agent_version       string
         nftables_version    string
-        uptime              int64
+        kernel_version      string
+        uptime              uint64
+        helper_state        CONNECTED | NOT_CONNECTED |
+                            VERSION_MISMATCH
+
+    What a status says about the helper is current only while
+    helper_state is CONNECTED. Otherwise, and also if the field is
+    not set, the controller treats the host's protection as unknown
+    and sends no ruleset.
 
     Heartbeat (bidirectional):
         timestamp           int64
@@ -1457,6 +1579,10 @@ Rules:
       libraries accept a certificate without an EKU for either
       purpose. An agent certificate must never be usable as a
       server certificate.
+    - The host UUID in an agent certificate is the host ID that
+      was created on the host (hosts.agent_host_id, Section
+      20.1), the same as in the ruleset header. It is not the
+      key of the inventory record, hosts.id.
     - Agent certificates carry no DNS name. The hostname is
       kept in the database only. (X.509 also limits the CN to
       64 characters, which long FQDNs exceed.)
@@ -1468,20 +1594,31 @@ Rules:
 ### 10.2 Enrollment Flow
 
     1. An admin creates a bootstrap token:
-       surma-cli token create --tenant research --team genomics
+       surma-cli token create --tenant research --team genomics \
+           --host web01.example.com
        → single-use, time-limited (e.g. 24h); only its hash is
          stored.
+       The token names its host. --host may be omitted only
+       where the controller checks the source address (step 4);
+       otherwise the controller refuses to create the token.
 
     2. The token is provisioned to the host out of band
        (Ansible or manual placement) in
-       /etc/surma/bootstrap-token.
+       /etc/surma/bootstrap-token, before surma.target starts.
 
-    3. The agent generates its key pair locally and connects
-       to the enrollment port (TLS only; the agent has no
-       certificate yet).
+    3. surma-host-id creates the host ID (spec §9). The agent
+       reads it, generates its key pair locally, saves the key
+       in /var/lib/surma/agent-key.pem, syncs the file and the
+       directory, and only then connects to the enrollment port (TLS only; the
+       agent has no certificate yet). While it has a key but no
+       certificate, it uses that key for every attempt.
 
     4. The controller validates:
        - The token is valid, unexpired and unused.
+       - The token names this host. If it names none, the
+         source address must have been checked (below).
+       - The host ID in the request is 16 bytes, not all zero,
+         and has never belonged to another host.
        - The hostname exists in the inventory (Netbox, or a
          record pre-created with surma-cli before Netbox sync
          exists).
@@ -1496,17 +1633,50 @@ Rules:
        CA (Section 10.1). Only the public key in the CSR is
        used; the controller never sees the private key.
 
-    6. The controller returns the certificate and CA chain,
-       marks the token used, and sets the host to AUDIT mode
-       (Section 4.4).
+    6. In one database transaction, the controller stores the
+       host ID and the certificate, marks the token used, and
+       sets the host to AUDIT mode (Section 4.4). It locks the
+       token's row, so that of two simultaneous requests with
+       one token only one succeeds. Then it returns the host
+       ID, the certificate and the CA chain.
 
-    7. The agent stores them in /var/lib/surma/ and connects
-       to the stream port with mTLS.
+    7. The agent checks that the certificate carries its host
+       ID and its public key, stores the certificate and chain
+       in /var/lib/surma/, syncs them and the directory, and
+       connects to the stream port with mTLS.
 
-A leaked token alone therefore does not let an attacker enroll as
-an arbitrary host: the identity must match the inventory, and the
+A token works exactly once. If a request does not reach the
+controller, the token stays unused and the agent tries again, with
+the usual backoff. If the answer is lost after step 6, the token is
+used: the host has no certificate, and every further attempt with
+that token is refused. An administrator then
+
+    1. checks the host ID that the controller has recorded for
+       the host. If it is not the one in
+       /etc/surma/identity/host-id, somebody else has used the
+       token;
+    2. creates a new token and replaces
+       /etc/surma/bootstrap-token with it.
+
+Nothing has to be removed on the host, and nothing restarted. The
+agent keeps its host ID and key and reads the new token at its next
+attempt. The controller treats the request as a re-enrollment
+(Section 10.5) with the same host ID and the same key, and revokes
+the certificate that was lost. Whether to spare the administrator
+this is open (ADR 0005, Q4).
+
+Because of the checks in step 4, a leaked token alone does not let an
+attacker enroll as an arbitrary host: the identity must match the
+inventory, and the
 addresses used for policy and anti-spoofing come from the
 inventory, not from the agent.
+
+Why the token must name its host where the source address is not
+checked (the user's decision of 2026-12-23, ADR 0005 U7): the
+hostname in the request is only a claim. An attacker with an unused
+token of the same tenant and team could otherwise enroll under
+another host's name and receive that host's policy, signed for the
+attacker's own host ID.
 
 ### 10.3 Renewal
 
@@ -1543,9 +1713,18 @@ inventory, not from the agent.
 
 A host that is re-installed, or has lost its key, enrolls again
 with a new bootstrap token. The controller matches it to the
-existing host record, revokes all of the host's earlier
-certificates, resets its applied generation, sets it to AUDIT
-mode, and writes an audit log entry.
+existing host record, replaces its host ID, revokes all of the
+host's earlier certificates, resets its applied generation, sets it
+to AUDIT mode, compiles its ruleset for the new host ID, and writes
+an audit log entry. The host keeps its inventory key (hosts.id) and
+everything that refers to it. A re-installed host creates a new
+host ID; the old one is never given to another host.
+
+On an enrolled host that is not re-installed, the administrator
+first stops surma.target and removes /etc/surma/identity/host-id
+and the contents of /var/lib/surma (ADR 0005, D8). The same steps
+reset a cloned virtual machine. A host whose certificate was lost
+at enrollment needs only a new token (Section 10.2).
 
 ### 10.6 Ruleset Signing Key
 
@@ -1554,7 +1733,7 @@ mode, and writes an audit log entry.
       controller signs every host ruleset (spec §19).
     - Public keys are installed on every host in
       /etc/surma/ruleset-keys/ at provisioning time (root-owned,
-      read by the bootstrap). The key ID in the ruleset header
+      readable by the Firewall Helper only). The key ID in the ruleset header
       selects the key; up to two keys are active during a
       rotation.
     - Rotation: install the new public key on the fleet (for
@@ -1609,7 +1788,10 @@ mode, and writes an audit log entry.
 
 ### 11.2 Compilation Flow
 
-    Input: host_id
+    Input: host_id (hosts.id, the inventory key). The ruleset
+    header carries hosts.agent_host_id instead (spec §19). A host
+    that has not enrolled has none, and no ruleset is signed for
+    it.
 
     Step 1: Resolve host identity
         → tenant, team, IP addresses (from Netbox via the
@@ -1773,7 +1955,7 @@ The ruleset is the shared test vector "reference"
 (testdata/ruleset/vectors.txt), generation 42, ENFORCE mode,
 on a host whose agent configuration lists the controller
 addresses 10.46.10.5, 10.46.10.6 and 2001:db8:46:10::5, ports
-9443 and 9444, and whose firewall-agent user has UID 64999
+9443 and 9444, and whose surma-agent user has UID 64999
 (a number chosen so that no account on a CI host has it, which
 would make nft print a name instead).
 nft prints a rule without the "meta nfproto" and "meta
@@ -2005,7 +2187,7 @@ or manage their own tables.
     - The distribution's nftables.service (Debian, Ubuntu,
       RHEL) loads /etc/nftables.conf, which normally begins
       with flush ruleset, and it flushes the ruleset again when
-      stopped. Surma's unit is ordered after nftables.service,
+      stopped. surma-helper.service is ordered after it,
       so the flush at boot happens before Surma restores its
       table. Any later flush (systemctl restart nftables, a
       configuration-management run) deletes table inet surma;
@@ -2923,6 +3105,12 @@ firewall-administrator access.
 
     hosts
         id              UUID PRIMARY KEY
+                        (inventory key; never changes)
+        agent_host_id   UUID UNIQUE
+                        (the host ID created on the host, spec
+                         §9; NULL until enrolled; replaced at
+                         re-enrollment. In the ruleset header
+                         and the certificate)
         hostname        VARCHAR NOT NULL
         fqdn            VARCHAR NOT NULL UNIQUE
         primary_ip4     INET
@@ -2933,6 +3121,10 @@ firewall-administrator access.
         netbox_id       INTEGER
         agent_status    ENUM('registered','connected',
                              'unreachable')
+        helper_state    ENUM('unknown','connected',
+                             'not_connected',
+                             'version_mismatch')
+        helper_state_since TIMESTAMP
         policy_status   ENUM('compliant','drifted','pending',
                              'error')
         last_seen       TIMESTAMP
@@ -3152,6 +3344,12 @@ firewall-administrator access.
         token_hash      VARCHAR(64) NOT NULL
         tenant_id       UUID REFERENCES tenants(id)
         team_id         UUID REFERENCES teams(id)
+        host_id         UUID REFERENCES hosts(id)
+                        (the host the token is for. NULL only
+                         where the controller checks the
+                         connection's source address; checked
+                         again when the token is used,
+                         Section 10.2)
         created_by      VARCHAR NOT NULL
         created_at      TIMESTAMP NOT NULL
         expires_at      TIMESTAMP NOT NULL
@@ -3162,6 +3360,11 @@ firewall-administrator access.
     agent_certificates
         id              UUID PRIMARY KEY
         host_id         UUID REFERENCES hosts(id)
+        agent_host_id   UUID NOT NULL
+                        (the host ID in this certificate. An
+                         agent_host_id that appears here for one
+                         host is refused for every other, so
+                         rows are kept after revocation)
         serial_number   VARCHAR NOT NULL UNIQUE
         issued_at       TIMESTAMP NOT NULL
         expires_at      TIMESTAMP NOT NULL
@@ -3211,7 +3414,10 @@ firewall-administrator access.
     Agents:
         Authentication: mTLS client certificates
                         (issued by controller CA)
-        Authorization:  Host identity from certificate SAN
+        Authorization:  Host found by the certificate's serial
+                        number (Section 10.4); the host ID in
+                        its SAN must be the one recorded for
+                        that certificate and for the host
 
     Roles:
         platform_admin  Full access to all layers, objects,
@@ -3317,10 +3523,18 @@ firewall-administrator access.
 
 ### 22.1 Agent Security
 
-    - Never runs as root. The Network Agent has no
-      capabilities; the Firewall Helper holds only
-      CAP_NET_ADMIN and is confined by seccomp, Landlock and
-      systemd sandboxing (docs/linux-agent-security-spec.md).
+    - Neither service runs as root, and each has its own user.
+      The Network Agent has no capabilities; the Firewall
+      Helper holds only CAP_NET_ADMIN and is confined by
+      seccomp, Landlock and systemd sandboxing
+      (docs/linux-agent-security-spec.md).
+    - One program does run as root: surma-host-id creates the
+      host ID once and ends. It has no capabilities and no
+      network, and can write only /etc/surma/identity (spec §9;
+      accepted by the user, ADR 0005 U3).
+    - The two services talk over a Unix socket in a directory
+      that only root can write. Only the Network Agent's user
+      can connect to it (spec §16).
     - NEVER listens on any port. All connections are initiated
       outbound to the controller.
     - Accepts instructions only over the mTLS stream, from a
@@ -3333,9 +3547,10 @@ firewall-administrator access.
       are fixed in the helper; the controller cannot remove
       them.
     - Private keys are generated on the host and never leave
-      it. Bootstrap tokens are single-use and time-limited.
+      it. Bootstrap tokens are single-use, time-limited and, by
+      Section 10.2, bound to a host.
     - Binaries are distributed as signed packages, installed
-      root-owned and not writable by the agent user.
+      root-owned and not writable by either service's user.
 
 ### 22.2 Controller Security
 
@@ -3411,7 +3626,13 @@ service separate from the controller (Open Question 14).
 
     Compromised Network Agent     Can install only rulesets
     (process only)                the controller signed for
-                                  the host (spec §56).
+                                  the host. Cannot change the
+                                  host ID, or signal or trace
+                                  the helper (spec §56).
+
+    Network Agent crashes         The helper keeps repairing
+    or is stopped                 the table without it (spec
+                                  §41).
 
     Compromised host root         Router + switch enforce.
     (agent disabled)              Agent has zero listening
@@ -3455,7 +3676,9 @@ service separate from the controller (Open Question 14).
     Rogue agent enrollment        Single-use, time-limited
                                   tokens; identity, tenant and
                                   team matched against the
-                                  inventory.
+                                  inventory; source address
+                                  checked, or a token that
+                                  names its host.
 
     Agent cert compromise         30-day lifetime. Revocation
                                   checked on every handshake.
@@ -3488,22 +3711,22 @@ service separate from the controller (Open Question 14).
         - Policy model with the Platform layer and the fixed
           default deny; dual-stack; AUDIT and ENFORCE modes
         - Agent (Rust, linux/amd64):
-            * Network Agent / Firewall Helper split per the
-              security spec, with seccomp enforcing and
-              Landlock enabled
+            * Network Agent and Firewall Helper as two services
+              with separate users (ADR 0005), with seccomp
+              enforcing and Landlock enabled; surma-host-id
             * Enrollment, stream, reconnection, renewal
             * Typed IPC, signature verification, atomic
               netlink apply (spec §25, ADR 0002)
-            * Saved ruleset and restore at boot; Type=notify
-              readiness and watchdog
+            * Saved ruleset and restore at boot; the helper's
+              Type=notify readiness; a watchdog for each service
             * Self-healing from nftables change events; drift
               by presence, flags, marker, base chains and
               counts
             * Self-preservation rules
         - surma-cli: tokens, hosts (pre-registered until
           Netbox sync exists), platform policy; uses the API
-        - Packaging: systemd unit, sysusers.d, modules-load.d,
-          CA and ruleset public keys
+        - Packaging: systemd units, sysusers.d, tmpfiles.d,
+          modules-load.d, CA and ruleset public keys
         - Test harness: namespace-based nftables tests, golden
           rulesets, fuzzing, boot tests in virtual machines
           (spec §44)
@@ -3633,59 +3856,111 @@ service separate from the controller (Open Question 14).
 
 ### 24.1 Agent (Linux)
 
-    /etc/surma/                 root-owned; read-only to the agent
-        agent.conf              Agent configuration
-        ca.pem                  Pinned controller root CA
-        ruleset-keys/<id>.pub   Ruleset signature public keys
-        bootstrap-token         Single-use token
-                                (0640 root:firewall-agent)
-        failsafe.conf           Optional failsafe policy
+All of the agent's configuration is in /etc/surma, as the user
+decided. The other places were proposed with it, and the user's
+answer does not mention them (ADR 0005, U9). Spec §9 has the same
+table and is normative. Users: surma-agent and surma-helper, each with a group
+of the same name. Group surma has both as members and is only an
+extra group.
 
-    /var/lib/surma/             StateDirectory=, owned by the agent
-        agent-key.pem           Private key (generated locally,
-                                0600)
-        agent.pem               Client certificate
-        ca-chain.pem            Chain returned at enrollment
-        host-id                 Host UUID
-        ruleset.bin             Last committed canonical ruleset
-                                and its signature (restored at
-                                boot)
+    Path                       Owner:group          Mode
+    ─────────────────────────────────────────────────────────
+    /etc/surma/                root:surma           0750
+      surma.conf               root:surma           0640
+        Configuration of both services
+      identity/                root:surma           0750
+        host-id                root:surma           0640
+        Host UUID, created once by surma-host-id
+      ca.pem                   root:surma-agent     0640
+        Pinned controller root CA
+      bootstrap-token          root:surma-agent     0640
+        Single-use token
+      ruleset-keys/            root:surma-helper    0750
+        <id>.pub               root:surma-helper    0640
+        Ruleset signature public keys
+      failsafe.conf            root:surma-helper    0640
+        Optional failsafe policy
 
-    Package files:
+    /var/lib/surma/            surma-agent:         0700
+                               surma-agent
+      Each file                surma-agent:         0600
+                               surma-agent
+        agent-key.pem    Private key (generated locally)
+        agent.pem        Client certificate
+        ca-chain.pem     Chain returned at enrollment
+        ruleset.bin      Last committed canonical ruleset and its
+                         signature (restored at boot)
+        ruleset.bin.new  The same for a ruleset whose commit is
+                         not confirmed (spec §42)
+        ruleset.bin.tmp  Either of them while it is written
+
+    /run/surma/                root:root            0755
+      helper.sock              surma-agent:         0600
+                               surma-agent
+        Created by systemd; the Network Agent connects to it
+
+    Package files (root:root):
         /usr/lib/surma/surma-agent
-        /usr/lib/systemd/system/surma-agent.service
-        /usr/lib/systemd/system/surma-agent.service.d/
-            ip-allow.conf       IPAddressAllow= generated from
-                                agent.conf (spec §39)
-        /usr/lib/sysusers.d/surma.conf        firewall-agent user
+        /usr/lib/surma/surma-helper
+        /usr/lib/surma/surma-host-id
+        /usr/lib/systemd/system/
+            surma.target        starts and stops both services
+            surma-helper.socket
+            surma-helper.service
+            surma-agent.service
+            surma-host-id.service
+            surma-agent.service.d/
+                ip-allow.conf   IPAddressAllow= generated from
+                                surma.conf (spec §39)
+        /usr/lib/sysusers.d/surma.conf        users and groups
+        /usr/lib/tmpfiles.d/surma.conf        /run/surma (spec §4)
         /usr/lib/modules-load.d/surma.conf    modules the helper's
                                               probe needs (spec §39)
+
+No status files are written: systemctl status surma-helper shows the
+host's state, and so does the controller.
+
+The code on main still has one program and one user, and reads
+/etc/surma/agent.conf and /var/lib/surma/host-id, until issue #29
+is implemented.
 
 There are no nftables ruleset files: the helper builds rules
 through netlink from memory, and restores come from ruleset.bin.
 Ruleset history is kept by the controller (Section 16.5), not the
 host. Logs go to stderr and journald; there is no /var/log/surma.
 
-The bootstrap reads the files the helper needs (controller
-addresses, failsafe policy, public keys, host ID) before the
-processes split. After that, only the Network Agent reads these
-files; the Firewall Helper has no filesystem access (spec §9,
-§32).
+The Firewall Helper reads the files it needs (controller addresses,
+failsafe policy, public keys, host ID) itself, at its start. After
+that it has no filesystem access (spec §9, §32). A change to them
+takes effect when surma-helper.service is restarted. The Network
+Agent reads host-id again at every connection to the helper.
+
+### 24.2 Controller
+
+    /etc/surma-controller/      configuration of the controller
+
+It is separate from /etc/surma, so that a machine can be a
+controller and a managed host at the same time without either's
+users reading the other's files. The user decided on this
+directory (ADR 0005, U9). Its files, owners and modes are defined
+with the controller.
 
 
 ## 25. Configuration Reference
 
 ### 25.1 Agent Configuration
 
-    # /etc/surma/agent.conf
+    # /etc/surma/surma.conf
+    # (agent.conf in the code on main until issue #29, without
+    # boot_wait_limit)
 
     [controller]
     endpoint         = surma.example.com
     stream_port      = 9443
     enrollment_port  = 9444
     # Addresses for the self-preservation rules and the
-    # unit's IPAddressAllow= list. Must cover every address
-    # the endpoint resolves to.
+    # IPAddressAllow= list of surma-agent.service. Must cover
+    # every address the endpoint resolves to.
     addresses        = 10.46.10.5, 10.46.10.6, 2001:db8:46:10::5
     ca_cert          = /etc/surma/ca.pem
 
@@ -3700,6 +3975,10 @@ files; the Firewall Helper has no filesystem access (spec §9,
     status_poll_interval  = 30      # seconds (helper status, drift)
     failsafe_timeout      = 0       # seconds, 0 = disabled
     reconnect_max_backoff = 60      # seconds
+    # How long the network waits at boot for the rules to be
+    # restored. Less: it may start earlier without rules. More:
+    # a host that cannot restore them is unreachable for longer.
+    boot_wait_limit       = 30      # seconds, 10 to 300
 
     [logging]
     level       = info      # debug, info, warn, error
@@ -3707,7 +3986,22 @@ files; the Firewall Helper has no filesystem access (spec §9,
 Certificate, key and state paths are fixed under /var/lib/surma
 and are not configurable.
 
+Both services read this file and reject it as a whole if any line
+is malformed. The Firewall Helper uses only the [controller] keys
+addresses, stream_port and enrollment_port, [timers]
+boot_wait_limit and [security] landlock_required; the rest is for
+the Network Agent, except that both use landlock_required (spec
+§9, §31). After a change, restart surma-helper.service: a mistake
+in the file then shows at once. Otherwise it shows at the next
+boot, where the helper does not start and the network does not
+wait for it (spec §4). A host with another token_file needs a drop-in for
+surma-host-id.service, whose condition names the default path
+(ADR 0005, A10).
+
 ### 25.2 Enforcement Scoping (Controller-Side, Per Layer)
+
+Part of the controller's configuration, in /etc/surma-controller/
+(Section 24.2).
 
     [layer.platform]
     enforce_on_host     = true      # always true, not optional
@@ -3955,7 +4249,7 @@ but are anticipated as possible future work.
         PostgreSQL as the only state, and each agent stream
         owned by one instance (Section 7.7). Adding a
         controller address requires updating every host's
-        agent.conf, because of the self-preservation rules.
+        surma.conf, because of the self-preservation rules.
 
     16. Hosts offline for longer than the certificate
         lifetime. Proposed: "grace re-enrollment", where the

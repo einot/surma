@@ -18,6 +18,17 @@ Nothing is installed globally except:
 None of the last three is pinned (ADR 0003, assumptions 38 and 39; Pinned
 toolchains and dependencies, below).
 
+This guide describes the code on `main` as it is today: one agent program,
+`surma-agent` (ADR 0004). **Planned, not yet true:** issue #29 splits it into
+two services (ADR 0005). The pull request that implements it updates this
+guide. Then:
+
+- the workspace gains the crates `surma-agent-io`, `surma-helper` and
+  `surma-host-id`, and the Tier 2 commands name them too;
+- each shipped program is built by itself (`cargo build -p <crate>`), so that
+  a feature one of them needs is not switched on in another;
+- `agent.conf` is called `surma.conf` (ADR 0005, U9).
+
 ## Pinned toolchains and dependencies
 
 | What | Pinned in | Verified by |
