@@ -1,4 +1,6 @@
 Surma changes, newest first. See CLAUDE.md for what belongs here.
 
+Every stream between the agent and the controller begins with a continuity check: ConnectRequest carries continuity_show and continuity_result, ConnectResponse carries continuity_query and continuity_issue.
+AgentStatus carries the digest of the active ruleset (active_ruleset_digest), and CertRenewalResponse says when to ask again after a declined renewal (retry_after_seconds).
 The agent's EnrollRequest message carries the host ID (host_id), and AgentStatus says whether the agent is connected to the Firewall Helper (helper_state).
 The Firewall Helper's GET_STATUS response and the agent's Limits message carry the limit on ICMP types in lists (max_icmp_types).

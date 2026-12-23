@@ -23,9 +23,12 @@ const (
 
 type EnrollRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Single-use, time-limited token provisioned out of band.
+	// Time-limited token provisioned out of band: 64 lower-case hexadecimal
+	// digits. A secret; never logged.
 	BootstrapToken string `protobuf:"bytes,1,opt,name=bootstrap_token,json=bootstrapToken,proto3" json:"bootstrap_token,omitempty"`
-	// PKCS#10 certificate signing request, DER. Only its public key is used.
+	// PKCS#10 certificate signing request, DER. Only its public key is used, and
+	// on a repeated request compared. The agent uses the same key until it has a
+	// certificate.
 	Csr []byte `protobuf:"bytes,2,opt,name=csr,proto3" json:"csr,omitempty"`
 	// Identity claims. The controller matches them against the inventory and
 	// never uses them for policy (ARCHITECTURE.md §8.4).
@@ -154,7 +157,8 @@ type EnrollResponse struct {
 	// CN and URI SAN. The controller never chooses it. The agent rejects the
 	// response if this or the certificate carries another ID than it sent.
 	HostId []byte `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	// Client certificate, DER.
+	// Client certificate, DER. A repeated response has the same bytes, here and in
+	// ca_chain.
 	Certificate []byte `protobuf:"bytes,2,opt,name=certificate,proto3" json:"certificate,omitempty"`
 	// Issuing CA first, DER. The agent validates the chain against its pinned
 	// root before storing it.

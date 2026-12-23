@@ -21,6 +21,64 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// What the agent has as its continuity value. After the query, it reads the
+// saved value from disk again and syncs it before it sends this.
+type ContinuityState int32
+
+const (
+	// Not set. The controller treats it as CONTINUITY_STATE_UNUSABLE.
+	ContinuityState_CONTINUITY_STATE_UNSPECIFIED ContinuityState = 0
+	// The agent shows a value.
+	ContinuityState_CONTINUITY_STATE_HELD ContinuityState = 1
+	// The agent has no saved value, as after an enrollment.
+	ContinuityState_CONTINUITY_STATE_ABSENT ContinuityState = 2
+	// There is a saved value, but it is damaged or cannot be read.
+	ContinuityState_CONTINUITY_STATE_UNUSABLE ContinuityState = 3
+)
+
+// Enum value maps for ContinuityState.
+var (
+	ContinuityState_name = map[int32]string{
+		0: "CONTINUITY_STATE_UNSPECIFIED",
+		1: "CONTINUITY_STATE_HELD",
+		2: "CONTINUITY_STATE_ABSENT",
+		3: "CONTINUITY_STATE_UNUSABLE",
+	}
+	ContinuityState_value = map[string]int32{
+		"CONTINUITY_STATE_UNSPECIFIED": 0,
+		"CONTINUITY_STATE_HELD":        1,
+		"CONTINUITY_STATE_ABSENT":      2,
+		"CONTINUITY_STATE_UNUSABLE":    3,
+	}
+)
+
+func (x ContinuityState) Enum() *ContinuityState {
+	p := new(ContinuityState)
+	*p = x
+	return p
+}
+
+func (x ContinuityState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ContinuityState) Descriptor() protoreflect.EnumDescriptor {
+	return file_surma_agent_v1_agent_proto_enumTypes[0].Descriptor()
+}
+
+func (ContinuityState) Type() protoreflect.EnumType {
+	return &file_surma_agent_v1_agent_proto_enumTypes[0]
+}
+
+func (x ContinuityState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ContinuityState.Descriptor instead.
+func (ContinuityState) EnumDescriptor() ([]byte, []int) {
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{0}
+}
+
 type TableState int32
 
 const (
@@ -57,11 +115,11 @@ func (x TableState) String() string {
 }
 
 func (TableState) Descriptor() protoreflect.EnumDescriptor {
-	return file_surma_agent_v1_agent_proto_enumTypes[0].Descriptor()
+	return file_surma_agent_v1_agent_proto_enumTypes[1].Descriptor()
 }
 
 func (TableState) Type() protoreflect.EnumType {
-	return &file_surma_agent_v1_agent_proto_enumTypes[0]
+	return &file_surma_agent_v1_agent_proto_enumTypes[1]
 }
 
 func (x TableState) Number() protoreflect.EnumNumber {
@@ -70,7 +128,7 @@ func (x TableState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TableState.Descriptor instead.
 func (TableState) EnumDescriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{0}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{1}
 }
 
 // Values match the enforcement_mode byte in the ruleset header.
@@ -107,11 +165,11 @@ func (x EnforcementMode) String() string {
 }
 
 func (EnforcementMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_surma_agent_v1_agent_proto_enumTypes[1].Descriptor()
+	return file_surma_agent_v1_agent_proto_enumTypes[2].Descriptor()
 }
 
 func (EnforcementMode) Type() protoreflect.EnumType {
-	return &file_surma_agent_v1_agent_proto_enumTypes[1]
+	return &file_surma_agent_v1_agent_proto_enumTypes[2]
 }
 
 func (x EnforcementMode) Number() protoreflect.EnumNumber {
@@ -120,7 +178,7 @@ func (x EnforcementMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use EnforcementMode.Descriptor instead.
 func (EnforcementMode) EnumDescriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{1}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{2}
 }
 
 // Whether the Network Agent has a working connection to the Firewall Helper.
@@ -166,11 +224,11 @@ func (x HelperState) String() string {
 }
 
 func (HelperState) Descriptor() protoreflect.EnumDescriptor {
-	return file_surma_agent_v1_agent_proto_enumTypes[2].Descriptor()
+	return file_surma_agent_v1_agent_proto_enumTypes[3].Descriptor()
 }
 
 func (HelperState) Type() protoreflect.EnumType {
-	return &file_surma_agent_v1_agent_proto_enumTypes[2]
+	return &file_surma_agent_v1_agent_proto_enumTypes[3]
 }
 
 func (x HelperState) Number() protoreflect.EnumNumber {
@@ -179,7 +237,7 @@ func (x HelperState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HelperState.Descriptor instead.
 func (HelperState) EnumDescriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{2}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{3}
 }
 
 // Agent to controller.
@@ -191,6 +249,8 @@ type ConnectRequest struct {
 	//	*ConnectRequest_Heartbeat
 	//	*ConnectRequest_CertRenewalRequest
 	//	*ConnectRequest_Pong
+	//	*ConnectRequest_ContinuityShow
+	//	*ConnectRequest_ContinuityResult
 	Body          isConnectRequest_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -269,6 +329,24 @@ func (x *ConnectRequest) GetPong() *Pong {
 	return nil
 }
 
+func (x *ConnectRequest) GetContinuityShow() *ContinuityShow {
+	if x != nil {
+		if x, ok := x.Body.(*ConnectRequest_ContinuityShow); ok {
+			return x.ContinuityShow
+		}
+	}
+	return nil
+}
+
+func (x *ConnectRequest) GetContinuityResult() *ContinuityResult {
+	if x != nil {
+		if x, ok := x.Body.(*ConnectRequest_ContinuityResult); ok {
+			return x.ContinuityResult
+		}
+	}
+	return nil
+}
+
 type isConnectRequest_Body interface {
 	isConnectRequest_Body()
 }
@@ -289,6 +367,14 @@ type ConnectRequest_Pong struct {
 	Pong *Pong `protobuf:"bytes,4,opt,name=pong,proto3,oneof"`
 }
 
+type ConnectRequest_ContinuityShow struct {
+	ContinuityShow *ContinuityShow `protobuf:"bytes,5,opt,name=continuity_show,json=continuityShow,proto3,oneof"`
+}
+
+type ConnectRequest_ContinuityResult struct {
+	ContinuityResult *ContinuityResult `protobuf:"bytes,6,opt,name=continuity_result,json=continuityResult,proto3,oneof"`
+}
+
 func (*ConnectRequest_Status) isConnectRequest_Body() {}
 
 func (*ConnectRequest_Heartbeat) isConnectRequest_Body() {}
@@ -297,8 +383,13 @@ func (*ConnectRequest_CertRenewalRequest) isConnectRequest_Body() {}
 
 func (*ConnectRequest_Pong) isConnectRequest_Body() {}
 
+func (*ConnectRequest_ContinuityShow) isConnectRequest_Body() {}
+
+func (*ConnectRequest_ContinuityResult) isConnectRequest_Body() {}
+
 // Controller to agent. An agent that receives a message with no body set (a
-// type it does not know) ignores it and reports it in AgentStatus.errors.
+// type it does not know) ignores it and reports it in AgentStatus.errors,
+// except before the continuity check has ended, where it closes the stream.
 type ConnectResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Body:
@@ -307,6 +398,8 @@ type ConnectResponse struct {
 	//	*ConnectResponse_Heartbeat
 	//	*ConnectResponse_CertRenewalResponse
 	//	*ConnectResponse_Ping
+	//	*ConnectResponse_ContinuityQuery
+	//	*ConnectResponse_ContinuityIssue
 	Body          isConnectResponse_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -385,6 +478,24 @@ func (x *ConnectResponse) GetPing() *Ping {
 	return nil
 }
 
+func (x *ConnectResponse) GetContinuityQuery() *ContinuityQuery {
+	if x != nil {
+		if x, ok := x.Body.(*ConnectResponse_ContinuityQuery); ok {
+			return x.ContinuityQuery
+		}
+	}
+	return nil
+}
+
+func (x *ConnectResponse) GetContinuityIssue() *ContinuityIssue {
+	if x != nil {
+		if x, ok := x.Body.(*ConnectResponse_ContinuityIssue); ok {
+			return x.ContinuityIssue
+		}
+	}
+	return nil
+}
+
 type isConnectResponse_Body interface {
 	isConnectResponse_Body()
 }
@@ -405,6 +516,14 @@ type ConnectResponse_Ping struct {
 	Ping *Ping `protobuf:"bytes,4,opt,name=ping,proto3,oneof"`
 }
 
+type ConnectResponse_ContinuityQuery struct {
+	ContinuityQuery *ContinuityQuery `protobuf:"bytes,5,opt,name=continuity_query,json=continuityQuery,proto3,oneof"`
+}
+
+type ConnectResponse_ContinuityIssue struct {
+	ContinuityIssue *ContinuityIssue `protobuf:"bytes,6,opt,name=continuity_issue,json=continuityIssue,proto3,oneof"`
+}
+
 func (*ConnectResponse_PolicySnapshot) isConnectResponse_Body() {}
 
 func (*ConnectResponse_Heartbeat) isConnectResponse_Body() {}
@@ -412,6 +531,236 @@ func (*ConnectResponse_Heartbeat) isConnectResponse_Body() {}
 func (*ConnectResponse_CertRenewalResponse) isConnectResponse_Body() {}
 
 func (*ConnectResponse_Ping) isConnectResponse_Body() {}
+
+func (*ConnectResponse_ContinuityQuery) isConnectResponse_Body() {}
+
+func (*ConnectResponse_ContinuityIssue) isConnectResponse_Body() {}
+
+// The first message on every stream. It asks for the continuity value and says
+// that the controller has accepted the agent's certificate: an agent that
+// connected with renewed credentials now puts them in the place of the old
+// ones (ADR 0006, D15). It has no fields.
+type ContinuityQuery struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ContinuityQuery) Reset() {
+	*x = ContinuityQuery{}
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ContinuityQuery) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ContinuityQuery) ProtoMessage() {}
+
+func (x *ContinuityQuery) ProtoReflect() protoreflect.Message {
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ContinuityQuery.ProtoReflect.Descriptor instead.
+func (*ContinuityQuery) Descriptor() ([]byte, []int) {
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{2}
+}
+
+// The controller treats a message that breaks a rule below as
+// CONTINUITY_STATE_UNUSABLE.
+type ContinuityShow struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	State ContinuityState        `protobuf:"varint,1,opt,name=state,proto3,enum=surma.agent.v1.ContinuityState" json:"state,omitempty"`
+	// The counter received with the value, 1 to 2^62; 0 unless state is
+	// CONTINUITY_STATE_HELD. It is never a reason to accept a value.
+	Counter uint64 `protobuf:"varint,2,opt,name=counter,proto3" json:"counter,omitempty"`
+	// The value from the last ContinuityIssue that the agent has saved: exactly
+	// 32 bytes, or empty unless state is CONTINUITY_STATE_HELD. A secret: neither
+	// side logs it or puts it in an error.
+	Value         []byte `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ContinuityShow) Reset() {
+	*x = ContinuityShow{}
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ContinuityShow) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ContinuityShow) ProtoMessage() {}
+
+func (x *ContinuityShow) ProtoReflect() protoreflect.Message {
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ContinuityShow.ProtoReflect.Descriptor instead.
+func (*ContinuityShow) Descriptor() ([]byte, []int) {
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ContinuityShow) GetState() ContinuityState {
+	if x != nil {
+		return x.State
+	}
+	return ContinuityState_CONTINUITY_STATE_UNSPECIFIED
+}
+
+func (x *ContinuityShow) GetCounter() uint64 {
+	if x != nil {
+		return x.Counter
+	}
+	return 0
+}
+
+func (x *ContinuityShow) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+// A new continuity value. The agent saves it durably (ADR 0006, D10) and then
+// answers with ContinuityResult. It does so whenever this message arrives, not
+// only at the start of a stream. It closes the stream if a field is not valid.
+type ContinuityIssue struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 1 to 2^62. The agent checks this range and nothing else: the counter is
+	// normally higher than in earlier issues, but not always after the
+	// controller's database was restored.
+	Counter uint64 `protobuf:"varint,1,opt,name=counter,proto3" json:"counter,omitempty"`
+	// Exactly 32 random bytes. A secret, as in ContinuityShow.
+	Value         []byte `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ContinuityIssue) Reset() {
+	*x = ContinuityIssue{}
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ContinuityIssue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ContinuityIssue) ProtoMessage() {}
+
+func (x *ContinuityIssue) ProtoReflect() protoreflect.Message {
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ContinuityIssue.ProtoReflect.Descriptor instead.
+func (*ContinuityIssue) Descriptor() ([]byte, []int) {
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ContinuityIssue) GetCounter() uint64 {
+	if x != nil {
+		return x.Counter
+	}
+	return 0
+}
+
+func (x *ContinuityIssue) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+// The agent's answer to ContinuityIssue. Once it has recorded a result with
+// stored set to true, the controller accepts only the new value. After a result
+// with stored set to false, the agent tries again to save the same value, and
+// sends a second result on the same stream if that works (ADR 0006, D11).
+type ContinuityResult struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The counter from the ContinuityIssue.
+	Counter uint64 `protobuf:"varint,1,opt,name=counter,proto3" json:"counter,omitempty"`
+	// True only if the value is saved and synced, directory included. False, for
+	// example on a full disk: the old value stays valid, the host gets rulesets
+	// but no renewed certificate, and the controller alerts an operator.
+	Stored        bool `protobuf:"varint,2,opt,name=stored,proto3" json:"stored,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ContinuityResult) Reset() {
+	*x = ContinuityResult{}
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ContinuityResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ContinuityResult) ProtoMessage() {}
+
+func (x *ContinuityResult) ProtoReflect() protoreflect.Message {
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ContinuityResult.ProtoReflect.Descriptor instead.
+func (*ContinuityResult) Descriptor() ([]byte, []int) {
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ContinuityResult) GetCounter() uint64 {
+	if x != nil {
+		return x.Counter
+	}
+	return 0
+}
+
+func (x *ContinuityResult) GetStored() bool {
+	if x != nil {
+		return x.Stored
+	}
+	return false
+}
 
 // A complete, signed ruleset for this host.
 type PolicySnapshot struct {
@@ -431,7 +780,7 @@ type PolicySnapshot struct {
 
 func (x *PolicySnapshot) Reset() {
 	*x = PolicySnapshot{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[2]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -443,7 +792,7 @@ func (x *PolicySnapshot) String() string {
 func (*PolicySnapshot) ProtoMessage() {}
 
 func (x *PolicySnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[2]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -456,7 +805,7 @@ func (x *PolicySnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicySnapshot.ProtoReflect.Descriptor instead.
 func (*PolicySnapshot) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{2}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *PolicySnapshot) GetRuleset() []byte {
@@ -480,9 +829,10 @@ func (x *PolicySnapshot) GetCompiledAtUnixMillis() int64 {
 	return 0
 }
 
-// What the helper reports (fields 1 to 11) is current only while helper_state
-// is HELPER_STATE_CONNECTED. In every other state, host_protected is false and
-// the other fields hold the last known values, or are unset if there are none.
+// What the helper reports (fields 1 to 11 and 19) is current only while
+// helper_state is HELPER_STATE_CONNECTED. In every other state, host_protected is
+// false and the other fields hold the last known values, or are unset if there
+// are none.
 // The controller then shows the host's protection as unknown and sends no
 // PolicySnapshot. When the agent loses a connection it has reported as
 // HELPER_STATE_CONNECTED, it closes the stream and opens a new one
@@ -518,13 +868,18 @@ type AgentStatus struct {
 	KernelVersion   string          `protobuf:"bytes,16,opt,name=kernel_version,json=kernelVersion,proto3" json:"kernel_version,omitempty"`
 	UptimeSeconds   uint64          `protobuf:"varint,17,opt,name=uptime_seconds,json=uptimeSeconds,proto3" json:"uptime_seconds,omitempty"`
 	HelperState     HelperState     `protobuf:"varint,18,opt,name=helper_state,json=helperState,proto3,enum=surma.agent.v1.HelperState" json:"helper_state,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The digest of the active ruleset as the helper reports it (spec §19 Status,
+	// ruleset_digest): 32 bytes, or empty if no ruleset is active. The controller
+	// shows a host as compliant only if this and active_generation are those of
+	// the desired ruleset (ADR 0006, D16). Any other length counts as empty.
+	ActiveRulesetDigest []byte `protobuf:"bytes,19,opt,name=active_ruleset_digest,json=activeRulesetDigest,proto3" json:"active_ruleset_digest,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *AgentStatus) Reset() {
 	*x = AgentStatus{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[3]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -536,7 +891,7 @@ func (x *AgentStatus) String() string {
 func (*AgentStatus) ProtoMessage() {}
 
 func (x *AgentStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[3]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -549,7 +904,7 @@ func (x *AgentStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentStatus.ProtoReflect.Descriptor instead.
 func (*AgentStatus) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{3}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *AgentStatus) GetActiveGeneration() uint64 {
@@ -678,6 +1033,13 @@ func (x *AgentStatus) GetHelperState() HelperState {
 	return HelperState_HELPER_STATE_UNSPECIFIED
 }
 
+func (x *AgentStatus) GetActiveRulesetDigest() []byte {
+	if x != nil {
+		return x.ActiveRulesetDigest
+	}
+	return nil
+}
+
 type Drift struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Detected bool                   `protobuf:"varint,1,opt,name=detected,proto3" json:"detected,omitempty"`
@@ -689,7 +1051,7 @@ type Drift struct {
 
 func (x *Drift) Reset() {
 	*x = Drift{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[4]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -701,7 +1063,7 @@ func (x *Drift) String() string {
 func (*Drift) ProtoMessage() {}
 
 func (x *Drift) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[4]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -714,7 +1076,7 @@ func (x *Drift) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Drift.ProtoReflect.Descriptor instead.
 func (*Drift) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{4}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Drift) GetDetected() bool {
@@ -746,7 +1108,7 @@ type Limits struct {
 
 func (x *Limits) Reset() {
 	*x = Limits{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[5]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -758,7 +1120,7 @@ func (x *Limits) String() string {
 func (*Limits) ProtoMessage() {}
 
 func (x *Limits) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[5]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -771,7 +1133,7 @@ func (x *Limits) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Limits.ProtoReflect.Descriptor instead.
 func (*Limits) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{5}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Limits) GetMaxSets() uint32 {
@@ -815,7 +1177,7 @@ type AgentError struct {
 
 func (x *AgentError) Reset() {
 	*x = AgentError{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[6]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -827,7 +1189,7 @@ func (x *AgentError) String() string {
 func (*AgentError) ProtoMessage() {}
 
 func (x *AgentError) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[6]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -840,7 +1202,7 @@ func (x *AgentError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentError.ProtoReflect.Descriptor instead.
 func (*AgentError) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{6}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *AgentError) GetCode() string {
@@ -874,7 +1236,7 @@ type ConntrackUsage struct {
 
 func (x *ConntrackUsage) Reset() {
 	*x = ConntrackUsage{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[7]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -886,7 +1248,7 @@ func (x *ConntrackUsage) String() string {
 func (*ConntrackUsage) ProtoMessage() {}
 
 func (x *ConntrackUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[7]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -899,7 +1261,7 @@ func (x *ConntrackUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConntrackUsage.ProtoReflect.Descriptor instead.
 func (*ConntrackUsage) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{7}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ConntrackUsage) GetEntries() uint64 {
@@ -928,7 +1290,7 @@ type Heartbeat struct {
 
 func (x *Heartbeat) Reset() {
 	*x = Heartbeat{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[8]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -940,7 +1302,7 @@ func (x *Heartbeat) String() string {
 func (*Heartbeat) ProtoMessage() {}
 
 func (x *Heartbeat) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[8]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -953,7 +1315,7 @@ func (x *Heartbeat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Heartbeat.ProtoReflect.Descriptor instead.
 func (*Heartbeat) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{8}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Heartbeat) GetSentAtUnixMillis() int64 {
@@ -982,7 +1344,7 @@ type Ping struct {
 
 func (x *Ping) Reset() {
 	*x = Ping{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[9]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -994,7 +1356,7 @@ func (x *Ping) String() string {
 func (*Ping) ProtoMessage() {}
 
 func (x *Ping) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[9]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1007,7 +1369,7 @@ func (x *Ping) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ping.ProtoReflect.Descriptor instead.
 func (*Ping) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{9}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *Ping) GetNonce() uint64 {
@@ -1028,7 +1390,7 @@ type Pong struct {
 
 func (x *Pong) Reset() {
 	*x = Pong{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[10]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1040,7 +1402,7 @@ func (x *Pong) String() string {
 func (*Pong) ProtoMessage() {}
 
 func (x *Pong) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[10]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1053,7 +1415,7 @@ func (x *Pong) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Pong.ProtoReflect.Descriptor instead.
 func (*Pong) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{10}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *Pong) GetNonce() uint64 {
@@ -1070,6 +1432,10 @@ func (x *Pong) GetActiveGeneration() uint64 {
 	return 0
 }
 
+// The controller issues a certificate only if this stream is still the host's,
+// its continuity value is confirmed, and its own certificate is neither revoked
+// nor expired and carries the host's present host ID (ADR 0006, D16). The agent
+// does not send this while its last ContinuityResult has stored set to false.
 type CertRenewalRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// PKCS#10 CSR, DER, for a newly generated key pair.
@@ -1080,7 +1446,7 @@ type CertRenewalRequest struct {
 
 func (x *CertRenewalRequest) Reset() {
 	*x = CertRenewalRequest{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[11]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1092,7 +1458,7 @@ func (x *CertRenewalRequest) String() string {
 func (*CertRenewalRequest) ProtoMessage() {}
 
 func (x *CertRenewalRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[11]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1105,7 +1471,7 @@ func (x *CertRenewalRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertRenewalRequest.ProtoReflect.Descriptor instead.
 func (*CertRenewalRequest) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{11}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *CertRenewalRequest) GetCsr() []byte {
@@ -1115,17 +1481,26 @@ func (x *CertRenewalRequest) GetCsr() []byte {
 	return nil
 }
 
+// The agent saves key, certificate and chain as one file, syncs it, and opens a
+// new stream with them. It keeps the old ones until ContinuityQuery arrives on
+// that stream (ADR 0006, D15).
+//
+// If certificate is empty, the renewal is declined for now. The stream stays
+// open, and the agent keeps its credentials (ADR 0006, D16).
 type CertRenewalResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Certificate   []byte                 `protobuf:"bytes,1,opt,name=certificate,proto3" json:"certificate,omitempty"`
-	CaChain       [][]byte               `protobuf:"bytes,2,rep,name=ca_chain,json=caChain,proto3" json:"ca_chain,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Certificate []byte                 `protobuf:"bytes,1,opt,name=certificate,proto3" json:"certificate,omitempty"`
+	CaChain     [][]byte               `protobuf:"bytes,2,rep,name=ca_chain,json=caChain,proto3" json:"ca_chain,omitempty"`
+	// Used only if certificate is empty: the seconds after which the agent may ask
+	// again. The agent takes a value below 60 as 60 and one above 86400 as 86400.
+	RetryAfterSeconds uint32 `protobuf:"varint,3,opt,name=retry_after_seconds,json=retryAfterSeconds,proto3" json:"retry_after_seconds,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CertRenewalResponse) Reset() {
 	*x = CertRenewalResponse{}
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[12]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1137,7 +1512,7 @@ func (x *CertRenewalResponse) String() string {
 func (*CertRenewalResponse) ProtoMessage() {}
 
 func (x *CertRenewalResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_surma_agent_v1_agent_proto_msgTypes[12]
+	mi := &file_surma_agent_v1_agent_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1150,7 +1525,7 @@ func (x *CertRenewalResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertRenewalResponse.ProtoReflect.Descriptor instead.
 func (*CertRenewalResponse) Descriptor() ([]byte, []int) {
-	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{12}
+	return file_surma_agent_v1_agent_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CertRenewalResponse) GetCertificate() []byte {
@@ -1167,27 +1542,49 @@ func (x *CertRenewalResponse) GetCaChain() [][]byte {
 	return nil
 }
 
+func (x *CertRenewalResponse) GetRetryAfterSeconds() uint32 {
+	if x != nil {
+		return x.RetryAfterSeconds
+	}
+	return 0
+}
+
 var File_surma_agent_v1_agent_proto protoreflect.FileDescriptor
 
 const file_surma_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
-	"\x1asurma/agent/v1/agent.proto\x12\x0esurma.agent.v1\"\x8e\x02\n" +
+	"\x1asurma/agent/v1/agent.proto\x12\x0esurma.agent.v1\"\xaa\x03\n" +
 	"\x0eConnectRequest\x125\n" +
 	"\x06status\x18\x01 \x01(\v2\x1b.surma.agent.v1.AgentStatusH\x00R\x06status\x129\n" +
 	"\theartbeat\x18\x02 \x01(\v2\x19.surma.agent.v1.HeartbeatH\x00R\theartbeat\x12V\n" +
 	"\x14cert_renewal_request\x18\x03 \x01(\v2\".surma.agent.v1.CertRenewalRequestH\x00R\x12certRenewalRequest\x12*\n" +
-	"\x04pong\x18\x04 \x01(\v2\x14.surma.agent.v1.PongH\x00R\x04pongB\x06\n" +
-	"\x04body\"\xa6\x02\n" +
+	"\x04pong\x18\x04 \x01(\v2\x14.surma.agent.v1.PongH\x00R\x04pong\x12I\n" +
+	"\x0fcontinuity_show\x18\x05 \x01(\v2\x1e.surma.agent.v1.ContinuityShowH\x00R\x0econtinuityShow\x12O\n" +
+	"\x11continuity_result\x18\x06 \x01(\v2 .surma.agent.v1.ContinuityResultH\x00R\x10continuityResultB\x06\n" +
+	"\x04body\"\xc2\x03\n" +
 	"\x0fConnectResponse\x12I\n" +
 	"\x0fpolicy_snapshot\x18\x01 \x01(\v2\x1e.surma.agent.v1.PolicySnapshotH\x00R\x0epolicySnapshot\x129\n" +
 	"\theartbeat\x18\x02 \x01(\v2\x19.surma.agent.v1.HeartbeatH\x00R\theartbeat\x12Y\n" +
 	"\x15cert_renewal_response\x18\x03 \x01(\v2#.surma.agent.v1.CertRenewalResponseH\x00R\x13certRenewalResponse\x12*\n" +
-	"\x04ping\x18\x04 \x01(\v2\x14.surma.agent.v1.PingH\x00R\x04pingB\x06\n" +
-	"\x04body\"\x7f\n" +
+	"\x04ping\x18\x04 \x01(\v2\x14.surma.agent.v1.PingH\x00R\x04ping\x12L\n" +
+	"\x10continuity_query\x18\x05 \x01(\v2\x1f.surma.agent.v1.ContinuityQueryH\x00R\x0fcontinuityQuery\x12L\n" +
+	"\x10continuity_issue\x18\x06 \x01(\v2\x1f.surma.agent.v1.ContinuityIssueH\x00R\x0fcontinuityIssueB\x06\n" +
+	"\x04body\"\x11\n" +
+	"\x0fContinuityQuery\"w\n" +
+	"\x0eContinuityShow\x125\n" +
+	"\x05state\x18\x01 \x01(\x0e2\x1f.surma.agent.v1.ContinuityStateR\x05state\x12\x18\n" +
+	"\acounter\x18\x02 \x01(\x04R\acounter\x12\x14\n" +
+	"\x05value\x18\x03 \x01(\fR\x05value\"A\n" +
+	"\x0fContinuityIssue\x12\x18\n" +
+	"\acounter\x18\x01 \x01(\x04R\acounter\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"D\n" +
+	"\x10ContinuityResult\x12\x18\n" +
+	"\acounter\x18\x01 \x01(\x04R\acounter\x12\x16\n" +
+	"\x06stored\x18\x02 \x01(\bR\x06stored\"\x7f\n" +
 	"\x0ePolicySnapshot\x12\x18\n" +
 	"\aruleset\x18\x01 \x01(\fR\aruleset\x12\x1c\n" +
 	"\tsignature\x18\x02 \x01(\fR\tsignature\x125\n" +
-	"\x17compiled_at_unix_millis\x18\x03 \x01(\x03R\x14compiledAtUnixMillis\"\xeb\x06\n" +
+	"\x17compiled_at_unix_millis\x18\x03 \x01(\x03R\x14compiledAtUnixMillis\"\x9f\a\n" +
 	"\vAgentStatus\x12+\n" +
 	"\x11active_generation\x18\x01 \x01(\x04R\x10activeGeneration\x12;\n" +
 	"\vtable_state\x18\x02 \x01(\x0e2\x1a.surma.agent.v1.TableStateR\n" +
@@ -1208,7 +1605,8 @@ const file_surma_agent_v1_agent_proto_rawDesc = "" +
 	"\x10nftables_version\x18\x0f \x01(\tR\x0fnftablesVersion\x12%\n" +
 	"\x0ekernel_version\x18\x10 \x01(\tR\rkernelVersion\x12%\n" +
 	"\x0euptime_seconds\x18\x11 \x01(\x04R\ruptimeSeconds\x12>\n" +
-	"\fhelper_state\x18\x12 \x01(\x0e2\x1b.surma.agent.v1.HelperStateR\vhelperState\"=\n" +
+	"\fhelper_state\x18\x12 \x01(\x0e2\x1b.surma.agent.v1.HelperStateR\vhelperState\x122\n" +
+	"\x15active_ruleset_digest\x18\x13 \x01(\fR\x13activeRulesetDigest\"=\n" +
 	"\x05Drift\x12\x1a\n" +
 	"\bdetected\x18\x01 \x01(\bR\bdetected\x12\x18\n" +
 	"\asummary\x18\x02 \x01(\tR\asummary\"\x90\x01\n" +
@@ -1235,10 +1633,16 @@ const file_surma_agent_v1_agent_proto_rawDesc = "" +
 	"\x05nonce\x18\x01 \x01(\x04R\x05nonce\x12+\n" +
 	"\x11active_generation\x18\x02 \x01(\x04R\x10activeGeneration\"&\n" +
 	"\x12CertRenewalRequest\x12\x10\n" +
-	"\x03csr\x18\x01 \x01(\fR\x03csr\"R\n" +
+	"\x03csr\x18\x01 \x01(\fR\x03csr\"\x82\x01\n" +
 	"\x13CertRenewalResponse\x12 \n" +
 	"\vcertificate\x18\x01 \x01(\fR\vcertificate\x12\x19\n" +
-	"\bca_chain\x18\x02 \x03(\fR\acaChain*{\n" +
+	"\bca_chain\x18\x02 \x03(\fR\acaChain\x12.\n" +
+	"\x13retry_after_seconds\x18\x03 \x01(\rR\x11retryAfterSeconds*\x8a\x01\n" +
+	"\x0fContinuityState\x12 \n" +
+	"\x1cCONTINUITY_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15CONTINUITY_STATE_HELD\x10\x01\x12\x1b\n" +
+	"\x17CONTINUITY_STATE_ABSENT\x10\x02\x12\x1d\n" +
+	"\x19CONTINUITY_STATE_UNUSABLE\x10\x03*{\n" +
 	"\n" +
 	"TableState\x12\x1b\n" +
 	"\x17TABLE_STATE_UNSPECIFIED\x10\x00\x12\x17\n" +
@@ -1269,49 +1673,59 @@ func file_surma_agent_v1_agent_proto_rawDescGZIP() []byte {
 	return file_surma_agent_v1_agent_proto_rawDescData
 }
 
-var file_surma_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_surma_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_surma_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_surma_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_surma_agent_v1_agent_proto_goTypes = []any{
-	(TableState)(0),             // 0: surma.agent.v1.TableState
-	(EnforcementMode)(0),        // 1: surma.agent.v1.EnforcementMode
-	(HelperState)(0),            // 2: surma.agent.v1.HelperState
-	(*ConnectRequest)(nil),      // 3: surma.agent.v1.ConnectRequest
-	(*ConnectResponse)(nil),     // 4: surma.agent.v1.ConnectResponse
-	(*PolicySnapshot)(nil),      // 5: surma.agent.v1.PolicySnapshot
-	(*AgentStatus)(nil),         // 6: surma.agent.v1.AgentStatus
-	(*Drift)(nil),               // 7: surma.agent.v1.Drift
-	(*Limits)(nil),              // 8: surma.agent.v1.Limits
-	(*AgentError)(nil),          // 9: surma.agent.v1.AgentError
-	(*ConntrackUsage)(nil),      // 10: surma.agent.v1.ConntrackUsage
-	(*Heartbeat)(nil),           // 11: surma.agent.v1.Heartbeat
-	(*Ping)(nil),                // 12: surma.agent.v1.Ping
-	(*Pong)(nil),                // 13: surma.agent.v1.Pong
-	(*CertRenewalRequest)(nil),  // 14: surma.agent.v1.CertRenewalRequest
-	(*CertRenewalResponse)(nil), // 15: surma.agent.v1.CertRenewalResponse
+	(ContinuityState)(0),        // 0: surma.agent.v1.ContinuityState
+	(TableState)(0),             // 1: surma.agent.v1.TableState
+	(EnforcementMode)(0),        // 2: surma.agent.v1.EnforcementMode
+	(HelperState)(0),            // 3: surma.agent.v1.HelperState
+	(*ConnectRequest)(nil),      // 4: surma.agent.v1.ConnectRequest
+	(*ConnectResponse)(nil),     // 5: surma.agent.v1.ConnectResponse
+	(*ContinuityQuery)(nil),     // 6: surma.agent.v1.ContinuityQuery
+	(*ContinuityShow)(nil),      // 7: surma.agent.v1.ContinuityShow
+	(*ContinuityIssue)(nil),     // 8: surma.agent.v1.ContinuityIssue
+	(*ContinuityResult)(nil),    // 9: surma.agent.v1.ContinuityResult
+	(*PolicySnapshot)(nil),      // 10: surma.agent.v1.PolicySnapshot
+	(*AgentStatus)(nil),         // 11: surma.agent.v1.AgentStatus
+	(*Drift)(nil),               // 12: surma.agent.v1.Drift
+	(*Limits)(nil),              // 13: surma.agent.v1.Limits
+	(*AgentError)(nil),          // 14: surma.agent.v1.AgentError
+	(*ConntrackUsage)(nil),      // 15: surma.agent.v1.ConntrackUsage
+	(*Heartbeat)(nil),           // 16: surma.agent.v1.Heartbeat
+	(*Ping)(nil),                // 17: surma.agent.v1.Ping
+	(*Pong)(nil),                // 18: surma.agent.v1.Pong
+	(*CertRenewalRequest)(nil),  // 19: surma.agent.v1.CertRenewalRequest
+	(*CertRenewalResponse)(nil), // 20: surma.agent.v1.CertRenewalResponse
 }
 var file_surma_agent_v1_agent_proto_depIdxs = []int32{
-	6,  // 0: surma.agent.v1.ConnectRequest.status:type_name -> surma.agent.v1.AgentStatus
-	11, // 1: surma.agent.v1.ConnectRequest.heartbeat:type_name -> surma.agent.v1.Heartbeat
-	14, // 2: surma.agent.v1.ConnectRequest.cert_renewal_request:type_name -> surma.agent.v1.CertRenewalRequest
-	13, // 3: surma.agent.v1.ConnectRequest.pong:type_name -> surma.agent.v1.Pong
-	5,  // 4: surma.agent.v1.ConnectResponse.policy_snapshot:type_name -> surma.agent.v1.PolicySnapshot
-	11, // 5: surma.agent.v1.ConnectResponse.heartbeat:type_name -> surma.agent.v1.Heartbeat
-	15, // 6: surma.agent.v1.ConnectResponse.cert_renewal_response:type_name -> surma.agent.v1.CertRenewalResponse
-	12, // 7: surma.agent.v1.ConnectResponse.ping:type_name -> surma.agent.v1.Ping
-	0,  // 8: surma.agent.v1.AgentStatus.table_state:type_name -> surma.agent.v1.TableState
-	1,  // 9: surma.agent.v1.AgentStatus.enforcement_mode:type_name -> surma.agent.v1.EnforcementMode
-	7,  // 10: surma.agent.v1.AgentStatus.drift:type_name -> surma.agent.v1.Drift
-	8,  // 11: surma.agent.v1.AgentStatus.limits:type_name -> surma.agent.v1.Limits
-	9,  // 12: surma.agent.v1.AgentStatus.errors:type_name -> surma.agent.v1.AgentError
-	10, // 13: surma.agent.v1.AgentStatus.conntrack:type_name -> surma.agent.v1.ConntrackUsage
-	2,  // 14: surma.agent.v1.AgentStatus.helper_state:type_name -> surma.agent.v1.HelperState
-	3,  // 15: surma.agent.v1.AgentService.Connect:input_type -> surma.agent.v1.ConnectRequest
-	4,  // 16: surma.agent.v1.AgentService.Connect:output_type -> surma.agent.v1.ConnectResponse
-	16, // [16:17] is the sub-list for method output_type
-	15, // [15:16] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	11, // 0: surma.agent.v1.ConnectRequest.status:type_name -> surma.agent.v1.AgentStatus
+	16, // 1: surma.agent.v1.ConnectRequest.heartbeat:type_name -> surma.agent.v1.Heartbeat
+	19, // 2: surma.agent.v1.ConnectRequest.cert_renewal_request:type_name -> surma.agent.v1.CertRenewalRequest
+	18, // 3: surma.agent.v1.ConnectRequest.pong:type_name -> surma.agent.v1.Pong
+	7,  // 4: surma.agent.v1.ConnectRequest.continuity_show:type_name -> surma.agent.v1.ContinuityShow
+	9,  // 5: surma.agent.v1.ConnectRequest.continuity_result:type_name -> surma.agent.v1.ContinuityResult
+	10, // 6: surma.agent.v1.ConnectResponse.policy_snapshot:type_name -> surma.agent.v1.PolicySnapshot
+	16, // 7: surma.agent.v1.ConnectResponse.heartbeat:type_name -> surma.agent.v1.Heartbeat
+	20, // 8: surma.agent.v1.ConnectResponse.cert_renewal_response:type_name -> surma.agent.v1.CertRenewalResponse
+	17, // 9: surma.agent.v1.ConnectResponse.ping:type_name -> surma.agent.v1.Ping
+	6,  // 10: surma.agent.v1.ConnectResponse.continuity_query:type_name -> surma.agent.v1.ContinuityQuery
+	8,  // 11: surma.agent.v1.ConnectResponse.continuity_issue:type_name -> surma.agent.v1.ContinuityIssue
+	0,  // 12: surma.agent.v1.ContinuityShow.state:type_name -> surma.agent.v1.ContinuityState
+	1,  // 13: surma.agent.v1.AgentStatus.table_state:type_name -> surma.agent.v1.TableState
+	2,  // 14: surma.agent.v1.AgentStatus.enforcement_mode:type_name -> surma.agent.v1.EnforcementMode
+	12, // 15: surma.agent.v1.AgentStatus.drift:type_name -> surma.agent.v1.Drift
+	13, // 16: surma.agent.v1.AgentStatus.limits:type_name -> surma.agent.v1.Limits
+	14, // 17: surma.agent.v1.AgentStatus.errors:type_name -> surma.agent.v1.AgentError
+	15, // 18: surma.agent.v1.AgentStatus.conntrack:type_name -> surma.agent.v1.ConntrackUsage
+	3,  // 19: surma.agent.v1.AgentStatus.helper_state:type_name -> surma.agent.v1.HelperState
+	4,  // 20: surma.agent.v1.AgentService.Connect:input_type -> surma.agent.v1.ConnectRequest
+	5,  // 21: surma.agent.v1.AgentService.Connect:output_type -> surma.agent.v1.ConnectResponse
+	21, // [21:22] is the sub-list for method output_type
+	20, // [20:21] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_surma_agent_v1_agent_proto_init() }
@@ -1324,20 +1738,24 @@ func file_surma_agent_v1_agent_proto_init() {
 		(*ConnectRequest_Heartbeat)(nil),
 		(*ConnectRequest_CertRenewalRequest)(nil),
 		(*ConnectRequest_Pong)(nil),
+		(*ConnectRequest_ContinuityShow)(nil),
+		(*ConnectRequest_ContinuityResult)(nil),
 	}
 	file_surma_agent_v1_agent_proto_msgTypes[1].OneofWrappers = []any{
 		(*ConnectResponse_PolicySnapshot)(nil),
 		(*ConnectResponse_Heartbeat)(nil),
 		(*ConnectResponse_CertRenewalResponse)(nil),
 		(*ConnectResponse_Ping)(nil),
+		(*ConnectResponse_ContinuityQuery)(nil),
+		(*ConnectResponse_ContinuityIssue)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_surma_agent_v1_agent_proto_rawDesc), len(file_surma_agent_v1_agent_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   13,
+			NumEnums:      4,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

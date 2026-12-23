@@ -37,6 +37,31 @@ const (
 type AgentServiceClient interface {
 	// Connect opens the long-lived bidirectional stream. The host's identity is
 	// taken from the client certificate; no message carries a host ID.
+	//
+	// Every stream begins with the continuity check, which notices two machines
+	// that use one certificate (ADR 0006, D9):
+	//
+	//   controller: ContinuityQuery
+	//   agent:      ContinuityShow
+	//   controller: ContinuityIssue
+	//   agent:      ContinuityResult
+	//
+	// Neither side sends anything else before the check has ended. For the agent
+	// it ends when it has sent its ContinuityResult; the first AgentStatus may
+	// follow at once. For the controller it ends when it has recorded that result.
+	// Until then it does not handle later messages, which is not an error, and
+	// sends none.
+	//
+	// The controller ends a stream with UNAVAILABLE if the agent should try again
+	// with its usual backoff, and with PERMISSION_DENIED if it refuses the host.
+	// This includes a certificate that is revoked or unknown: it is refused here
+	// and not in the TLS handshake, before any message is read. An expired one
+	// already fails the handshake (ADR 0006, D3). The agent treats every other
+	// status like UNAVAILABLE. A connection carries one stream only and is closed
+	// when that has ended.
+	// The message that comes with PERMISSION_DENIED is "refused " and a reference
+	// of 16 lower-case hexadecimal digits, which the agent logs. A refused agent
+	// keeps its rules and tries again about every 60 seconds (ADR 0006, D4, D12).
 	Connect(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ConnectRequest, ConnectResponse], error)
 }
 
@@ -76,6 +101,31 @@ type AgentService_ConnectClient = grpc.BidiStreamingClient[ConnectRequest, Conne
 type AgentServiceServer interface {
 	// Connect opens the long-lived bidirectional stream. The host's identity is
 	// taken from the client certificate; no message carries a host ID.
+	//
+	// Every stream begins with the continuity check, which notices two machines
+	// that use one certificate (ADR 0006, D9):
+	//
+	//   controller: ContinuityQuery
+	//   agent:      ContinuityShow
+	//   controller: ContinuityIssue
+	//   agent:      ContinuityResult
+	//
+	// Neither side sends anything else before the check has ended. For the agent
+	// it ends when it has sent its ContinuityResult; the first AgentStatus may
+	// follow at once. For the controller it ends when it has recorded that result.
+	// Until then it does not handle later messages, which is not an error, and
+	// sends none.
+	//
+	// The controller ends a stream with UNAVAILABLE if the agent should try again
+	// with its usual backoff, and with PERMISSION_DENIED if it refuses the host.
+	// This includes a certificate that is revoked or unknown: it is refused here
+	// and not in the TLS handshake, before any message is read. An expired one
+	// already fails the handshake (ADR 0006, D3). The agent treats every other
+	// status like UNAVAILABLE. A connection carries one stream only and is closed
+	// when that has ended.
+	// The message that comes with PERMISSION_DENIED is "refused " and a reference
+	// of 16 lower-case hexadecimal digits, which the agent logs. A refused agent
+	// keeps its rules and tries again about every 60 seconds (ADR 0006, D4, D12).
 	Connect(grpc.BidiStreamingServer[ConnectRequest, ConnectResponse]) error
 	mustEmbedUnimplementedAgentServiceServer()
 }

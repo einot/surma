@@ -30,12 +30,19 @@ const (
 // TLS connections without a client certificate (ARCHITECTURE.md §9.1, §10.2).
 // It is the only RPC an agent can call before it has a certificate.
 type EnrollmentServiceClient interface {
-	// Enroll exchanges a single-use bootstrap token and a CSR for a client
-	// certificate. The controller never sees the agent's private key.
+	// Enroll exchanges a bootstrap token and a CSR for a client certificate. The
+	// controller never sees the agent's private key.
 	//
-	// The controller refuses every request with a used token. If the response is
-	// lost, the host therefore needs a new token from an administrator
-	// (ARCHITECTURE.md §10.2).
+	// A token gives one certificate to one key. If the response is lost, the
+	// agent sends the request again with the same token, key and host ID, and gets
+	// the same certificate, until that certificate has been used for the first
+	// time. Every other request with a used token is refused (ARCHITECTURE.md
+	// §10.2; ADR 0006, D1).
+	//
+	// Errors: UNAVAILABLE means try again later. PERMISSION_DENIED means refused,
+	// for whatever reason; its message is "refused " and a reference of 16
+	// lower-case hexadecimal digits, under which the audit log has the reason
+	// (ADR 0006, D4).
 	Enroll(ctx context.Context, in *EnrollRequest, opts ...grpc.CallOption) (*EnrollResponse, error)
 }
 
@@ -65,12 +72,19 @@ func (c *enrollmentServiceClient) Enroll(ctx context.Context, in *EnrollRequest,
 // TLS connections without a client certificate (ARCHITECTURE.md §9.1, §10.2).
 // It is the only RPC an agent can call before it has a certificate.
 type EnrollmentServiceServer interface {
-	// Enroll exchanges a single-use bootstrap token and a CSR for a client
-	// certificate. The controller never sees the agent's private key.
+	// Enroll exchanges a bootstrap token and a CSR for a client certificate. The
+	// controller never sees the agent's private key.
 	//
-	// The controller refuses every request with a used token. If the response is
-	// lost, the host therefore needs a new token from an administrator
-	// (ARCHITECTURE.md §10.2).
+	// A token gives one certificate to one key. If the response is lost, the
+	// agent sends the request again with the same token, key and host ID, and gets
+	// the same certificate, until that certificate has been used for the first
+	// time. Every other request with a used token is refused (ARCHITECTURE.md
+	// §10.2; ADR 0006, D1).
+	//
+	// Errors: UNAVAILABLE means try again later. PERMISSION_DENIED means refused,
+	// for whatever reason; its message is "refused " and a reference of 16
+	// lower-case hexadecimal digits, under which the audit log has the reason
+	// (ADR 0006, D4).
 	Enroll(context.Context, *EnrollRequest) (*EnrollResponse, error)
 	mustEmbedUnimplementedEnrollmentServiceServer()
 }
