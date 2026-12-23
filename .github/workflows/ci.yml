@@ -46,7 +46,7 @@ permissions: {}
 # up, and a newer waiting run would cancel an older one (ADR 0003,
 # assumption 50).
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && 'nightly' || github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -59,7 +59,7 @@ env:
 jobs:
   go:
     name: Go
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -108,7 +108,7 @@ jobs:
 
   rust:
     name: Rust
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -165,7 +165,7 @@ jobs:
   # others, must never be given a secret or a write permission.
   nftables:
     name: nftables (Tier 2)
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -225,7 +225,7 @@ jobs:
   fuzz:
     name: Rust fuzzing
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 30 }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 60 || 30 }}
     permissions:
       contents: read
     defaults:
@@ -235,7 +235,7 @@ jobs:
     env:
       FUZZ_TRIPLE: x86_64-unknown-linux-gnu
       FUZZ_TARGETS: ruleset_decode ruleset_verify ruleset_validator ipc_frame ipc_session nft_acks nft_events nft_marker nft_read agent_inputs saved_ruleset
-      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '160' || '30' }}
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '160' || '30' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -666,34 +666,3 @@ jobs:
             echo "mkdir -p agent/fuzz/regressions/$t && printf '%s\n' $hex > agent/fuzz/regressions/$t/$name.hex"
             echo "Then replay it as in docs/development.md, Fuzzing the Rust agent, Regression inputs."
           done
-
-  # TEMPORARY, for one run: shows which linker CI uses for the agent.
-  linker:
-    name: Linker (temporary)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: bash
-        working-directory: agent
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Toolchain
-        run: |
-          rustup toolchain install
-          rustc -vV
-          test "$(rustc --version | cut -d' ' -f2)" = "1.98.1"
-
-      - name: Build and inspect the agent
-        run: |
-          env | grep -E '^(RUSTFLAGS|CARGO_|CC|LD)' || true
-          cc --version
-          ld --version
-          cargo rustc --locked --release -p surma-agent --bin surma-agent -- --print link-args
-          readelf -p .comment target/release/surma-agent
-          readelf -d target/release/surma-agent
