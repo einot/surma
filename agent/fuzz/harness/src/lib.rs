@@ -1,10 +1,11 @@
 //! Harness for the Surma fuzz targets (ADR 0003): the input layouts; the
 //! oracles, which come from docs/linux-agent-security-spec.md §16-§24 for
-//! the IPC and ruleset targets and from §25, §27 and §42 and ADR 0002 for the
-//! nftables targets, and not from the crates under test; the seed corpora,
-//! generated from testdata/ruleset/vectors.txt, the worked examples of §24
-//! and the harness's own netlink writer; and the loader for the regression
-//! inputs in agent/fuzz/regressions/.
+//! the IPC and ruleset targets, from §25, §27 and §42 and ADR 0002 for the
+//! nftables targets, and from ADR 0004 D4 for `agent_inputs` and
+//! `saved_ruleset`, and not from the crates under test; the seed corpora,
+//! generated from testdata/ruleset/vectors.txt, the worked examples of §24,
+//! the harness's own netlink writer and the texts in `agent_seeds.rs`; and
+//! the loader for the regression inputs in agent/fuzz/regressions/.
 
 /// Reports an oracle violation. The message starts with `oracle:` and
 /// renders input bytes only as lowercase hex.
@@ -16,6 +17,8 @@ macro_rules! oracle {
     };
 }
 
+mod agent_inputs;
+mod agent_seeds;
 mod encode;
 mod examples;
 mod hex;
@@ -28,6 +31,7 @@ mod nft_read;
 mod nft_seeds;
 mod order;
 mod ruleset_oracles;
+mod saved_ruleset;
 mod selfcheck;
 mod session;
 mod spec;
@@ -46,8 +50,12 @@ pub use nft_marker::nft_marker;
 pub use nft_read::{CallResult, nft_read};
 pub use nft_seeds::{CallExpected, NftExpected, NftObserved, TableExpected};
 
+pub use agent_inputs::agent_inputs;
+pub use agent_seeds::{AgentExpected, AgentObserved, KeyExpected, SavedSummary};
+pub use saved_ruleset::saved_ruleset;
+
 /// Each fuzz target and its `-max_len`.
-pub const TARGETS: [(&str, usize); 9] = [
+pub const TARGETS: [(&str, usize); 11] = [
     ("ruleset_decode", 4096),
     ("ruleset_verify", 4161),
     ("ruleset_validator", 4096),
@@ -57,6 +65,8 @@ pub const TARGETS: [(&str, usize); 9] = [
     ("nft_events", 4096),
     ("nft_marker", 128),
     ("nft_read", 8192),
+    ("agent_inputs", 4096),
+    ("saved_ruleset", 4096),
 ];
 
 /// What a harness function gave back, after its oracles held.
@@ -66,6 +76,9 @@ pub enum Ran {
     /// An `nft_*` target: what the crate returned, the value its oracle
     /// compared with the model.
     Nft(NftObserved),
+    /// `agent_inputs` or `saved_ruleset`: what the crate returned, never the
+    /// oracle's prediction.
+    Agent(AgentObserved),
 }
 
 /// Runs the harness function of the named target. Returns `None` if there
@@ -96,6 +109,8 @@ pub fn run_target(name: &str, data: &[u8]) -> Option<Ran> {
         "nft_events" => Ran::Nft(nft_events(data)),
         "nft_marker" => Ran::Nft(nft_marker(data)),
         "nft_read" => Ran::Nft(nft_read(data)),
+        "agent_inputs" => Ran::Agent(agent_inputs(data)),
+        "saved_ruleset" => Ran::Agent(saved_ruleset(data)),
         _ => return None,
     })
 }

@@ -1,7 +1,8 @@
-# Fuzz targets for the Firewall Helper's input parsers: the IPC parser and
-# state machine (surma-ipc), the ruleset decoder, validator and signature
-# verification (surma-ruleset) and the nftables decoders of kernel replies
-# (surma-nft). ADR 0003; docs/development.md, "Fuzzing the Rust agent".
+# Fuzz targets for the agent's input parsers: the IPC parser and state
+# machine (surma-ipc), the ruleset decoder, validator and signature
+# verification (surma-ruleset), the nftables decoders of kernel replies
+# (surma-nft) and the parsers of the bootstrap files and the saved ruleset
+# (surma-agent-core). ADR 0003; docs/development.md, "Fuzzing the Rust agent".
 #
 # A workspace of its own, with its own nightly toolchain
 # (rust-toolchain.toml), lock file and cargo-deny policy (deny.toml), so that
@@ -20,7 +21,7 @@ publish = false
 [package]
 name = "surma-fuzz"
 version = "0.1.0"
-description = "libFuzzer targets for surma-ipc, surma-nft and surma-ruleset"
+description = "libFuzzer targets for surma-agent-core, surma-ipc, surma-nft and surma-ruleset"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -94,6 +95,20 @@ bench = false
 [[bin]]
 name = "nft_read"
 path = "fuzz_targets/nft_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_inputs"
+path = "fuzz_targets/agent_inputs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "saved_ruleset"
+path = "fuzz_targets/saved_ruleset.rs"
 test = false
 doc = false
 bench = false

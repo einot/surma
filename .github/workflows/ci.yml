@@ -4,10 +4,20 @@
 # - Actions are pinned to full commit SHAs. The only action is actions/checkout.
 # - Toolchains come from pinned versions verified by checksum: Go via
 #   GOTOOLCHAIN and the Go checksum database, Rust via rust-toolchain.toml (the fuzz job: agent/fuzz/rust-toolchain.toml, and it checks the nightly's release manifest against a SHA-256 recorded here).
-#   The exception is the runner's C++ compiler, which only the fuzz job
-#   uses, to build libFuzzer's sources into the fuzz targets; nothing it
-#   compiles reaches the shipped agent (decided by the user, ADR 0003
-#   assumption 39).
+#   Three uses of the runner's own compilers, linker and C library are not
+#   pinned. The first two are recorded exceptions, decided by the user:
+#   1. The C++ compiler, which only the fuzz job uses, builds libFuzzer's
+#      sources into the fuzz targets; nothing it compiles reaches the
+#      shipped agent (ADR 0003 assumption 39).
+#   2. The C toolchain, which includes the system linker, and the C
+#      library: the Rust toolchain links every binary through that
+#      toolchain and against that library. A shipped agent is linked in the
+#      same way on its build host (CLAUDE.md, Supply chain).
+#   3. The C compiler, in the Go job: the race tests need cgo, so Go
+#      compiles C code of its own distribution (runtime/cgo) into the test
+#      binaries. The job's other steps leave cgo at its default, on when a C
+#      compiler is found, so they may use it too. Nothing the job builds is
+#      shipped. No exception is recorded for this use.
 # - Tools are pinned in tools/go.mod, or downloaded at a fixed version and
 #   checked against a SHA-256 recorded here. The one exception is the
 #   nftables (Tier 2) job's test oracle: three Ubuntu packages at exact
@@ -204,12 +214,12 @@ jobs:
             env "PATH=$PATH" "HOME=$HOME" \
             cargo test --locked --offline -p surma-nlsock -p surma-agent -- --include-ignored
 
-  # Fuzzing of the Firewall Helper's input parsers (ADR 0003;
+  # Fuzzing of the Firewall Helper's and the agent's input parsers (ADR 0003;
   # docs/development.md, "Fuzzing the Rust agent"). agent/fuzz/ is a
   # workspace of its own, with its own pinned nightly toolchain, lock file
   # and cargo-deny policy, so none of it reaches the shipped agent. Each
-  # target runs for FUZZ_SECONDS: 30 on a push or pull request, 200 on the
-  # nightly schedule, 30 minutes in all (ADR 0003, D7 and assumption 50). A
+  # target runs for FUZZ_SECONDS: 30 on a push or pull request, 160 on the
+  # nightly schedule, just under 30 minutes in all (ADR 0003, D7 and assumption 50). A
   # crash fails the job, and the last step prints each crashing input as
   # hex, ready to commit as a regression input.
   fuzz:
@@ -224,8 +234,8 @@ jobs:
         working-directory: agent/fuzz
     env:
       FUZZ_TRIPLE: x86_64-unknown-linux-gnu
-      FUZZ_TARGETS: ruleset_decode ruleset_verify ruleset_validator ipc_frame ipc_session nft_acks nft_events nft_marker nft_read
-      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '200' || '30' }}
+      FUZZ_TARGETS: ruleset_decode ruleset_verify ruleset_validator ipc_frame ipc_session nft_acks nft_events nft_marker nft_read agent_inputs saved_ruleset
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '160' || '30' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -489,8 +499,9 @@ jobs:
           done
 
       # Seeds generated from testdata/ruleset/vectors.txt, from the worked
-      # examples of spec §24 and, for the nft_ targets, by the harness's own
-      # netlink writer and marker formatter (ADR 0003, D6), and the
+      # examples of spec §24, for the nft_ targets by the harness's own
+      # netlink writer and marker formatter, and for agent_inputs from texts
+      # written from ADR 0004, D4 (ADR 0003, D6), and the
       # regression inputs committed under agent/fuzz/regressions/, written
       # out as files. The corpus tool's targets, the binaries the build
       # produced and this job's list must be the same.
@@ -531,7 +542,7 @@ jobs:
               -artifact_prefix="$w/artifacts/$t/" "$w/regressions/$t" "$w/seeds/$t"
           done
 
-      # Each target for FUZZ_SECONDS, which must be 30 or 200, with the same
+      # Each target for FUZZ_SECONDS, which must be 30 or 160, with the same
       # shell (bash -p), the same refusals and the same stop on workflow
       # commands as the replay.
       # The step fails on a crash; on fewer than 1,000 executed inputs; on
@@ -564,8 +575,8 @@ jobs:
           echo "::stop-commands::$token"
           trap 'echo "::$token::"' EXIT
           case "$FUZZ_SECONDS" in
-            30 | 200) ;;
-            *) echo "FUZZ_SECONDS is not 30 or 200; refusing to fuzz."; exit 1 ;;
+            30 | 160) ;;
+            *) echo "FUZZ_SECONDS is not 30 or 160; refusing to fuzz."; exit 1 ;;
           esac
           w="$RUNNER_TEMP/fuzz"
           mkdir -p "$w/logs"
@@ -581,6 +592,8 @@ jobs:
               nft_events) max_len=4096; cov_floor=340 ;;
               nft_marker) max_len=128; cov_floor=160 ;;
               nft_read) max_len=8192; cov_floor=1130 ;;
+              agent_inputs) max_len=4096; cov_floor=1180 ;;
+              saved_ruleset) max_len=4096; cov_floor=160 ;;
               *) echo "No -max_len or coverage floor for $t"; exit 1 ;;
             esac
             log="$w/logs/$t.log"

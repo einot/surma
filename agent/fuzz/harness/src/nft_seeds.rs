@@ -198,6 +198,7 @@ fn nft_seed(name: &str, bytes: Vec<u8>, expected: NftExpected) -> Seed {
         bytes,
         expected: None,
         nft: Some(expected),
+        agent: None,
     }
 }
 

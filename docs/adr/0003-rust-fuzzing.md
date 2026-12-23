@@ -7,9 +7,12 @@
   call for, and that ADR 0001 (Consequences) deferred until a pinned
   nightly was approved. Closes the "Rust fuzzing" entry under *Disabled CI
   coverage* in `CLAUDE.md`. It also covers the nftables codec's decoders
-  of kernel replies, which ADR 0002 (open item 8) named as candidates.
+  of kernel replies, which ADR 0002 (open item 8) named as candidates, and,
+  since 2026-12-23, the parsers of the agent's bootstrap inputs and saved
+  ruleset (ADR 0004, D15).
 - Spec sections: §16-§24 (what the IPC and ruleset targets check); §25,
-  §27 and §42 (what the nftables targets check); this ADR changes the
+  §27 and §42 (what the nftables targets check); §9, §20 and §42 Reboots
+  (what the agent targets check); this ADR changes the
   fuzzing bullet of §44 "Test harness". Its third round clarified §19
   (Order of checks) and §23 (Staging order): the staging order is checked
   before the §20 checks on a record.
@@ -22,7 +25,10 @@
   API for tests"); the user's approval of follow-up F7, targets for the
   nftables codec's decoders, relayed to the architect by the session on
   2026-12-17; the user's approval of 2026-12-22 of a nightly fuzz run
-  with about 30 minutes of fuzzing (D7, assumption 50).
+  with about 30 minutes of fuzzing (D7, assumption 50); ADR 0004 (D4, the
+  grammars and limits of the agent's inputs) and the user's acceptance of
+  its decision U5 on 2026-12-22, which made `agent_inputs` and
+  `saved_ruleset` a unit of their own.
 - Implemented by: `agent/fuzz/` (new); the `fuzz` job in
   `.github/workflows/ci.yml`; the `[bans]` deny list in `agent/deny.toml`
   (assumption 39).
@@ -97,8 +103,9 @@ its own (D4), so that seeds can be generated from the vectors.
 - `surma-fuzz`: one `[[bin]]` per target, each a single `fuzz_target!` call;
 - `surma-fuzz-harness`: the input layouts, the oracles, the canonical
   encoder, the fake backend, the vector parser and the seed and regression
-  tool `surma-fuzz-corpus`. It depends only on `surma-ipc`, `surma-nft`
-  and `surma-ruleset`, by path, and uses only their public APIs. For the
+  tool `surma-fuzz-corpus`. It depends only on `surma-agent-core`,
+  `surma-ipc`, `surma-nft` and `surma-ruleset`, by path, and uses only
+  their public APIs. For the
   nftables targets it implements `surma-nft`'s `Socket` and `EventSocket`
   traits with fakes that stand for the kernel (D4, assumption 43).
 
@@ -146,6 +153,8 @@ variable (assumption 20).
 | `nft_events` | `classify_events`, `NetlinkKernel::drain_events` | Initial `Events`, then datagrams, truncated datagrams, receive errors and empty receives. Each datagram is classified from the initial value, and the same items are drained through a fake event socket. A message of a subsystem other than nf_tables (10), with a body under 4 bytes or with malformed attributes is lost events (`overrun`). `NEWGEN` (15) sets `generation` from a 4-byte `NFTA_GEN_ID`, the last one winning, and is lost events without one. Any other message without a table name (attribute 1) is lost events; family `inet` (1) with table `surma` sets `surma_touched`; otherwise `NEWTABLE`, `DELTABLE`, `NEWCHAIN` and `DELCHAIN` (0, 2, 3, 5) set `foreign_chains_touched`. A framing defect is lost events and ends the datagram; an empty datagram is lost events. No field is ever cleared. Draining, a truncated datagram and `ENOBUFS` (105) are lost events, another receive error is `Err` with its errno, and `WouldBlock` ends the pass with `Ok`; the command socket, `leave` and `join` are not used (§27; §42 Changes by other tools; ADR 0002, Public API for tests). |
 | `nft_marker` | `Marker::parse`, `Marker::encode` | The input is the text. `parse` gives a marker exactly when the text has §25's form: at most 112 bytes, each 0x20 to 0x7E; `surma1 g=<G> s=<S> m=<e|a> f=<0|1> d=<D>` with `G` and `S` decimal without leading zeros, `G` at most 2^64-1, `S` from 1 to 65535 (assumption 49), `D` 64 lowercase hex digits; nothing appended when `S` is 1, and otherwise nothing or text that starts with a space. Its fields are the text's, and `encode` gives the text without what was appended. |
 | `nft_read` | `NetlinkKernel::read_table`, `generation`, `foreign_base_chains` | One operation over a scripted command socket. The model below. |
+| `agent_inputs` | `parse_agent_conf`, `parse_failsafe_conf`, `parse_key_name`, `parse_key_file`, `parse_host_id` | One input goes to one parser. The checks below. |
+| `saved_ruleset` | `SavedRuleset::new`, `generation`, `message_count`, `message` | One saved file. The checks below. |
 
 The IPC model predicts each response before it is handled. It covers §24
 steps 2-11; step 13's HELLO and STARTUP_COMPLETE checks; the §23 state
@@ -237,6 +246,93 @@ counted unless one fact excludes it: a family other than `inet`, `ip` and
 `ip6`; no hook, or a hook number other than 1 and 3; or, in family
 `inet`, the table name `surma`.
 
+**`agent_inputs`.** `host-id` is written by the service user and read by
+the privileged process (ADR 0004, D4), so this target is required before
+the first release.
+
+*Layout.* Byte 0 modulo 7 selects the parser, and the rest is its input,
+except for the last two values:
+
+| Value | Input |
+|---|---|
+| 0 | `agent.conf`: the text |
+| 1 | `failsafe.conf`: the text |
+| 2 | a key file's name |
+| 3 | a key file's content |
+| 4 | `host-id`'s content |
+| 5 | `agent.conf` at the size limit: byte 1 gives the length, 65,529 plus its low four bits; the text is the rest, an LF, and comment lines of at most 1,024 bytes up to that length |
+| 6 | the same for `failsafe.conf` |
+
+An empty input is an empty `agent.conf`. Values 5 and 6 reach the 65,536-byte
+limit from both sides with inputs of a few bytes (assumption 51).
+
+*Configuration files.* The harness lists the faults of each line instead of
+predicting the order in which a parser would meet them, because ADR 0004
+fixes only that the first error in file order is returned. The result must
+be:
+- for a file over 65,536 bytes, `TooLarge` at line 0;
+- otherwise, if any line has a fault, an error at the first such line whose
+  kind is one of that line's faults;
+- otherwise `MissingSection` at line 0 without the required section, or
+  `MissingKey` at line 0 without a required key;
+- otherwise `Ok` with exactly the values of the text, in file order.
+
+The faults of a line (ADR 0004, D4) are:
+- `LineTooLong` over 1,024 bytes, and `BadByte` for a byte other than TAB
+  and 0x20-0x7E. A line with either has no other fault;
+- `Syntax` for a line that is neither blank, a section nor a pair. It has
+  no other fault;
+- for a section, `UnknownSection` or `DuplicateSection`;
+- for a pair, `OutsideSection`; otherwise `UnknownKey`; otherwise
+  `DuplicateKey` and the faults of its value, which can occur together;
+- for a value: `BadPort`; `BadAddress` and `TooManyAddresses`, together or
+  alone; `BadPrefix` and `TooManyPrefixes`, likewise.
+
+The harness reads a line in one pass, byte by byte, and reads addresses
+with a parser of its own, written from RFC 4291 section 2.2 and ADR 0004's
+exclusions. It calls neither `core::net`, which the crate uses, nor any
+function of the crate for a prediction (assumption 52).
+
+*Key names and `host-id`.* The oracle writes the text instead of reading
+it:
+- `parse_key_name` gives `Some(n)` exactly when the name is one of the 256
+  names `0.pub` to `255.pub`;
+- `parse_host_id` gives `Some(id)` only if `id` is not zero and the text is
+  `id` written as a canonical lowercase UUID, with or without one LF. It
+  gives `None` only if the text does not have that form or all its digits
+  are 0.
+
+*Key files.* `parse_key_file` gives a key exactly when the text is 64
+lowercase hexadecimal digits, with or without one LF, and
+`PublicKey::from_bytes` accepts the 32 bytes, which is ADR 0004's rule. The
+key must be the one of those bytes (assumption 53).
+
+**`saved_ruleset`.** *Layout.* If byte 0 is even, the rest is the file. If
+it is odd, the harness builds the file: byte 1 modulo 5 minus 2 is an offset
+from -2 to 2; the next 46 bytes, padded with zeros, are the header; the rest
+is a pattern. The file's length is the one the header announces, with the
+signature, plus the offset, or 110 bytes if the header announces more than
+863,342. Each byte after the header mixes the pattern with its own position,
+so that a message cut at a wrong offset differs (assumption 54).
+
+*Checks.*
+- `new` accepts the file exactly when it has at least 110 bytes, the header
+  checks of §19 predicted from its bytes pass as for `ruleset_decode`, the
+  counts are at most 1,024, 16,384 and 4,096, and the length is 46 + 35 ·
+  n_sets + 20 · n_elements + 122 · n_rules + 64. A file whose records or
+  signature are wrong is accepted, because the client does not validate
+  further (ADR 0004, D4).
+- For an accepted file:
+  - `generation` is the header's;
+  - `message_count` is n_sets + n_elements + n_rules + 2;
+  - the messages are one `SYNC_BEGIN` of 46 bytes, the announced numbers of
+    `SYNC_SET` (35), `SYNC_ELEMENT` (20) and `SYNC_RULE` (122), and one
+    `SYNC_COMMIT` of 64, in this order, and concatenate to the file;
+  - `message` gives `None` for the three indices tried past the last: the
+    count, the count plus one and the largest `usize`.
+
+What these two targets cannot find is in assumption 55.
+
 Assumption 41 lists the inputs whose outcome neither the spec nor ADR
 0002 gives, and says what stays checked for some of them. Beyond that, a
 target checks for them only what holds for every input: no crash, a
@@ -289,6 +385,35 @@ absent table, inconsistent reads and the caps of §25. The `nft_read`
 seeds follow the order in which `surma-nft` sends its dumps, which ADR
 0002 does not fix (assumption 46). A change of that order makes their
 checks fail, and then the seeds are reordered, not the oracle.
+
+The seeds of `agent_inputs` are texts written in the harness from the rules
+of ADR 0004, D4: the worked examples of ARCHITECTURE.md §25.1 and §25.3,
+key 1 of `vectors.txt`, at least one text for each error kind, and the last
+accepted and the first refused value of each numeric limit. At the edges of
+the allowed bytes, of the refused address ranges and of the digits and
+letters there are samples, not a text on both sides of every edge
+(assumption 51). No line has faults of two kinds, so that each result is
+exact. The seeds of `saved_ruleset` are the file of every vector of
+`vectors.txt` (its ruleset, then its signature) and built files at the
+length rule and at each count limit, the largest file, 863,342 bytes,
+included. As for the nftables targets, each carries its expected result,
+and the tool checks it against the value the target function returns, which
+is what the crate gave. The result is a literal, except that for the vectors the harness lists by name
+which files are refused, and takes an accepted file's generation and counts
+from its header's bytes.
+
+No seed is taken from a real host. The addresses are in 10.46.0.0/16 or a
+documentation range (RFC 5737, RFC 3849), are special-purpose addresses
+that ADR 0004, D4 or assumption 52 names, or are one of three accepted
+neighbours of a refused range: `223.255.255.255`, `feff::1` and
+`::fffe:192.0.2.1`. The last two are in space reserved by the IETF. The
+first is the last address before the IPv4 multicast range. It is not a
+documentation address: 223.0.0.0/8 is allocated to APNIC (Sources). It is
+used for its position only, and the target parses it without contacting
+anything. The only host name is `surma.example.com`. The keys are the
+public test key and two published constants, the Ed25519 base point and an
+encoding that is no point. The host IDs are that of the vectors and made-up
+patterns.
 
 Regression inputs are committed as
 `agent/fuzz/regressions/<target>/<name>.hex`, with `<name>` of
@@ -346,7 +471,7 @@ push to `main`, every pull request and every night (below):
 6. writes the corpus and checks that the corpus tool's targets, the binaries
    the build produced and the job's list are the same;
 7. replays every regression input and seed (`-runs=0`);
-8. fuzzes each target for 30 seconds, or 200 on the nightly run, failing
+8. fuzzes each target for 30 seconds, or 160 on the nightly run, failing
    on any crash; on a target
    that ran fewer than 1,000 inputs; on libFuzzer's warning that no input
    was interesting, which it prints, and then carries on, when it sees no
@@ -388,7 +513,10 @@ target output, because libFuzzer prints input bytes as text. A count read
 from libFuzzer's output must be one decimal integer without a sign or a
 leading zero, or the step fails, so a malformed log cannot pass a
 comparison. A target's coverage floor is 80% of its `INITED` figure on the
-runner, rounded down to a multiple of ten, and is written next to its
+runner, rounded down to a multiple of ten. The provisional floors that
+assumption 28 describes were used only within two pull requests, until CI
+had measured the figures; the job has none now, nor the check that failed
+it while one was left. The floor is written next to the target's
 `-max_len` in the workflow. Both are cleared before each target's are set,
 so that a target written without them fails instead of taking the previous
 target's. `docs/development.md` (Fuzzing the Rust agent, Coverage floors)
@@ -402,8 +530,9 @@ The workflow also runs on a schedule, at 02:37 UTC every night, on the
 latest commit of `main`. The user decided on 2026-12-22 that the fuzz run
 is nightly, with about 30 minutes of fuzzing. On that event only this job
 runs; the `go`, `rust` and `nftables` jobs are skipped. `FUZZ_SECONDS` is
-200 instead of 30, so the nine targets fuzz for 30 minutes in all, and the
-`Fuzz` step fails unless `FUZZ_SECONDS` is 30 or 200. Every other step and
+160 instead of 30, so the eleven targets fuzz for just under 30 minutes in
+all, and the `Fuzz` step fails unless `FUZZ_SECONDS` is 30 or 160. Every
+other step and
 check is the same on both events: the coverage floors, which measure
 coverage before any mutation, the 1,000 inputs, the self-check line and the
 printing of crashing inputs. The event's name is read only in expressions
@@ -432,8 +561,8 @@ it, that:
 4. Every other entry is one of:
    - `surma-fuzz` 0.1.0 or `surma-fuzz-harness` 0.1.0, each a path package
      (no source, no checksum) whose dependencies are exactly those of its
-     manifest: `libfuzzer-sys` and `surma-fuzz-harness`; `surma-ipc`,
-     `surma-nft` and `surma-ruleset`;
+     manifest: `libfuzzer-sys` and `surma-fuzz-harness`;
+     `surma-agent-core`, `surma-ipc`, `surma-nft` and `surma-ruleset`;
    - one of the seven approved crates at its approved version, from
      crates.io, with a checksum, with only the keys Cargo writes, and
      depending only on approved crates.
@@ -459,20 +588,22 @@ it was written against, and a copy refused by the wrong rule fails the job.
 These are judgment calls, not requirements from the user, the spec or an
 earlier ADR, except where an item names a decision of the user.
 
-1. 30 seconds per target, run one after another: 4.5 minutes of fuzzing
-   per change for the nine targets. The last six successful CI runs'
-   `Rust fuzzing` jobs took 339 to 353 seconds from start to finish; in
-   run 51098038388 the `Fuzz` step took 280 seconds and every other step
+1. 30 seconds per target, run one after another: 5.5 minutes of fuzzing
+   per change for the eleven targets. With nine targets, six successful CI
+   runs' `Rust fuzzing` jobs took 339 to 353 seconds from start to finish;
+   in run 51098038388 the `Fuzz` step took 280 seconds and every other step
    about 67 together (the session's reading of the runs, 2026-12-22), so
-   fuzzing, not building, takes most of the time. An earlier estimate here
-   of 10-13 minutes for the whole job was wrong. Every change pays for it,
-   and the seeds already start deep, so short runs mainly catch
-   regressions; long runs are for the nightly run (D7) and for
-   developers. `timeout-minutes: 30`, about five times the measured job,
+   fuzzing, not building, takes most of the time. The two targets added on
+   2026-12-23 add about 62 seconds of fuzzing and start-up, so the job is
+   expected to take about seven minutes (not yet measured). An earlier
+   estimate here of 10-13 minutes for the whole job was wrong. Every change
+   pays for it, and the seeds already start deep, so short runs mainly
+   catch regressions; long runs are for the nightly run (D7) and for
+   developers. `timeout-minutes: 30`, about four times the expected job,
    leaves room for a slow runner. On the nightly run each target fuzzes
-   for 200 seconds. The user decided on 2026-12-22 that the run is
+   for 160 seconds. The user decided on 2026-12-22 that the run is
    nightly, with about 30 minutes of fuzzing; reading that as the total
-   over the nine targets, split evenly, is the session's and the
+   over all the targets, split evenly, is the session's and the
    architect's judgment (assumption 50).
 2. `-max_len`:
    - 4096 for `ruleset_decode` and `ruleset_validator`: about 33 rules,
@@ -490,7 +621,12 @@ earlier ADR, except where an item names a decision of the user.
    - 128 for `nft_marker`: past the 112-byte limit of §25, so that the
      limit is reached from both sides;
    - 8192 for `nft_read`: the seeds that pass the 64-chain and 74-set caps
-     (about 2,700 and 3,700 bytes) with the rest of a read.
+     (about 2,700 and 3,700 bytes) with the rest of a read;
+   - 4096 for `agent_inputs`: the whole example of ARCHITECTURE.md §25.1
+     (about 1,000 bytes) and lines on both sides of the 1,024-byte limit.
+     The 65,536-byte file limit is reached by padding (assumption 51);
+   - 4096 for `saved_ruleset`: the file of the largest vector (2,419 + 64
+     bytes). Larger files are built from a header (assumption 54).
 3. `-timeout=10` seconds per input and `-rss_limit_mb=2048` (libFuzzer's
    default, made explicit).
 4. AddressSanitizer, as in cargo-fuzz. The standard library is not
@@ -530,8 +666,8 @@ earlier ADR, except where an item names a decision of the user.
     full and can be replayed from the printed hex. No corpus is kept
     between runs (assumption 19), so each night starts again from the
     seeds and regression inputs: the nightly runs are many separate runs of
-    200 seconds per target, not one campaign that grows (noted
-    2026-12-22).
+    160 seconds per target, not one campaign that grows (noted
+    2026-12-22; 200 seconds until 2026-12-23).
 13. A crash stops that CI run: later targets do not run. This holds for
     the nightly run too, so that both events behave alike (the architect's
     judgment of 2026-12-22; the user decided only the run's frequency and
@@ -539,7 +675,7 @@ earlier ADR, except where an item names a decision of the user.
     target crashes again fuzzes none of the later ones. A crash is fixed
     first in any case, and a developer can fuzz the other targets locally.
 14. Fewer than 1,000 executed inputs in a target's fuzzing time (30
-    seconds, or 200 on the nightly run, where the same threshold is kept,
+    seconds, or 160 on the nightly run, where the same threshold is kept,
     2026-12-22) means the target is not really fuzzing; the job fails (a
     tripwire). The count alone does not
     show that inputs were explored: a target without coverage feedback, or
@@ -915,6 +1051,39 @@ earlier ADR, except where an item names a decision of the user.
     This procedure covers only these four targets in that pull request and
     is no precedent. The user was asked whether it should be general and
     gave no specific answer, so the session chose the narrow form.
+
+    The pull request that adds `agent_inputs` and `saved_ruleset` followed
+    the same procedure for these two targets: a
+    provisional floor of half the local `INITED` figure with the check that
+    kept the job red, then 80% of the CI figure, with the same record, the
+    same two logs for the reviewer and the same need for the user's approval
+    of a final floor below its provisional value. The user decided on
+    2026-12-23 to reuse the procedure, with a first CI run that fails on
+    purpose and floors of 80% of the CI figure, for these two targets in
+    that pull request only; it is no general rule. The session
+    asked: "Coverage minimums: may I set the two new ones as we did for the
+    nft_* tests? CI's first run fails on purpose and measures the coverage.
+    I then set each minimum to 80% of that figure. The earlier approval
+    covered only that one PR." The user answered "yes to all three"; the
+    other two questions were about `CLAUDE.md` and pushing. The architect
+    added one point, which the user was not asked about: the commit that
+    sets the floors also takes the provisional floors out of the `Fuzz`
+    step's comment.
+    The two floors were set from commit
+    e9453b2416a0b4734c2a8e03e0ff56f43385d93e of pull request 128, merged
+    with `main` at 1ef33653ac7ed074bf0fe5f19ac3c496aeaa798f, in
+    https://github.com/einot/surma/actions/runs/51192322661, attempt 1 (the
+    session's reading of the job log). The `Fuzz` step was the only one that
+    failed, and only because the two floors were provisional. The local
+    figures are from the same code on aarch64-apple-darwin, with all 258
+    seeds of the two targets.
+    - `agent_inputs`: local 1487, CI 1479, floor 1180;
+    - `saved_ruleset`: local 203, CI 202, floor 160.
+    The provisional floors were 740 and 100. The 740 was half of 1485, the
+    local figure before the last six seeds of `agent_inputs` were added;
+    half of 1487 rounds down to the same value. Both final floors are above
+    their provisional values, so they needed no further approval.
+
     The pull request that introduces the floors may raise any of them to
     80% of the figure from its own CI run, chosen as above (until
     2026-12-18: its first CI run); lowering one there needs
@@ -1156,8 +1325,9 @@ earlier ADR, except where an item names a decision of the user.
     files at 2f957e5:
     - `cc` is not in `agent/Cargo.lock`, so no shipped crate's build can
       call it;
-    - the agent workspace's members are the four crates under
-      `agent/crates/`. `agent/fuzz/` is a separate workspace (D3);
+    - the agent workspace's members are the crates under `agent/crates/`:
+      four on that day, six since ADR 0004 added `surma-agent-core` and
+      `surma-agent`. `agent/fuzz/` is a separate workspace (D3);
     - no shipped crate has a build script (`build.rs` or a `build` key);
     - of the 28 crates the shipped crates depend on, five have build
       scripts: `curve25519-dalek` 5.1.0, `libc` 0.2.189, `proc-macro2`
@@ -1169,9 +1339,21 @@ earlier ADR, except where an item names a decision of the user.
       `LIBC_CI` is set. That output only sets `cfg`s that select
       Emscripten, FreeBSD and VxWorks code, which no Linux build compiles.
       None of the five compiles C or C++ or links a library;
-    - the shipped binaries are linked by the system linker against the
-      system C library. That is C, not C++, and this decision does not
-      change it.
+    - the shipped binaries are linked through the build host's C toolchain,
+      which includes the system linker, against its C library, the system C
+      library. That library is C, not C++, and this decision does not
+      change it. The linker itself may be the system's or, on some targets,
+      the one the Rust toolchain ships (`rust-lld`, by default on
+      `x86_64-unknown-linux-gnu`; Sources). It is a tool that joins the
+      binary. Whatever language it is written in, its own code is not
+      linked into the agent. That the C toolchain and the C library are not
+      pinned is an exception of its own in `CLAUDE.md` (the user's decision
+      of 2026-12-17, worded more exactly on 2026-12-23).
+    On 2026-12-23 the architect checked the first four points again, by
+    reading the files, for all six crates, and they hold: `cc` is not in
+    `agent/Cargo.lock`, none of the six has a build script or a `#[link]`
+    attribute, and they still depend on 28 crates, of which the same five,
+    at the same versions, have build scripts (Sources).
     The exception lasts only while that stays true. A change that brings
     `cc`, or any other C or C++ compilation, or that links a C or C++
     library beyond the system C library above, into `agent/Cargo.lock` or
@@ -1361,16 +1543,19 @@ earlier ADR, except where an item names a decision of the user.
     up a 30-minute nightly fuzz run", the user answered "yes, set up the
     nightly fuzz run and extend the guard"). The rest is the architect's
     judgment of the same day:
-    - The 30 minutes are the total over the nine targets, 200 seconds
-      each. A tenth target would make it 33 minutes, so whoever adds one
-      sets the time again.
+    - The 30 minutes are the total over all the targets. With nine it was
+      200 seconds each. With the eleven of 2026-12-23 it is 160 seconds
+      each, 29 minutes 20 seconds in all. 200 seconds each would have taken
+      almost 37 minutes, and nothing showed a need for more than the user
+      had decided. Another target would make it 32 minutes, so whoever adds
+      one sets the time again.
     - The run starts at 02:37 UTC. GitHub delays scheduled runs most at
       the start of every hour, and under high load may drop queued jobs
       (Sources); 02:37 is off the hour and the half-hour. A night whose run
       is dropped is not detected.
     - `timeout-minutes` is 60 on the nightly run. The run is expected to
-      take about 31 minutes: 1,800 seconds of fuzzing, about 10 seconds of
-      libFuzzer's own start-up over the nine targets, and about 67 seconds
+      take about 31 minutes: 1,760 seconds of fuzzing, about 12 seconds of
+      libFuzzer's own start-up over the eleven targets, and about 67 seconds
       for the other steps, as measured on pull-request runs (assumption
       1). 60 minutes is nearly twice that, which leaves room for a slow
       runner or slow downloads, since nothing is cached, and still ends a
@@ -1443,8 +1628,9 @@ earlier ADR, except where an item names a decision of the user.
       temporary commit on the branch then replaces `'schedule'` with
       `'pull_request'` in all six expressions (the three `if:`, the group,
       the timeout and `FUZZ_SECONDS`), so its run shows the skipped jobs,
-      the `ci-nightly` group, a 200-second run and its duration on the
-      runner. Its raw log is checked for all nine targets' final statistics
+      the `ci-nightly` group, a run with the nightly time per target and its
+      duration on the runner. Its raw log is checked for every target's
+      final statistics
       and for the `::<token>::` line that resumes workflow commands.
       `cancel-in-progress` tests `'pull_request'` and is not among the six,
       so it stays true in that run. While the temporary commit is the pull
@@ -1458,6 +1644,75 @@ earlier ADR, except where an item names a decision of the user.
       only once the workflow is on the default branch, and a scheduled run
       can be re-run from the Actions tab.
     - What the log publishes, and the user's decision on it: assumption 15.
+51. One `agent_inputs` input drives one parser, chosen by its first byte,
+    instead of all five. A mutation then works on one grammar, and a crash
+    names its parser. libFuzzer divides the time between the parsers by
+    itself, so nothing guarantees `host-id` a share. Its form is small, and
+    the seeds cover each of its rules: an ID with and without the LF, and
+    refused texts with a digit too few or too many, a missing or misplaced
+    hyphen, an uppercase text, the letter `g`, the all-zero ID and other
+    endings.
+    The seeds of the five parsers do not stand at every edge (D6). Among
+    those without a seed are the bytes next to TAB and LF (0x08 and 0x0B),
+    the first address of each multicast range (only the failsafe prefixes
+    `224.0.0.0/4` and `ff00::/8` start there), the first address after the
+    IPv4-mapped range, and most characters next to the digits and letters
+    that names, keys and IDs allow. There the oracle, which checks every
+    input against ADR 0004's rules, has to find a fault, if a mutation
+    reaches it.
+    The harness pads a configuration file to the 65,536-byte limit. A
+    `-max_len` above the limit would reach it too, but libFuzzer would then
+    spend its time on inputs of that size.
+52. Points that ADR 0004, D4 leaves open, and how the `agent_inputs` oracle
+    reads them:
+    - it accepts any of a line's faults (D4), so a change in the order of
+      the crate's checks within a line is not a violation;
+    - a file over the size limit is `TooLarge` whatever its lines hold;
+    - an over-long line and a line with a refused byte have no other fault;
+    - the items of `allow_ssh_from` are trimmed like those of `addresses`,
+      and a blank next to a prefix's `/` is a `BadPrefix`;
+    - RFC 4291's text form allows uppercase digits, and `::` stands for at
+      least one group. An embedded dotted quad must be last and, like an
+      IPv4 address, has no leading zeros;
+    - an address that ADR 0004 does not exclude is accepted: loopback,
+      link-local, `240.0.0.0/4` other than the broadcast address, and
+      IPv4-compatible IPv6 (`::192.0.2.1`).
+    If the crate disagrees with one of these, that is a question about ADR
+    0004 for the architect; the oracle is not changed to match the crate.
+    The harness writes the known sections and keys as literals. Once per
+    process it checks that `AGENT_CONF_KEYS`, `MAX_CONFIG_FILE`,
+    `MAX_CONFIG_LINE` and `MAX_SAVED_RULESET` equal ADR 0004's values.
+53. `PublicKey` has neither an accessor for its bytes nor `PartialEq`, and no
+    shipped crate changes for the targets (D3). The harness therefore
+    compares a parsed key with `PublicKey::from_bytes` of the expected bytes
+    through their `Debug` text, which today prints the bytes. Once per
+    process it checks that this text differs for two different keys, so that
+    the comparison cannot become empty unnoticed. Independently of `Debug`,
+    the seed of key 1 must give a key that verifies the signature of vector
+    `minimal`, and the seed of the base point one that does not.
+    Whether 32 bytes are a valid key is left to `PublicKey::from_bytes`,
+    which ADR 0004 names as the rule; a fault in it is not found here.
+54. Few mutations of a saved file keep its length equal to what its header
+    announces, so the odd layout of `saved_ruleset` builds files that fit
+    the header. A header that announces more than 863,342 bytes gets a
+    110-byte file, because `new` must refuse it at any length: its counts
+    exceed the limits. This keeps such inputs fast.
+55. Not found by `agent_inputs` and `saved_ruleset`:
+    - a misreading of ADR 0004 that the crate and the oracle share. The
+      literal results of the seeds guard the boundaries they stand on;
+    - anything outside `surma-agent-core`: the file checks, the read bound,
+      the number of key files and the order in which files are read. These
+      have Tier 2 tests (ADR 0004, D15);
+    - `helper_config`, `notify_target`, and the digest that the client
+      compares with `CommitResult`, which is not public. These have Tier 1
+      tests;
+    - a missing check of the smallest or the largest size in
+      `SavedRuleset::new`. The length rule alone already refuses every file
+      under 110 bytes and, at the default limits, every file over 863,342,
+      so removing either check changes no result;
+    - which of a line's several faults is reported (assumption 52);
+    - a loop or an allocation that is slow but ends within the 10-second
+      timeout and the memory limit.
 
 ## Consequences
 
@@ -1472,9 +1727,10 @@ earlier ADR, except where an item names a decision of the user.
   `agent/fuzz/Cargo.lock`, or the fuzzing job fails (D8). Changes to crates
   the fuzz workspace does not use need nothing.
 - A change to the ruleset limits, the vectors, the IPC contract, ADR
-  0002's netlink encoding or read rules, or §25's marker grammar needs the
-  harness's spec literals and seeds to follow; the corpus tool's checks
-  fail until they do.
+  0002's netlink encoding or read rules, §25's marker grammar, or the
+  grammars and limits of ADR 0004, D4 needs the harness's spec literals and
+  seeds to follow; the corpus tool's checks fail until they do. A new
+  `agent.conf` key (issues #31, #37, #41) is such a change.
 - Changing the nightly or a fuzzing crate is a dependency change: it needs
   the user's approval and, under `CLAUDE.md`, a senior security audit
   before it merges.
@@ -1517,7 +1773,7 @@ earlier ADR, except where an item names a decision of the user.
   not approved; the log carries them instead.
 - **Structured inputs through `arbitrary`'s derive:** the feature was not
   approved, and its byte format makes seeds hard to generate.
-- **One job per target in a matrix:** builds everything nine times.
+- **One job per target in a matrix:** builds everything once per target.
 - **A `cfg(fuzzing)` switch that skips signature verification to reach
   deeper states:** rejected. Shipped code never gets one; signed seeds
   reach a successful commit instead.
@@ -2053,3 +2309,43 @@ earlier ADR, except where an item names a decision of the user.
   repository; logs are kept 90 days by default, adjustable from 1 to 90
   days for a public repository; a user with write access can delete a
   run's logs. Used in assumption 15.
+- RFC 4291, section 2.2, https://www.rfc-editor.org/rfc/rfc4291.txt, read
+  2026-12-23 by the architect through a fetch tool that quoted parts and
+  summarized the rest: the preferred form is eight groups of "one to four
+  hexadecimal digits"; `::` stands for one or more groups of zeros and "can
+  only appear once in an address"; the mixed form ends in four decimal
+  values "d.d.d.d". Its examples use uppercase digits. Used in D4 and
+  assumption 52.
+- curve25519-dalek 5.1.0, `src/edwards.rs` 1971-2030, the copy in the local
+  Cargo registry, read 2026-12-23 by the architect: the test
+  `decompression_rfc8032` lists the encoding of y = 2 (`02`, then 31 zero
+  bytes) as one that `decompress` refuses. ed25519-dalek 3.0.0,
+  `src/verifying.rs` 76-80 and 175-183: `VerifyingKey`'s `Debug` prints the
+  compressed bytes and the point, and `from_bytes` refuses only what
+  `decompress` refuses. Used in D6 and assumption 53.
+- The rustc book for 1.98.1, Codegen Options,
+  https://doc.rust-lang.org/1.98.1/rustc/codegen-options/index.html, read
+  2026-12-23 by the architect through a fetch tool that quoted it:
+  `linker`: on Unix-like targets "the C compiler (for example `cc` or
+  `clang`) is used as the "linker" here, serving as a linker driver. It
+  will invoke the actual linker"; `linker-features` and
+  `link-self-contained`: on `x86_64-unknown-linux-gnu` the linker that
+  `rustc` ships, `rust-lld`, is used by default, through `cc`, and `rustc`
+  retries without it if that causes a linking error. Which linker a given
+  build used is read from the binary, not from this page. Used in
+  assumption 39.
+- The six shipped crates in the main checkout on
+  `feat/agent-input-fuzzing`, `agent/Cargo.lock`, and the 28 crates it
+  names in the local Cargo registry, searched 2026-12-23 by the architect:
+  no `build.rs`, `build` or `links` key, `#[link` or `extern "C"` under
+  `agent/crates/`; no `cc` entry in the lock file; and of the 28 crates, a
+  `build.rs` in `curve25519-dalek` 5.1.0, `libc` 0.2.189, `proc-macro2`
+  1.0.107, `quote` 1.0.47 and `rustix` 1.1.6 only, `build = false` in 22,
+  and neither in `curve25519-dalek-derive` 0.1.1. Used in assumption 39.
+- IANA, IPv4 Address Space Registry,
+  https://www.iana.org/assignments/ipv4-address-space/ipv4-address-space.xhtml,
+  and Internet Protocol Version 6 Address Space,
+  https://www.iana.org/assignments/ipv6-address-space/ipv6-address-space.xhtml,
+  read 2026-12-23 by the architect through a fetch tool that quoted the
+  rows: 223/8 is "ALLOCATED" to APNIC; `::/8` and `fec0::/10`, which holds
+  `feff::1`, are "Reserved by IETF". Used in D6.
