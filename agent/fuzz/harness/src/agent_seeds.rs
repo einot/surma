@@ -1,15 +1,18 @@
 //! Seeds of the `agent_inputs` and `saved_ruleset` targets (ADR 0003 D4),
 //! and what each must make the crate return, which the corpus tool checks
 //! against the value the target function returns. The expected results are
-//! literals written from the rules of ADR 0004 D4, never the result of a
-//! parser. The input layouts are in `agent_inputs.rs` and
+//! literals written from the rules of ADR 0004 D4 and, for `surma.conf`,
+//! `agent.conf` and `helper.conf`, ADR 0005 D2 and D6 (U13), never the
+//! result of a parser. The input layouts are in `agent_inputs.rs` and
 //! `saved_ruleset.rs`.
 
-use surma_agent_core::{ControllerConfig, ParseError, ParseErrorKind};
+use surma_agent_core::{AgentConfig, ControllerConfig, HelperConfig, ParseError, ParseErrorKind};
 use surma_ipc::ruleset::{Family, Prefix, PublicKey};
-use surma_nft::Address;
+use surma_nft::{Address, Millis};
 
-use crate::agent_inputs::{describe_config, describe_prefixes, describe_result};
+use crate::agent_inputs::{
+    describe_agent, describe_config, describe_helper, describe_prefixes, describe_result,
+};
 use crate::examples::{HOST, minimal};
 use crate::hex::to_hex;
 use crate::seeds::Seed;
@@ -18,7 +21,9 @@ use crate::vectors::vectors;
 /// What the crate returned on an input, one variant per parser, as the
 /// target function gives it back after its oracle held.
 pub enum AgentObserved {
-    AgentConf(Result<ControllerConfig, ParseError>),
+    SurmaConf(Result<ControllerConfig, ParseError>),
+    HelperConf(Result<HelperConfig, ParseError>),
+    AgentConf(Result<AgentConfig, ParseError>),
     FailsafeConf(Result<Vec<Prefix>, ParseError>),
     KeyName(Option<u8>),
     KeyFile(Option<PublicKey>),
@@ -48,7 +53,9 @@ pub struct KeyExpected {
 
 /// What a seed must make the crate return.
 pub enum AgentExpected {
-    AgentConf(Result<ControllerConfig, ParseError>),
+    SurmaConf(Result<ControllerConfig, ParseError>),
+    HelperConf(Result<HelperConfig, ParseError>),
+    AgentConf(Result<AgentConfig, ParseError>),
     FailsafeConf(Result<Vec<Prefix>, ParseError>),
     KeyName(Option<u8>),
     KeyFile(Option<KeyExpected>),
@@ -87,11 +94,23 @@ impl AgentExpected {
     /// what differs.
     pub fn check(&self, name: &str, got: &AgentObserved) -> Result<(), String> {
         match (self, got) {
-            (AgentExpected::AgentConf(want), AgentObserved::AgentConf(got)) => verdict(
+            (AgentExpected::SurmaConf(want), AgentObserved::SurmaConf(got)) => verdict(
                 name,
                 want == got,
                 describe_result(got, describe_config),
                 describe_result(want, describe_config),
+            ),
+            (AgentExpected::HelperConf(want), AgentObserved::HelperConf(got)) => verdict(
+                name,
+                want == got,
+                describe_result(got, describe_helper),
+                describe_result(want, describe_helper),
+            ),
+            (AgentExpected::AgentConf(want), AgentObserved::AgentConf(got)) => verdict(
+                name,
+                want == got,
+                describe_result(got, describe_agent),
+                describe_result(want, describe_agent),
             ),
             (AgentExpected::FailsafeConf(want), AgentObserved::FailsafeConf(got)) => {
                 let describe = |v: &Vec<Prefix>| describe_prefixes(v);
@@ -140,36 +159,56 @@ fn agent_seed(name: String, bytes: Vec<u8>, expected: AgentExpected) -> Seed {
 // agent_inputs
 
 /// Selector bytes of the layout.
-const AGENT_CONF: u8 = 0;
+const SURMA_CONF: u8 = 0;
 const FAILSAFE_CONF: u8 = 1;
 const KEY_NAME: u8 = 2;
 const KEY_FILE: u8 = 3;
 const HOST_ID: u8 = 4;
-const AGENT_CONF_PADDED: u8 = 5;
+const SURMA_CONF_PADDED: u8 = 5;
 const FAILSAFE_CONF_PADDED: u8 = 6;
+const HELPER_CONF: u8 = 7;
+const AGENT_CONF: u8 = 8;
+const HELPER_CONF_PADDED: u8 = 9;
+const AGENT_CONF_PADDED: u8 = 10;
 
-/// A valid `agent.conf` of four lines.
+/// The error of a file over 65,536 bytes.
+const TOO_LARGE: ParseError = ParseError {
+    line: 0,
+    kind: ParseErrorKind::TooLarge,
+};
+
+/// A valid `surma.conf` of four lines.
 const M: &str = "[controller]\naddresses=10.46.10.5\nstream_port=9443\nenrollment_port=9444\n";
 
-/// The example file.
-const EXAMPLE: &str = "\
-# /etc/surma/agent.conf
+/// A valid `agent.conf` of two lines.
+const A: &str = "[controller]\nendpoint=x\n";
+
+/// The example `surma.conf`.
+const SURMA_EXAMPLE: &str = "\
+# /etc/surma/surma.conf
 
 [controller]
-endpoint         = surma.example.com
 stream_port      = 9443
 enrollment_port  = 9444
 # Addresses for the self-preservation rules and the
-# unit's IPAddressAllow= list. Must cover every address
-# the endpoint resolves to.
+# IPAddressAllow= list of surma-agent.service. Must cover
+# every address the endpoint in agent.conf resolves to.
 addresses        = 10.46.10.5, 10.46.10.6, 2001:db8:46:10::5
-ca_cert          = /etc/surma/ca.pem
+";
+
+/// The example `agent.conf`.
+const AGENT_EXAMPLE: &str = "\
+# /etc/surma/agent.conf
+
+[controller]
+endpoint              = surma.example.com
+ca_cert               = /etc/surma/ca.pem
 
 [bootstrap]
-token_file       = /etc/surma/bootstrap-token
+token_file            = /etc/surma/bootstrap-token
 
 [security]
-landlock_required = true    # refuse to start without Landlock
+landlock_required     = true    # refuse to start without Landlock
 
 [timers]
 heartbeat_interval    = 60      # seconds
@@ -178,7 +217,21 @@ failsafe_timeout      = 0       # seconds, 0 = disabled
 reconnect_max_backoff = 60      # seconds
 
 [logging]
-level       = info      # debug, info, warn, error
+level                 = info    # debug, info, warn, error
+";
+
+/// The example `helper.conf`.
+const HELPER_EXAMPLE: &str = "\
+# /etc/surma/helper.conf (optional)
+
+[timers]
+# How long the network waits at boot for the rules to be
+# restored. Less: it may start earlier without rules. More:
+# a host that cannot restore them is unreachable for longer.
+boot_wait_limit   = 30      # seconds, 10 to 300
+
+[security]
+landlock_required = true    # refuse to start without Landlock
 ";
 
 /// `M` with tabs and spaces in every place that allows them.
@@ -246,17 +299,19 @@ fn padded(selector: u8, extra: u8, text: &str) -> Vec<u8> {
     b
 }
 
+/// An accepted `surma.conf`.
 fn conf_ok(name: &str, text: &str, want: ControllerConfig) -> Seed {
-    let bytes = selected(AGENT_CONF, text.as_bytes());
-    let name = format!("agent-conf-{name}");
-    agent_seed(name, bytes, AgentExpected::AgentConf(Ok(want)))
+    let bytes = selected(SURMA_CONF, text.as_bytes());
+    let name = format!("surma-conf-{name}");
+    agent_seed(name, bytes, AgentExpected::SurmaConf(Ok(want)))
 }
 
+/// A refused `surma.conf`.
 fn conf_err(name: &str, text: impl AsRef<[u8]>, line: u32, kind: ParseErrorKind) -> Seed {
-    let bytes = selected(AGENT_CONF, text.as_ref());
+    let bytes = selected(SURMA_CONF, text.as_ref());
     let want = Err(ParseError { line, kind });
-    let name = format!("agent-conf-{name}");
-    agent_seed(name, bytes, AgentExpected::AgentConf(want))
+    let name = format!("surma-conf-{name}");
+    agent_seed(name, bytes, AgentExpected::SurmaConf(want))
 }
 
 /// A list with a comma between the items.
@@ -264,23 +319,20 @@ fn listed(items: impl Iterator<Item = String>) -> String {
     items.collect::<Vec<_>>().join(",")
 }
 
-fn agent_conf_accepted(seeds: &mut Vec<Seed>) {
+fn surma_conf_accepted(seeds: &mut Vec<Seed>) {
     let addresses = vec![
         v4([10, 46, 10, 5]),
         v4([10, 46, 10, 6]),
         v6([0x2001, 0xdb8, 0x46, 0x10, 0, 0, 0, 5]),
     ];
-    seeds.push(conf_ok("example", EXAMPLE, config(addresses, 9443, 9444)));
+    let want = config(addresses, 9443, 9444);
+    seeds.push(conf_ok("example", SURMA_EXAMPLE, want));
     seeds.push(conf_ok("m", M, m_config()));
     let text = "[controller]\naddresses=10.46.10.5\nstream_port=9443\nenrollment_port=9444";
     seeds.push(conf_ok("no-last-lf", text, m_config()));
     seeds.push(conf_ok("blanks", M_BLANKS, m_config()));
     let text = m_with("10.46.10.5", "9443#9999");
     seeds.push(conf_ok("comment-after-value", &text, m_config()));
-    let text = format!("{M}[logging]\nlevel=a=b\n");
-    seeds.push(conf_ok("value-with-equals", &text, m_config()));
-    let text = format!("{M}[logging]\nlevel=\n");
-    seeds.push(conf_ok("empty-value", &text, m_config()));
     let text = format!("{}\n{M}", "#".repeat(1_024));
     seeds.push(conf_ok("longest-line", &text, m_config()));
     let text = format!("{M}# \x7E\n");
@@ -321,17 +373,17 @@ fn agent_conf_accepted(seeds: &mut Vec<Seed>) {
     let want = v6([0x2001, 0xdb8, 1, 2, 3, 4, 0xc000, 0x201]);
     alone("v6-quad-at-end", "2001:db8:1:2:3:4:192.0.2.1", want);
 
-    let bytes = padded(AGENT_CONF_PADDED, 7, M);
-    let want = AgentExpected::AgentConf(Ok(m_config()));
-    seeds.push(agent_seed("agent-conf-largest".to_string(), bytes, want));
+    let bytes = padded(SURMA_CONF_PADDED, 7, M);
+    let want = AgentExpected::SurmaConf(Ok(m_config()));
+    seeds.push(agent_seed("surma-conf-largest".to_string(), bytes, want));
 }
 
 /// Errors of the whole file, and of lines whatever their key.
-fn agent_conf_refused(seeds: &mut Vec<Seed>) {
+fn surma_conf_refused(seeds: &mut Vec<Seed>) {
     use ParseErrorKind::*;
 
     seeds.push(conf_err("empty", "", 0, MissingSection));
-    let text = "[logging]\n";
+    let text = "# x\n";
     seeds.push(conf_err("no-controller", text, 0, MissingSection));
     let text = "[controller]\nstream_port=9443\nenrollment_port=9444\n";
     seeds.push(conf_err("no-addresses", text, 0, MissingKey));
@@ -342,12 +394,9 @@ fn agent_conf_refused(seeds: &mut Vec<Seed>) {
 
     let with_foo = format!("foo\n{M}");
     for (name, text) in [("too-large", M), ("too-large-foo", with_foo.as_str())] {
-        let bytes = padded(AGENT_CONF_PADDED, 8, text);
-        let want = AgentExpected::AgentConf(Err(ParseError {
-            line: 0,
-            kind: TooLarge,
-        }));
-        seeds.push(agent_seed(format!("agent-conf-{name}"), bytes, want));
+        let bytes = padded(SURMA_CONF_PADDED, 8, text);
+        let want = AgentExpected::SurmaConf(Err(TOO_LARGE));
+        seeds.push(agent_seed(format!("surma-conf-{name}"), bytes, want));
     }
 
     let text = format!("{}\n{M}", "#".repeat(1_025));
@@ -372,7 +421,8 @@ fn agent_conf_refused(seeds: &mut Vec<Seed>) {
         ("syntax-uppercase-key", "Level=1", Syntax),
         ("unknown-section", "[other]", UnknownSection),
         ("unknown-key", "foo=1", UnknownKey),
-        ("key-of-other-section", "level=info", UnknownKey),
+        ("key-of-agent-conf", "endpoint=x", UnknownKey),
+        ("section-of-other-files", "[timers]", UnknownSection),
         ("duplicate-section", "[controller]", DuplicateSection),
         ("duplicate-key", "stream_port=9443", DuplicateKey),
         ("first-bad-line", "foo=1\nfoo", UnknownKey),
@@ -380,14 +430,14 @@ fn agent_conf_refused(seeds: &mut Vec<Seed>) {
     for (name, line, kind) in fifth {
         seeds.push(conf_err(name, format!("{M}{line}\n"), 5, kind));
     }
-    let text = "[logging]\nbogus\n";
+    let text = "# x\nbogus\n";
     seeds.push(conf_err("line-before-missing", text, 2, Syntax));
     let text = format!("stream_port=9443\n{M}");
     seeds.push(conf_err("outside-section", text, 1, OutsideSection));
 }
 
-/// Errors in the values of `[controller]`.
-fn agent_conf_bad_values(seeds: &mut Vec<Seed>) {
+/// Errors in the values of `surma.conf`.
+fn surma_conf_bad_values(seeds: &mut Vec<Seed>) {
     let text = m_with(&listed((1..=17).map(|i| format!("10.46.10.{i}"))), "9443");
     let kind = ParseErrorKind::TooManyAddresses;
     seeds.push(conf_err("seventeen-addresses", text, 2, kind));
@@ -438,6 +488,124 @@ fn agent_conf_bad_values(seeds: &mut Vec<Seed>) {
         let name = format!("bad-port-{name}");
         let text = m_with("10.46.10.5", port);
         seeds.push(conf_err(&name, text, 3, ParseErrorKind::BadPort));
+    }
+}
+
+fn agent_ok(name: &str, text: &str) -> Seed {
+    let bytes = selected(AGENT_CONF, text.as_bytes());
+    let want = AgentExpected::AgentConf(Ok(AgentConfig {}));
+    agent_seed(format!("agent-conf-{name}"), bytes, want)
+}
+
+fn agent_err(name: &str, text: &str, line: u32, kind: ParseErrorKind) -> Seed {
+    let bytes = selected(AGENT_CONF, text.as_bytes());
+    let want = AgentExpected::AgentConf(Err(ParseError { line, kind }));
+    agent_seed(format!("agent-conf-{name}"), bytes, want)
+}
+
+fn agent_conf(seeds: &mut Vec<Seed>) {
+    use ParseErrorKind::*;
+
+    seeds.push(agent_ok("example", AGENT_EXAMPLE));
+    seeds.push(agent_ok("a", A));
+    let text = format!("{A}[logging]\nlevel=a=b\n");
+    seeds.push(agent_ok("value-with-equals", &text));
+    let text = format!("{A}[logging]\nlevel=\n");
+    seeds.push(agent_ok("empty-value", &text));
+    let bytes = padded(AGENT_CONF_PADDED, 7, A);
+    let want = AgentExpected::AgentConf(Ok(AgentConfig {}));
+    seeds.push(agent_seed("agent-conf-largest".to_string(), bytes, want));
+
+    let bytes = padded(AGENT_CONF_PADDED, 8, A);
+    let want = AgentExpected::AgentConf(Err(TOO_LARGE));
+    let name = "agent-conf-too-large".to_string();
+    seeds.push(agent_seed(name, bytes, want));
+    seeds.push(agent_err("empty", "", 0, MissingSection));
+    let text = "[logging]\n";
+    seeds.push(agent_err("no-controller", text, 0, MissingSection));
+    let text = "[controller]\nca_cert=x\n";
+    seeds.push(agent_err("no-endpoint", text, 0, MissingKey));
+    let text = "[logging]\nbogus\n";
+    seeds.push(agent_err("line-before-missing", text, 2, Syntax));
+    let text = format!("{A}stream_port=9443\n");
+    seeds.push(agent_err("key-of-surma-conf", &text, 3, UnknownKey));
+    let text = format!("{A}[timers]\nboot_wait_limit=30\n");
+    seeds.push(agent_err("key-of-helper-conf", &text, 4, UnknownKey));
+    let text = format!("{A}level=info\n");
+    seeds.push(agent_err("key-of-other-section", &text, 3, UnknownKey));
+    let text = format!("{A}endpoint=x\n");
+    seeds.push(agent_err("duplicate-key", &text, 3, DuplicateKey));
+}
+
+fn boot_wait_text(value: &str) -> String {
+    format!("[timers]\nboot_wait_limit={value}\n")
+}
+
+/// `millis` is the limit the file must give.
+fn helper_expected(millis: u64) -> AgentExpected {
+    AgentExpected::HelperConf(Ok(HelperConfig {
+        boot_wait_limit: Millis(millis),
+    }))
+}
+
+fn helper_ok(name: &str, text: &str, millis: u64) -> Seed {
+    let bytes = selected(HELPER_CONF, text.as_bytes());
+    let name = format!("helper-conf-{name}");
+    agent_seed(name, bytes, helper_expected(millis))
+}
+
+fn helper_err(name: &str, text: &str, line: u32, kind: ParseErrorKind) -> Seed {
+    let bytes = selected(HELPER_CONF, text.as_bytes());
+    let want = AgentExpected::HelperConf(Err(ParseError { line, kind }));
+    agent_seed(format!("helper-conf-{name}"), bytes, want)
+}
+
+fn helper_conf(seeds: &mut Vec<Seed>) {
+    use ParseErrorKind::*;
+
+    seeds.push(helper_ok("example", HELPER_EXAMPLE, 30_000));
+    seeds.push(helper_ok("empty", "", 30_000));
+    seeds.push(helper_ok("no-limit", "[timers]\n", 30_000));
+    seeds.push(helper_ok("least", &boot_wait_text("10"), 10_000));
+    seeds.push(helper_ok("greatest", &boot_wait_text("300"), 300_000));
+    let bytes = padded(HELPER_CONF_PADDED, 7, &boot_wait_text("10"));
+    let name = "helper-conf-largest".to_string();
+    seeds.push(agent_seed(name, bytes, helper_expected(10_000)));
+
+    let bytes = padded(HELPER_CONF_PADDED, 8, &boot_wait_text("10"));
+    let want = AgentExpected::HelperConf(Err(TOO_LARGE));
+    let name = "helper-conf-too-large".to_string();
+    seeds.push(agent_seed(name, bytes, want));
+    let text = "[controller]\n";
+    seeds.push(helper_err(
+        "section-of-other-files",
+        text,
+        1,
+        UnknownSection,
+    ));
+    let text = "[timers]\nfailsafe_timeout=0\n";
+    seeds.push(helper_err("key-of-agent-conf", text, 2, UnknownKey));
+    let text = "[security]\nboot_wait_limit=30\n";
+    seeds.push(helper_err("key-of-other-section", text, 2, UnknownKey));
+    let text = "[timers]\nboot_wait_limit=30\nboot_wait_limit=30\n";
+    seeds.push(helper_err("duplicate-key", text, 3, DuplicateKey));
+
+    let bad_limits = [
+        ("9", "9"),
+        ("301", "301"),
+        ("zero", "0"),
+        ("leading-zero", "010"),
+        ("plus", "+30"),
+        ("minus", "-30"),
+        ("unit", "30s"),
+        ("two", "30 30"),
+        ("empty", ""),
+        ("over-32-bits", "4294967326"),
+    ];
+    for (name, value) in bad_limits {
+        let name = format!("bad-limit-{name}");
+        let text = boot_wait_text(value);
+        seeds.push(helper_err(&name, &text, 2, BadBootWaitLimit));
     }
 }
 
@@ -646,9 +814,11 @@ fn host_ids(seeds: &mut Vec<Seed>) {
 
 pub(crate) fn agent_inputs() -> Vec<Seed> {
     let mut seeds = Vec::new();
-    agent_conf_accepted(&mut seeds);
-    agent_conf_refused(&mut seeds);
-    agent_conf_bad_values(&mut seeds);
+    surma_conf_accepted(&mut seeds);
+    surma_conf_refused(&mut seeds);
+    surma_conf_bad_values(&mut seeds);
+    agent_conf(&mut seeds);
+    helper_conf(&mut seeds);
     failsafe_conf_accepted(&mut seeds);
     failsafe_conf_refused(&mut seeds);
     key_names(&mut seeds);

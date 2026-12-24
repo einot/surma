@@ -1250,6 +1250,10 @@ Properties:
        reading the file again, whenever it has connected to a
        restarted helper. A helper that already holds a ruleset
        is sent nothing.
+       A mistake in the Network Agent's own file, agent.conf,
+       does not prevent this: the agent then restores the rules
+       but does not contact the controller until the file is
+       corrected and the agent restarted (Section 25.1).
        If table inet surma is missing (the host rebooted) or was built by an older
        helper version, this restores it. If the table survived
        a service restart, the helper accepts only the ruleset
@@ -1400,6 +1404,8 @@ Properties:
     - Optional: after failsafe_timeout without controller
       contact (default 0 = disabled), the agent asks the
       helper to enter the failsafe (FAILSAFE_ENTER, spec §19).
+      Not if agent.conf, which holds this setting, is missing
+      or faulty: the failsafe is then off (Section 25.1).
       The helper rebuilds table inet surma in one atomic
       batch (spec §42), with the layer chains replaced by a
       minimal policy:
@@ -4582,15 +4588,19 @@ extra group.
     ─────────────────────────────────────────────────────────
     /etc/surma/                root:surma           0750
       surma.conf               root:surma           0640
-        Configuration of both services
+        Settings that both services use
       identity/                root:surma           0750
         host-id                root:surma           0640
         Host UUID, created once by surma-host-id
+      agent.conf               root:surma-agent     0640
+        Settings of the Network Agent
       ca.pem                   root:surma-agent     0640
         Pinned controller root CA
       bootstrap-token          root:surma-agent     0640
         Enrollment token; removed by root once the host has
         enrolled (Section 10.2)
+      helper.conf              root:surma-helper    0640
+        Settings of the Firewall Helper (optional)
       ruleset-keys/            root:surma-helper    0750
         <id>.pub               root:surma-helper    0640
         Ruleset signature public keys
@@ -4643,20 +4653,21 @@ extra group.
 No status files are written: systemctl status surma-helper shows the
 host's state, and so does the controller.
 
-The code on main still has one program and one user, and reads
-/etc/surma/agent.conf and /var/lib/surma/host-id, until issue #29
-is implemented.
+The code on main still has one program and one user until issue
+#29 is implemented. It reads all three configuration files, and
+/var/lib/surma/host-id instead of the one in identity/.
 
 There are no nftables ruleset files: the helper builds rules
 through netlink from memory, and restores come from ruleset.bin.
 Ruleset history is kept by the controller (Section 16.5), not the
 host. Logs go to stderr and journald; there is no /var/log/surma.
 
-The Firewall Helper reads the files it needs (controller addresses,
-failsafe policy, public keys, host ID) itself, at its start. After
-that it has no filesystem access (spec §9, §32). A change to them
-takes effect when surma-helper.service is restarted. The Network
-Agent reads host-id again at every connection to the helper.
+The Firewall Helper reads the files it needs (surma.conf,
+helper.conf, failsafe policy, public keys, host ID) itself, at its
+start. After that it has no filesystem access (spec §9, §32). A
+change to them takes effect when surma-helper.service is
+restarted. The Network Agent reads host-id again at every
+connection to the helper.
 
 ### 24.2 Controller
 
@@ -4673,53 +4684,103 @@ with the controller.
 
 ### 25.1 Agent Configuration
 
+There are three files (ADR 0005, U13). surma.conf holds only the
+settings that both services use:
+
     # /etc/surma/surma.conf
-    # (agent.conf in the code on main until issue #29, without
-    # boot_wait_limit)
 
     [controller]
-    endpoint         = surma.example.com
     stream_port      = 9443
     enrollment_port  = 9444
     # Addresses for the self-preservation rules and the
     # IPAddressAllow= list of surma-agent.service. Must cover
-    # every address the endpoint resolves to.
+    # every address the endpoint in agent.conf resolves to.
     addresses        = 10.46.10.5, 10.46.10.6, 2001:db8:46:10::5
-    ca_cert          = /etc/surma/ca.pem
+
+agent.conf holds the settings of the Network Agent. Only endpoint
+is required; the other values shown are the defaults:
+
+    # /etc/surma/agent.conf
+
+    [controller]
+    endpoint              = surma.example.com
+    ca_cert               = /etc/surma/ca.pem
 
     [bootstrap]
-    token_file       = /etc/surma/bootstrap-token
+    token_file            = /etc/surma/bootstrap-token
 
     [security]
-    landlock_required = true    # refuse to start without Landlock
+    landlock_required     = true    # refuse to start without Landlock
 
     [timers]
     heartbeat_interval    = 60      # seconds
     status_poll_interval  = 30      # seconds (helper status, drift)
     failsafe_timeout      = 0       # seconds, 0 = disabled
     reconnect_max_backoff = 60      # seconds
+
+    [logging]
+    level                 = info    # debug, info, warn, error
+
+helper.conf holds the settings of the Firewall Helper. The file is
+optional, and the values shown are the defaults:
+
+    # /etc/surma/helper.conf (optional)
+
+    [timers]
     # How long the network waits at boot for the rules to be
     # restored. Less: it may start earlier without rules. More:
     # a host that cannot restore them is unreachable for longer.
-    boot_wait_limit       = 30      # seconds, 10 to 300
+    boot_wait_limit   = 30      # seconds, 10 to 300
 
-    [logging]
-    level       = info      # debug, info, warn, error
+    [security]
+    landlock_required = true    # refuse to start without Landlock
 
 Certificate, key and state paths are fixed under /var/lib/surma
 and are not configurable.
 
-Both services read this file and reject it as a whole if any line
-is malformed. The Firewall Helper uses only the [controller] keys
-addresses, stream_port and enrollment_port, [timers]
-boot_wait_limit and [security] landlock_required; the rest is for
-the Network Agent, except that both use landlock_required (spec
-§9, §31). After a change, restart surma-helper.service: a mistake
-in the file then shows at once. Otherwise it shows at the next
-boot, where the helper does not start and the network does not
-wait for it (spec §4). A host with another token_file needs a drop-in for
-surma-host-id.service, whose condition names the default path
-(ADR 0005, A10).
+Each service reads surma.conf and its own file, checks each as a
+whole, and rejects it as a whole if any line is malformed or names
+an unknown section or key. A key in the wrong file is unknown
+there. The log names the file, the line and the kind of error, not
+the right file:
+
+    Key                                      Belongs in
+    ─────────────────────────────────────────────────────────
+    addresses, stream_port, enrollment_port  surma.conf
+    endpoint, ca_cert, token_file,           agent.conf
+    heartbeat_interval, level,
+    status_poll_interval, failsafe_timeout,
+    reconnect_max_backoff
+    boot_wait_limit                          helper.conf
+    landlock_required                        agent.conf and
+                                             helper.conf, each for
+                                             its own service
+
+What a mistake does (spec §9):
+
+    surma.conf    Neither service starts. A missing file is a
+                  mistake too.
+    helper.conf   The helper does not start. If the file is
+                  missing, the defaults apply, which is logged.
+    agent.conf    The helper is not affected. The agent restores
+                  the saved rules, but uses nothing from the file
+                  and does not contact the controller, which sees
+                  the host as disconnected. A failsafe_timeout set
+                  in the file is then off too, so the agent does
+                  not enter the failsafe. A missing file is a
+                  mistake too. Without Landlock in the kernel, the
+                  agent does not start and restores nothing.
+
+The code on main, still one program, exits on any of these
+mistakes, and does not use boot_wait_limit yet (ADR 0005,
+Implementation steps).
+
+After a change, restart the services that read the file: a mistake
+then shows at once. Otherwise it shows at the next boot, where a
+helper that does not start leaves the host without rules, and the
+network does not wait for it (spec §4). A host with another
+token_file needs a drop-in for surma-host-id.service, whose
+condition names the default path (ADR 0005, A10).
 
 ### 25.2 Enforcement Scoping (Controller-Side, Per Layer)
 

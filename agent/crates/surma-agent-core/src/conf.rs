@@ -1,14 +1,18 @@
-//! The line grammar of `agent.conf` and `failsafe.conf`, and the addresses,
-//! ports and prefixes in them (docs/linux-agent-security-spec.md §9, §25;
-//! ADR 0004 D4).
+//! The line grammar of `surma.conf`, `agent.conf`, `helper.conf` and
+//! `failsafe.conf`, and the values in them
+//! (docs/linux-agent-security-spec.md §9, §25; ADR 0004 D4; ADR 0005 D2, D6,
+//! U13).
+//!
+//! A file is checked as a whole and rejected as a whole. A section or key
+//! that belongs in another file is unknown.
 
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
 use surma_ipc::ruleset::{Family, Prefix};
-use surma_nft::{Address, MAX_CONTROLLER_ADDRESSES, MAX_FAILSAFE_PREFIXES};
+use surma_nft::{Address, MAX_CONTROLLER_ADDRESSES, MAX_FAILSAFE_PREFIXES, Millis};
 
-use crate::{ControllerConfig, ParseError, ParseErrorKind as Kind};
+use crate::{AgentConfig, ControllerConfig, HelperConfig, ParseError, ParseErrorKind as Kind};
 
 /// A known section and its known keys.
 type Section = (&'static str, &'static [&'static str]);
@@ -20,14 +24,14 @@ type Seen = Vec<&'static str>;
 /// The one section and key of `failsafe.conf` (ADR 0004 D4).
 const FAILSAFE_CONF_KEYS: Schema = &[("failsafe", &["allow_ssh_from"])];
 
-/// Parses `agent.conf` (ADR 0004 D4). Only `[controller]` `addresses`,
-/// `stream_port` and `enrollment_port` are interpreted; the other known keys
-/// are accepted with any value.
-pub fn parse_agent_conf(text: &[u8]) -> Result<ControllerConfig, ParseError> {
+/// Parses `surma.conf`, the settings both services use: `[controller]`
+/// `addresses`, `stream_port` and `enrollment_port`, all required (spec §9;
+/// ADR 0004 D4; ADR 0005 D2, U13).
+pub fn parse_surma_conf(text: &[u8]) -> Result<ControllerConfig, ParseError> {
     let mut addresses = None;
     let mut stream_port = None;
     let mut enrollment_port = None;
-    let sections = parse_lines(text, crate::AGENT_CONF_KEYS, |section, key, value| {
+    let sections = parse_lines(text, crate::SURMA_CONF_KEYS, |section, key, value| {
         match (section, key) {
             ("controller", "addresses") => addresses = Some(parse_addresses(value)?),
             ("controller", "stream_port") => stream_port = Some(parse_port(value)?),
@@ -45,6 +49,41 @@ pub fn parse_agent_conf(text: &[u8]) -> Result<ControllerConfig, ParseError> {
         stream_port: stream_port.ok_or_else(missing)?,
         enrollment_port: enrollment_port.ok_or_else(missing)?,
     })
+}
+
+/// Parses `agent.conf`, the settings of the Network Agent only (ADR 0005 D2,
+/// U13). `[controller]` `endpoint` is required. No value is interpreted yet:
+/// every known key is accepted with any value, also an empty one.
+pub fn parse_agent_conf(text: &[u8]) -> Result<AgentConfig, ParseError> {
+    let mut endpoint = false;
+    let sections = parse_lines(text, crate::AGENT_CONF_KEYS, |section, key, _| {
+        if (section, key) == ("controller", "endpoint") {
+            endpoint = true;
+        }
+        Ok(())
+    })?;
+    if !sections.contains(&"controller") {
+        return Err(at(0, Kind::MissingSection));
+    }
+    if !endpoint {
+        return Err(at(0, Kind::MissingKey));
+    }
+    Ok(AgentConfig {})
+}
+
+/// Parses `helper.conf`, the settings of the Firewall Helper only (spec §9;
+/// ADR 0005 D2, D6, U13). Nothing is required: an empty file gives the
+/// defaults. `[security]` `landlock_required` is accepted with any value for
+/// now.
+pub fn parse_helper_conf(text: &[u8]) -> Result<HelperConfig, ParseError> {
+    let mut config = HelperConfig::default();
+    parse_lines(text, crate::HELPER_CONF_KEYS, |section, key, value| {
+        if (section, key) == ("timers", "boot_wait_limit") {
+            config.boot_wait_limit = parse_boot_wait(value)?;
+        }
+        Ok(())
+    })?;
+    Ok(config)
 }
 
 /// Parses `failsafe.conf` (ADR 0004 D4). An empty `allow_ssh_from` is a
@@ -228,6 +267,15 @@ pub(crate) fn parse_decimal(text: &[u8]) -> Option<u32> {
 fn parse_port(value: &[u8]) -> Result<u16, Kind> {
     let port = parse_decimal(value).and_then(|n| u16::try_from(n).ok());
     port.filter(|&port| port != 0).ok_or(Kind::BadPort)
+}
+
+/// `BOOT_WAIT_MIN_SECONDS` to `BOOT_WAIT_MAX_SECONDS` seconds, decimal, no
+/// sign, unit or leading zero (ADR 0005 D6, U13).
+fn parse_boot_wait(value: &[u8]) -> Result<Millis, Kind> {
+    let allowed = crate::BOOT_WAIT_MIN_SECONDS..=crate::BOOT_WAIT_MAX_SECONDS;
+    let seconds = parse_decimal(value).filter(|s| allowed.contains(s));
+    let millis = seconds.and_then(|s| u64::from(s).checked_mul(1_000));
+    millis.map(Millis).ok_or(Kind::BadBootWaitLimit)
 }
 
 /// A comma-separated list of 1 to `MAX_CONTROLLER_ADDRESSES` addresses, in

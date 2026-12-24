@@ -11,9 +11,10 @@
     `/etc/surma/identity/`, so no unprivileged user can write it any more.
     The `agent_inputs` target stays, and stays required before the first
     release;
-  - `agent.conf` is called `surma.conf` (ADR 0005, U9), from step 2 of ADR
-    0005's "Implementation steps" on. Its grammar does not change; the parser
-    interprets one key more, `[timers] boot_wait_limit`.
+  - `agent.conf` is divided into `surma.conf`, `agent.conf` and `helper.conf`
+    (ADR 0005, D2 and U13), each with a parser of its own. The line grammar
+    does not change. This change is made, with step 2a of ADR 0005's
+    "Implementation steps", and D4 describes it.
 - Scope: Milestone 1a; the fuzz targets that
   `docs/linux-agent-security-spec.md` §57 step 2 and §44 "Test harness"
   call for, and that ADR 0001 (Consequences) deferred until a pinned
@@ -165,7 +166,7 @@ variable (assumption 20).
 | `nft_events` | `classify_events`, `NetlinkKernel::drain_events` | Initial `Events`, then datagrams, truncated datagrams, receive errors and empty receives. Each datagram is classified from the initial value, and the same items are drained through a fake event socket. A message of a subsystem other than nf_tables (10), with a body under 4 bytes or with malformed attributes is lost events (`overrun`). `NEWGEN` (15) sets `generation` from a 4-byte `NFTA_GEN_ID`, the last one winning, and is lost events without one. Any other message without a table name (attribute 1) is lost events; family `inet` (1) with table `surma` sets `surma_touched`; otherwise `NEWTABLE`, `DELTABLE`, `NEWCHAIN` and `DELCHAIN` (0, 2, 3, 5) set `foreign_chains_touched`. A framing defect is lost events and ends the datagram; an empty datagram is lost events. No field is ever cleared. Draining, a truncated datagram and `ENOBUFS` (105) are lost events, another receive error is `Err` with its errno, and `WouldBlock` ends the pass with `Ok`; the command socket, `leave` and `join` are not used (§27; §42 Changes by other tools; ADR 0002, Public API for tests). |
 | `nft_marker` | `Marker::parse`, `Marker::encode` | The input is the text. `parse` gives a marker exactly when the text has §25's form: at most 112 bytes, each 0x20 to 0x7E; `surma1 g=<G> s=<S> m=<e|a> f=<0|1> d=<D>` with `G` and `S` decimal without leading zeros, `G` at most 2^64-1, `S` from 1 to 65535 (assumption 49), `D` 64 lowercase hex digits; nothing appended when `S` is 1, and otherwise nothing or text that starts with a space. Its fields are the text's, and `encode` gives the text without what was appended. |
 | `nft_read` | `NetlinkKernel::read_table`, `generation`, `foreign_base_chains` | One operation over a scripted command socket. The model below. |
-| `agent_inputs` | `parse_agent_conf`, `parse_failsafe_conf`, `parse_key_name`, `parse_key_file`, `parse_host_id` | One input goes to one parser. The checks below. |
+| `agent_inputs` | `parse_surma_conf`, `parse_agent_conf`, `parse_helper_conf`, `parse_failsafe_conf`, `parse_key_name`, `parse_key_file`, `parse_host_id` | One input goes to one parser. The checks below. |
 | `saved_ruleset` | `SavedRuleset::new`, `generation`, `message_count`, `message` | One saved file. The checks below. |
 
 The IPC model predicts each response before it is handled. It covers §24
@@ -268,21 +269,29 @@ counted unless one fact excludes it: a family other than `inet`, `ip` and
 the privileged process (ADR 0004, D4), so this target is required before
 the first release.
 
-*Layout.* Byte 0 modulo 7 selects the parser, and the rest is its input,
-except for the last two values:
+*Layout.* Byte 0 modulo 11 selects the parser, and the rest is its input,
+except for the values 5, 6, 9 and 10:
 
 | Value | Input |
 |---|---|
-| 0 | `agent.conf`: the text |
+| 0 | `surma.conf`: the text |
 | 1 | `failsafe.conf`: the text |
 | 2 | a key file's name |
 | 3 | a key file's content |
 | 4 | `host-id`'s content |
-| 5 | `agent.conf` at the size limit: byte 1 gives the length, 65,529 plus its low four bits; the text is the rest, an LF, and comment lines of at most 1,024 bytes up to that length |
+| 5 | `surma.conf` at the size limit: byte 1 gives the length, 65,529 plus its low four bits; the text is the rest, an LF, and comment lines of at most 1,024 bytes up to that length |
 | 6 | the same for `failsafe.conf` |
+| 7 | `helper.conf`: the text |
+| 8 | `agent.conf`: the text |
+| 9 | as value 5, for `helper.conf` |
+| 10 | as value 5, for `agent.conf` |
 
-An empty input is an empty `agent.conf`. Values 5 and 6 reach the 65,536-byte
-limit from both sides with inputs of a few bytes (assumption 51).
+An empty input is an empty `surma.conf`. Values 5, 6, 9 and 10 reach the
+65,536-byte limit from both sides with inputs of a few bytes (assumption 51).
+A change of the modulus gives an old input another parser. An input kept in
+`agent/fuzz/regressions/` SHALL therefore have the plain value as byte 0, not
+a larger byte with the same remainder, and new parsers get new values at the
+end.
 
 *Configuration files.* The harness lists the faults of each line instead of
 predicting the order in which a parser would meet them, because ADR 0004
@@ -295,6 +304,12 @@ be:
   `MissingKey` at line 0 without a required key;
 - otherwise `Ok` with exactly the values of the text, in file order.
 
+What is required (ADR 0005, D2): in `surma.conf`, `[controller]` with all its
+three keys; in `agent.conf`, `[controller]` with `endpoint`; in
+`failsafe.conf`, what ADR 0004, D4 says; in `helper.conf`, nothing. For
+`helper.conf` the value is `boot_wait_limit` in milliseconds, 30,000 without
+the key. For `agent.conf`, `Ok` holds no value yet.
+
 The faults of a line (ADR 0004, D4) are:
 - `LineTooLong` over 1,024 bytes, and `BadByte` for a byte other than TAB
   and 0x20-0x7E. A line with either has no other fault;
@@ -304,7 +319,9 @@ The faults of a line (ADR 0004, D4) are:
 - for a pair, `OutsideSection`; otherwise `UnknownKey`; otherwise
   `DuplicateKey` and the faults of its value, which can occur together;
 - for a value: `BadPort`; `BadAddress` and `TooManyAddresses`, together or
-  alone; `BadPrefix` and `TooManyPrefixes`, likewise.
+  alone; `BadPrefix` and `TooManyPrefixes`, likewise; `BadBootWaitLimit`
+  (ADR 0005, D6). The other values of `agent.conf` and `helper.conf` have no
+  faults until they are checked (issues #31, #37, #41).
 
 The harness reads a line in one pass, byte by byte, and reads addresses
 with a parser of its own, written from RFC 4291 section 2.2 and ADR 0004's
@@ -410,8 +427,9 @@ seeds follow the order in which `surma-nft` sends its dumps, which ADR
 checks fail, and then the seeds are reordered, not the oracle.
 
 The seeds of `agent_inputs` are texts written in the harness from the rules
-of ADR 0004, D4: the worked examples of ARCHITECTURE.md §25.1 and §25.3,
-key 1 of `vectors.txt`, at least one text for each error kind, and the last
+of ADR 0004, D4 and ADR 0005, D2 and D6: the worked examples of
+ARCHITECTURE.md §25.1 (three files) and §25.3, key 1 of `vectors.txt`, at
+least one text for each error kind, keys in the wrong file, and the last
 accepted and the first refused value of each numeric limit. At the edges of
 the allowed bytes, of the refused address ranges and of the digits and
 letters there are samples, not a text on both sides of every edge
@@ -1675,14 +1693,14 @@ earlier ADR, except where an item names a decision of the user.
       can be re-run from the Actions tab.
     - What the log publishes, and the user's decision on it: assumption 15.
 51. One `agent_inputs` input drives one parser, chosen by its first byte,
-    instead of all five. A mutation then works on one grammar, and a crash
+    instead of all seven. A mutation then works on one grammar, and a crash
     names its parser. libFuzzer divides the time between the parsers by
     itself, so nothing guarantees `host-id` a share. Its form is small, and
     the seeds cover each of its rules: an ID with and without the LF, and
     refused texts with a digit too few or too many, a missing or misplaced
     hyphen, an uppercase text, the letter `g`, the all-zero ID and other
     endings.
-    The seeds of the five parsers do not stand at every edge (D6). Among
+    The seeds of the seven parsers do not stand at every edge (D6). Among
     those without a seed are the bytes next to TAB and LF (0x08 and 0x0B),
     the first address of each multicast range (only the failsafe prefixes
     `224.0.0.0/4` and `ff00::/8` start there), the first address after the
@@ -1710,8 +1728,10 @@ earlier ADR, except where an item names a decision of the user.
     If the crate disagrees with one of these, that is a question about ADR
     0004 for the architect; the oracle is not changed to match the crate.
     The harness writes the known sections and keys as literals. Once per
-    process it checks that `AGENT_CONF_KEYS`, `MAX_CONFIG_FILE`,
-    `MAX_CONFIG_LINE` and `MAX_SAVED_RULESET` equal ADR 0004's values.
+    process it checks that `MAX_CONFIG_FILE`, `MAX_CONFIG_LINE` and
+    `MAX_SAVED_RULESET` equal ADR 0004's values, and that `SURMA_CONF_KEYS`,
+    `AGENT_CONF_KEYS`, `HELPER_CONF_KEYS`, `BOOT_WAIT_MIN_SECONDS`,
+    `BOOT_WAIT_MAX_SECONDS` and `BOOT_WAIT_DEFAULT` equal ADR 0005's.
 53. `PublicKey` has neither an accessor for its bytes nor `PartialEq`, and no
     shipped crate changes for the targets (D3). The harness therefore
     compares a parsed key with `PublicKey::from_bytes` of the expected bytes
@@ -1758,9 +1778,11 @@ earlier ADR, except where an item names a decision of the user.
   the fuzz workspace does not use need nothing.
 - A change to the ruleset limits, the vectors, the IPC contract, ADR
   0002's netlink encoding or read rules, §25's marker grammar, or the
-  grammars and limits of ADR 0004, D4 needs the harness's spec literals and
-  seeds to follow; the corpus tool's checks fail until they do. A new
-  `agent.conf` key (issues #31, #37, #41) is such a change.
+  grammars and limits of ADR 0004, D4 and ADR 0005, D2 and D6 needs the
+  harness's spec literals and seeds to follow; the corpus tool's checks fail
+  until they do. A new key in one of the configuration files, or a check of a
+  value that is accepted unchecked today (issues #31, #37, #41), is such a
+  change.
 - Changing the nightly or a fuzzing crate is a dependency change: it needs
   the user's approval and, under `CLAUDE.md`, a senior security audit
   before it merges.

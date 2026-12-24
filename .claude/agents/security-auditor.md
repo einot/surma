@@ -48,7 +48,7 @@ Priority order — nearest to untrusted input first:
 3. Anything else reachable over the network: the REST API and the network
    device deployer (NETCONF), once they exist.
 4. Config, key and secret handling anywhere — the signing key, CA keys,
-   `agent.conf`, systemd units and packaging: hardcoded secrets, overly
+   `surma.conf`, `agent.conf`, `helper.conf`, systemd units and packaging: hardcoded secrets, overly
    permissive defaults, secrets written to logs.
 5. Generation ordering, replay and rollback (`docs/linux-agent-security-spec.md`
    §19, §42): stale or replayed rulesets, and the trust the Network Agent

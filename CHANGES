@@ -1,5 +1,6 @@
 Surma changes, newest first. See CLAUDE.md for what belongs here.
 
+BREAKING: The agent reads three configuration files in /etc/surma instead of agent.conf alone: surma.conf (the controller's addresses and ports, required), agent.conf (the agent's own settings, now with endpoint required and without addresses and ports) and helper.conf (optional); an agent.conf that still holds the addresses or ports is refused.
 Every stream between the agent and the controller begins with a continuity check: ConnectRequest carries continuity_show and continuity_result, ConnectResponse carries continuity_query and continuity_issue.
 AgentStatus carries the digest of the active ruleset (active_ruleset_digest), and CertRenewalResponse says when to ask again after a declined renewal (retry_after_seconds).
 The agent's EnrollRequest message carries the host ID (host_id), and AgentStatus says whether the agent is connected to the Firewall Helper (helper_state).

@@ -16,9 +16,10 @@
   `main` until issue #29 is implemented. ADR 0005, "What this ADR supersedes", has the exact list. In
   short: D2, D3 and D14 (one program, the start order, the fork split), D6
   (the combined loop), the exits of D5, D7 and D9 for a lost connection,
-  the notices of D8 (only the helper sends them), some log lines of D10, and in D4 the name
-  `agent.conf` and the place and owner of `host-id`. The grammars and file
-  checks of D4, the order of work in D5, D11-D13, D15 and U3-U7 stay.
+  the notices of D8 (only the helper sends them), some log lines of D10,
+  and in D4 the file `agent.conf`, which is now three files (ADR 0005, D2 and
+  U13; in the code on `main` too), and the place and owner of `host-id`. The
+  line grammar and file checks of D4, the order of work in D5, D11-D13, D15 and U3-U7 stay.
 - Date: 2026-12-22
 - Issues: einot/surma#28, #17, #26
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),

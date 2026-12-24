@@ -2,7 +2,7 @@
 
 - Status: Proposed, with the user's decisions made ("User decisions").
   No question is open here. Q1, Q2, Q3 and Q5 were answered on 2026-12-23
-  and are now U9 to U12. Q4 (a certificate lost at enrollment) and O3
+  and are now U9 to U12; U13 followed the same day. Q4 (a certificate lost at enrollment) and O3
   (clones) are answered by ADR 0006.
 - Date: 2026-12-23
 - Amended the same day after three reviews and a flood test: D2-D11, the
@@ -11,7 +11,8 @@
   for ADR 0006: the retry at enrollment and what follows from it (D2, D8,
   Q4, A19, O1, O3), and when the failsafe is left (D5). Amended for the
   implementation: the interfaces a coder would have had to guess, and the
-  steps.
+  steps. Amended for U13: three configuration files instead of one (D2, D6,
+  D7, the interfaces, the test plan, and step 2 in two parts).
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -82,6 +83,8 @@ m surma-helper surma
 | `/etc/surma/surma.conf` | root:surma | 0640 | both services |
 | `/etc/surma/identity/` | root:surma | 0750 | both services |
 | `/etc/surma/identity/host-id` | root:surma | 0640 | both services |
+| `/etc/surma/helper.conf` (optional) | root:surma-helper | 0640 | Helper |
+| `/etc/surma/agent.conf` | root:surma-agent | 0640 | Agent |
 | `/etc/surma/failsafe.conf` | root:surma-helper | 0640 | Helper |
 | `/etc/surma/ruleset-keys/` | root:surma-helper | 0750 | Helper |
 | `/etc/surma/ruleset-keys/<id>.pub` | root:surma-helper | 0640 | Helper |
@@ -106,9 +109,48 @@ m surma-helper surma
 The user confirmed that all of the agent's configuration is in `/etc/surma`
 and the controller's in `/etc/surma-controller` (U9, which also says what the
 answer does not mention). The directory `identity/` within `/etc/surma` is my
-choice (D8). `surma.conf` is the file ADR 0004 calls `agent.conf`; its
-grammar does not change, and it gains one key, `[timers] boot_wait_limit`
-(D6).
+choice (D8).
+
+**Three configuration files** (U13). ADR 0004 has one, `agent.conf`. An
+earlier version of this ADR had one for both services, `surma.conf`. Now
+`surma.conf` holds only the settings that both services use, and each service
+has a file of its own that the other never opens:
+
+| File | Section | Key | Required | Default |
+|---|---|---|---|---|
+| `surma.conf` | `[controller]` | `addresses`, `stream_port`, `enrollment_port` | all | none |
+| `agent.conf` | `[controller]` | `endpoint` | yes | none |
+| | | `ca_cert` | no | `/etc/surma/ca.pem` |
+| | `[bootstrap]` | `token_file` | no | `/etc/surma/bootstrap-token` |
+| | `[security]` | `landlock_required` | no | `true` |
+| | `[timers]` | `heartbeat_interval` | no | 60 |
+| | | `status_poll_interval` | no | 30 |
+| | | `failsafe_timeout` | no | 0 |
+| | | `reconnect_max_backoff` | no | 60 |
+| | `[logging]` | `level` | no | `info` |
+| `helper.conf` | `[timers]` | `boot_wait_limit` | no | 30 |
+| | `[security]` | `landlock_required` | no | `true` |
+
+- `surma.conf` and `agent.conf` are required. `helper.conf` is optional. An
+  empty `helper.conf` is valid and means the defaults.
+- `landlock_required` is two settings with one name: each service has its
+  own, and one can be relaxed without the other.
+- All three have the line grammar, the size limits and the file checks of
+  `agent.conf` in ADR 0004, D4. Each service checks each of its files as a
+  whole, unknown sections and keys included, and rejects it as a whole.
+- A key in the wrong file is therefore an error, `UnknownSection` or
+  `UnknownKey`, with the file and the line, from every service that reads
+  that file. The error does not name the right file; ARCHITECTURE.md §25.1
+  does. A kind of its own would mean that the Helper's parser knows the
+  Network Agent's keys.
+- An `agent.conf` of ADR 0004 is never accepted in silence. Without
+  `surma.conf` that file is reported as missing. With it, the first of the
+  three keys that moved (`addresses`, `stream_port`, `enrollment_port`) is an
+  `UnknownKey` in `agent.conf`. If the old file is renamed to `surma.conf`,
+  `endpoint`, `ca_cert` or the first section other than `[controller]` is the
+  error.
+
+D7 says what a missing or faulty file does.
 
 ### D3. The units
 
@@ -489,7 +531,7 @@ the format does not change.
 1. the three cases of spec §4: the table is present with the current schema
    and flags 0, the first `SYNC_COMMIT` succeeded, or `STARTUP_COMPLETE`
    was accepted;
-2. **the boot wait limit: 30 s after its start, unless `surma.conf` sets
+2. **the boot wait limit: 30 s after its start, unless `helper.conf` sets
    another value.** The host may then have none of Surma's rules. The Helper
    logs this at error level, its status text says so, and `GET_STATUS`
    reports `protected` as it is, which the Network Agent passes to the
@@ -503,7 +545,7 @@ full notify socket is retried (`READY_RETRY_LIMIT`) and the longest pass and
 commit (about 1.7 s, calculated, spec §53).
 
 **The limit is configurable** (U10). The name, the bounds and the way it
-works are my design:
+works are my design. It is in `helper.conf` (U13):
 
 ```
 [timers]
@@ -511,11 +553,12 @@ boot_wait_limit = 30      # seconds, 10 to 300
 ```
 
 - *Grammar.* A decimal number without sign, unit or leading zero, from 10 to
-  300. A missing section or key means 30. Anything else is
+  300. A missing file, section or key means 30. Anything else is
   `BadBootWaitLimit`, and the file is rejected as a whole, as for a bad port.
-  Both services parse it, so both refuse the file; only the Helper uses the
-  value.
-- *What an invalid value costs.* What any error in `surma.conf` costs: the
+  Only the Helper reads the file.
+- *What a missing file costs.* If `helper.conf` is lost, a limit above 30 s
+  is back at 30 s. The Helper logs that it uses the defaults (D7).
+- *What an invalid value costs.* What any error in `helper.conf` costs: the
   Helper does not start (exit 11). At a boot the network then does not wait,
   and the host has none of Surma's rules until the file is corrected. After a
   change, restart `surma-helper.service`: the rules in the kernel stay, and a
@@ -678,8 +721,8 @@ its status text shows whether the Network Agent is connected.
 those files are not in the Network Agent's `/run`. No code resolves names
 yet. #41 decides how the controller is found (spec §26). I recommend that it
 connects to the `addresses` of `surma.conf`, which must cover every address
-of `endpoint` anyway, and uses `endpoint` only as the name to check in the
-certificate. Then no name resolution is needed. If #41 decides otherwise, it
+of `endpoint` (`agent.conf`) anyway, and uses `endpoint` only as the name to
+check in the certificate. Then no name resolution is needed. If #41 decides otherwise, it
 adds exactly the directories needed, each with `-` and as a directory,
 because these files are replaced rather than rewritten. `/run/systemd/resolve`
 also holds a socket of systemd-resolved.
@@ -764,10 +807,11 @@ fails, it does not start (exit 10). The units also set `LimitCORE=0`
    ambient sets and checks that they are empty.
 3. `NOTIFY_SOCKET` (ADR 0004, D8): exit 10.
 4. The socket checks of D4: exit 13.
-5. The inputs: `/etc/surma`, `surma.conf`, `failsafe.conf`, `ruleset-keys/`
-   and its entries, `identity/`, `host-id`, checked and read as in ADR 0004,
-   D4. Exit 11, except for `identity/` and `host-id`, which only leave the
-   Helper without a host ID.
+5. The inputs: `/etc/surma`, `surma.conf`, `helper.conf`, `failsafe.conf`,
+   `ruleset-keys/` and its entries, `identity/`, `host-id`, checked and read
+   as in ADR 0004, D4. Exit 11, except for a missing `helper.conf`, which
+   means its defaults, a missing `failsafe.conf`, and for `identity/` and
+   `host-id`, which only leave the Helper without a host ID.
 6. The notify socket (exit 10), the netlink sockets, the probe (exit 12).
 7. Landlock and seccomp (#31, #32), before the first accept.
 8. The loop, in LISTENING.
@@ -777,7 +821,9 @@ fails, it does not start (exit 10). The units also set `LimitCORE=0`
 1. An argument given: exit 2. Then no core dumps (above): exit 10.
 2. Checks: UID not 0 and equal to the effective UID; `no_new_privs` set; all
    five capability sets empty. Otherwise exit 10.
-3. `/etc/surma` and `surma.conf`: exit 11. Its other inputs belong to #37.
+3. `/etc/surma` and `surma.conf`: exit 11. Then `agent.conf`: missing or
+   faulty, the start goes on without contact to the controller (below). Its
+   other inputs belong to #37.
 4. Landlock, the watchdog thread (exit 13), seccomp (D6).
 5. The loop: finish a repair (D9), read the saved ruleset and, from #37 on,
    `host-id`, draw a session ID, connect, then ADR 0004, D7 with D5's rules.
@@ -789,11 +835,71 @@ The session ID is drawn as in ADR 0004, D3 step 7: an all-zero result is
 drawn again, at most four draws in all, and any other failure is exit 13,
 also at a later connection.
 
-Both services reject a malformed `surma.conf` as a whole. The Helper
-interprets five of its keys: the three of ADR 0004, D4, `[timers]
-boot_wait_limit` (D6) and, once #31 is implemented, `[security]
-landlock_required`. #31 defines its check: `true` or
-`false`, anything else is an error, and a missing key means `true`.
+**What a missing or faulty configuration file does:**
+
+| File | Helper | Network Agent |
+|---|---|---|
+| `/etc/surma` or `surma.conf`, missing or faulty | exit 11 | exit 11 |
+| `helper.conf` missing | starts with the defaults, one log line | not affected |
+| `helper.conf` faulty | exit 11 | not affected |
+| `agent.conf` missing or faulty | not affected | restores the rules, no contact to the controller |
+
+- *Missing* means only that the name does not exist (`ENOENT`), after
+  `/etc/surma` itself has passed its check. A file removed between the
+  `lstat` and the open counts as missing, as for `failsafe.conf`. *Faulty* is
+  everything else: a symlink, dangling or not; not a regular file; another
+  owner; writable by group or others; not readable, for example with a wrong
+  group; exchanged while it was opened; too large; or an error of the
+  grammar, an unknown or missing key or a refused value. A faulty
+  `helper.conf` never leads to its defaults.
+- The programs check that root owns a file and that neither group nor others
+  can write it. They do not check the group. A wrong group shows as a file
+  that cannot be read.
+- *Keys and their checks.* The Helper interprets the three keys of
+  `surma.conf` and `boot_wait_limit` (D6), and, once #31 is implemented, its
+  own `landlock_required`. #31 defines that check for both services: `true`
+  or `false`, anything else is an error, and a missing key means `true`. The
+  other keys of `agent.conf` are accepted with any value until the issues
+  that use them (#31, #37, #41) check them. `endpoint` must be present.
+
+**The Network Agent without a usable `agent.conf`** (U13; from step 4 of
+"Implementation steps" on). It is not enough that the Helper runs. At a boot,
+the Network Agent is the one that offers the saved ruleset. If it ended
+because of a mistake in a file of its own, nobody would offer it, and the
+host would start its network without Surma's rules, although the Helper is
+healthy. Separate files alone therefore do not protect the host at the next
+boot. So the Network Agent:
+
+- takes nothing from the file, not even keys whose lines are correct, and
+  treats `landlock_required` as `true`;
+- logs `input_error` for the file and then `no_controller_contact`, both at
+  error level, once;
+- connects to the Helper, restores or reloads the saved ruleset, and keeps
+  the connection, in every respect as usual. No exit code belongs to this
+  state;
+- does not contact the controller: no stream, no enrollment, no renewal of
+  the certificate. The controller sees the host as disconnected. Whether a
+  Network Agent is in this state is only in its log: the Helper's status text
+  does not tell;
+- does not send `FAILSAFE_ENTER`, because `failsafe_timeout` is in the file.
+  A mistake in `agent.conf` thus also switches off a configured failsafe. A
+  failsafe that is active already stays, by the rule of D5;
+- does not read the file again. The administrator corrects it and restarts
+  `surma-agent.service`.
+
+A missing `agent.conf` is treated in the same way, because the file is
+required: `endpoint` has no default, so without it there is no controller to
+contact. The kind in the log line is then `missing`.
+
+The strict setting has a price. On a kernel without Landlock, a host needs
+`landlock_required = false` in `agent.conf`. If the file is unusable there,
+the Network Agent does not start, by the rule and with the exit code of #31,
+and nothing restores the rules at a boot. The alternative would be to run
+without Landlock although no readable setting allows it.
+
+The issues that add checks (#31, #37, #41) SHALL treat a refused value in
+`agent.conf` in the same way. What a fault in the files it names does (the CA
+certificate, the token) is for #37 to decide.
 
 **Exit codes** (ADR 0004, D9). `ChannelClosed` 20, `ChannelFailed` 21,
 `HelperHeartbeat` 22 and `ClientResponse` 23 are retired and their numbers
@@ -820,6 +926,8 @@ and gives 3, whatever its arguments, as in ADR 0004, A44.
 **Log lines** added to those of ADR 0004, D10 (same form):
 
 ```
+<5>config_defaults file=helper.conf
+<3>no_controller_contact
 <5>connected
 <4>connection_refused uid=<n>
 <4>connection_ended reason=<closed|recv|send|silent|no_answer|bad_response> errno=<n>
@@ -853,6 +961,13 @@ repeated at a low rate while the failure lasts (D4). `notify_failed`
 names the new notices `EXTEND_TIMEOUT` and `STATUS`. The parse error
 `BadBootWaitLimit` is logged as `bad_boot_wait_limit`. The programs write
 all lines; `surma-agent-core` writes none.
+
+`input_error` (ADR 0004, D10) names the files `surma.conf`, `helper.conf` and
+`agent.conf`. The Helper logs `config_defaults` if `helper.conf` is missing,
+not for a file that leaves keys out. The Network Agent logs
+`no_controller_contact` directly after the `input_error` of an unusable
+`agent.conf`. An `input_error` that ends a program is followed by the exit
+line instead.
 
 The Helper logs `boot_wait_limit_reached` once, when it becomes ready only
 because the boot wait limit has passed (D6). `protected` is the value that
@@ -918,8 +1033,9 @@ one exception, accepted by the user. What limits it:
 - It ends at once, reads the content of no file and has no capability.
 - `ProtectSystem=strict` makes the whole file system read-only for it, and
   `ReadWritePaths=` opens only `/etc/surma/identity`. `surma.conf`,
-  `failsafe.conf` and `ruleset-keys/` are therefore read-only for it, and
-  one that does not exist cannot be created by it.
+  `agent.conf`, `helper.conf`, `failsafe.conf` and `ruleset-keys/` are
+  therefore read-only for it, and one that does not exist cannot be created
+  by it.
 - UID 0 without a capability is still powerful: root may ask systemd or
   D-Bus over their Unix sockets to do anything, and may signal other root
   processes. `PrivateNetwork=` does not prevent the first, because these
@@ -930,8 +1046,9 @@ one exception, accepted by the user. What limits it:
 
 *Why a directory of its own.* If `host-id` were directly in `/etc/surma`,
 the program would need write access to that directory. `ReadOnlyPaths=` can
-protect files that exist, but one that does not exist (`failsafe.conf` is
-optional) could then be created by the program. The directory closes this.
+protect files that exist, but one that does not exist (`failsafe.conf` and
+`helper.conf` are optional) could then be created by the program. The
+directory closes this.
 
 **Read-only `/etc`.** The unit fails and systemd reports it. The Helper
 starts and refuses every ruleset. Such an image must supply
@@ -1241,6 +1358,7 @@ tests need them; #55 puts them into the package. A Tier 1 test in
 | A saved ruleset is one the Helper has accepted | one whose outcome is unknown, or that was refused, is kept and tried once per connection at a start | an attempt more. If it does not succeed and the table is absent, an older policy comes into force (D9). Before, that happened after every reboot between commit and saving | none; my design, stricter in effect |
 | The controller sends its ruleset whenever the host reports an older one | after three sends in a row without an outcome it stops and alerts an operator (`docs/controller-recovery-design.md`) | a host whose connection fails three times just after a send keeps its older ruleset, or none, until an operator acts or a newer ruleset is compiled | U12 |
 | Boot waits at most 30 s for Surma | up to 45 s if the Helper hangs before it is ready; up to 30 s more on a start that creates the host ID; and the limit can be configured (D6) | with the default, the network comes up later, never earlier. An administrator who configures less than 30 s accepts that it may come up earlier without rules; one who configures more accepts a longer wait | U10 |
+| An error in `agent.conf` ends the start (ADR 0004, D4: exit 11) | from step 4 on, the Network Agent keeps running without the file and restores the rules (D7) | no updates and no renewal of the certificate until the file is corrected and the service restarted, and a configured failsafe is off. Only the Network Agent's log and a disconnected host at the controller show it | U13; that the failsafe is off is my choice (A22) |
 
 ## Threats
 
@@ -1383,16 +1501,39 @@ pub enum Exit { Usage = 2, NotLinux = 3, Environment = 10, Configuration = 11,
 // The end state. 20-23 go in step 4 of "Implementation steps", ListenerFailed
 // comes in step 3 and HostIdFailed in step 5.
 
-// AGENT_CONF_KEYS becomes SURMA_CONF_KEYS; "timers" gains "boot_wait_limit".
-// parse_agent_conf becomes parse_surma_conf. Same grammar.
-pub struct SurmaConfig {
-    pub controller: ControllerConfig,
-    /// BOOT_WAIT_DEFAULT if the section or the key is missing.
-    pub boot_wait_limit: Millis,
-}
-pub fn parse_surma_conf(text: &[u8]) -> Result<SurmaConfig, ParseError>;
-// ParseErrorKind gains BadBootWaitLimit.
-// HelperInputs gains `pub boot_wait_limit: Millis`.
+// ---- D2, D7: the three configuration files ------------------------------
+pub const SURMA_CONF_KEYS: &[(&str, &[&str])] = &[
+    ("controller", &["stream_port", "enrollment_port", "addresses"]),
+];
+pub const AGENT_CONF_KEYS: &[(&str, &[&str])] = &[
+    ("controller", &["endpoint", "ca_cert"]),
+    ("bootstrap", &["token_file"]),
+    ("security", &["landlock_required"]),
+    ("timers", &["heartbeat_interval", "status_poll_interval", "failsafe_timeout",
+        "reconnect_max_backoff"]),
+    ("logging", &["level"]),
+];
+pub const HELPER_CONF_KEYS: &[(&str, &[&str])] = &[
+    ("timers", &["boot_wait_limit"]),
+    ("security", &["landlock_required"]),
+];
+/// What parse_agent_conf of ADR 0004 gave: the three keys, all required.
+pub fn parse_surma_conf(text: &[u8]) -> Result<ControllerConfig, ParseError>;
+/// The Network Agent's settings. No field yet: #31, #37 and #41 add them with
+/// their checks, and this function's signature stays.
+/// Clone, Debug, PartialEq, Eq.
+pub struct AgentConfig {}
+/// The whole file is checked. MissingSection without [controller], MissingKey
+/// without endpoint; every value is accepted.
+pub fn parse_agent_conf(text: &[u8]) -> Result<AgentConfig, ParseError>;
+/// Default: BOOT_WAIT_DEFAULT. Clone, Copy, Debug, PartialEq, Eq, Default.
+pub struct HelperConfig { pub boot_wait_limit: Millis }
+/// No section and no key is required.
+pub fn parse_helper_conf(text: &[u8]) -> Result<HelperConfig, ParseError>;
+// ParseErrorKind gains BadBootWaitLimit, on the line of the pair.
+// HelperInputs gains, after `controller`:
+//     /// `None`: no helper.conf; the defaults apply.
+//     pub helper: Option<HelperConfig>,
 
 // ---- D7 privileges: what the I/O crate read, judged here ---------------
 pub struct Privileges {              // each set is a bit mask by capability number
@@ -1433,7 +1574,7 @@ pub enum Disconnect { Closed, RecvFailed(u16), SendFailed(u16), Silent } // Copy
 
 impl<B: HelperBackend> HelperLoop<B> {
     /// Starts in LISTENING. `started`: when the process started.
-    /// `boot_wait_limit`: from HelperInputs.
+    /// `boot_wait_limit`: from HelperInputs.helper, or its default.
     pub fn new(machine: ipc::Machine, backend: B, host_id: bool, started: Millis,
         boot_wait_limit: Millis) -> Self;
     pub fn is_connected(&self) -> bool;
@@ -1644,8 +1785,11 @@ pub fn wait(fds: &mut [rustix::event::PollFd<'_>], timeout: surma_nft::Millis)
     -> Result<bool, surma_agent_core::Exit>;
 // InputFile gains IdentityDir (label `identity`).
 
-// Earlier, in step 2 of "Implementation steps": InputFile::AgentConf becomes
-// SurmaConf (label `surma.conf`), together with the file's name.
+// Earlier, in step 2a of "Implementation steps": InputFile gains SurmaConf
+// (label `surma.conf`) and HelperConf (label `helper.conf`); AgentConf (label
+// `agent.conf`) stays. The module log gains, Linux only:
+//     /// <5>config_defaults file=<label>
+//     pub fn config_defaults(file: crate::InputFile);
 ```
 
 ### `surma-helper` (Linux only, except `run`)
@@ -1656,8 +1800,8 @@ pub struct Notifier { /* private */ }
 pub fn run() -> u8;
 pub const SOCKET_PATH: &str = "/run/surma/helper.sock";
 
-/// Moved here from surma-agent, same signature and order of checks (ADR 0004,
-/// D4), with identity/ and host-id in place of /var/lib/surma. The Option is
+/// Moved here from surma-agent, same signature and order of checks (D7 step 5),
+/// with identity/ and host-id in place of /var/lib/surma. The Option is
 /// Some exactly when `host_id` is None: why.
 pub fn read_helper_inputs(paths: &Paths, owners: &Owners)
     -> Result<(surma_agent_core::HelperInputs, Option<InputError>), InputError>;
@@ -1700,11 +1844,22 @@ pub enum ConnectError { WrongPeer { uid: u32 }, Io { errno: u16 } }
 pub fn connect_helper(path: &std::path::Path, listener_uid: u32)
     -> Result<surma_agent_io::Channel, ConnectError>;
 
-/// D7 step 3: /etc/surma and surma.conf, checked and parsed as a whole. #37
-/// extends the result with the Network Agent's other keys and files. The
-/// Network Agent does not use boot_wait_limit.
+/// agent.conf below Paths.config_dir, which the caller has checked: checked,
+/// read and parsed as a whole. A missing file is InputErrorKind::Missing. From
+/// step 2a on, for the single process.
+pub fn read_agent_conf(paths: &Paths, owners: &Owners)
+    -> Result<surma_agent_core::AgentConfig, InputError>;
+pub struct AgentInputs {
+    pub controller: surma_agent_core::ControllerConfig,
+    /// Err: why agent.conf is unusable. The Network Agent then restores the
+    /// rules and does not contact the controller (D7).
+    pub settings: Result<surma_agent_core::AgentConfig, InputError>,
+}
+/// D7 step 3: /etc/surma and surma.conf, whose failures are the error, then
+/// read_agent_conf. #37 extends the result with the Network Agent's other
+/// files.
 pub fn read_agent_inputs(paths: &Paths, owners: &Owners)
-    -> Result<surma_agent_core::SurmaConfig, InputError>;
+    -> Result<AgentInputs, InputError>;
 /// Stays here, unchanged (ADR 0004). Called before every connection.
 pub fn read_saved_ruleset(paths: &Paths, owners: &Owners)
     -> (surma_agent_core::Saved, Option<InputError>);
@@ -1751,7 +1906,11 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
   - the boot wait limit, with 10, 30 and 300 s: `READY=1` not before it;
     after a waiting message has been handled; the commit in that message
     decides the status text;
-  - `boot_wait_limit` in `surma.conf`: section missing, key missing: 30; 10
+  - the three configuration files: the examples of ARCHITECTURE.md §25.1; each
+    required section and key missing; every key in each of the files it does
+    not belong to; an `agent.conf` of ADR 0004, as `agent.conf` and renamed to
+    `surma.conf`; an empty `helper.conf`;
+  - `boot_wait_limit` in `helper.conf`: section missing, key missing: 30; 10
     and 300 accepted; 9, 301, 0, 010, +30, -30, 30s, `30 30`, empty and a
     number too large for 32 bits: `BadBootWaitLimit` with the line; given
     twice: `DuplicateKey`;
@@ -1808,6 +1967,13 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     the single process uses `surma-nlsock`;
   - the unit files, once they exist (#30): values this ADR pins.
 - **Tier 2** (Linux, as in `docs/development.md`):
+  - `helper.conf` missing: the defaults; faulty in each way that D7 lists and a
+    test can arrange: an error, never the defaults. `agent.conf` missing or
+    faulty does not affect `read_helper_inputs`, and `helper.conf` does not
+    affect `read_agent_conf`;
+  - (from step 4 on) `read_agent_inputs`: `surma.conf` missing or faulty: the
+    error; `agent.conf` missing, faulty in its file or in its text: `settings`
+    is that error, and `controller` is there all the same;
   - a listening socket made by the test: `Listener` checks, wrong UID, a
     connection already hung up, a second connection, reconnect;
   - **the two programs together**, without either crate depending on the other
@@ -1863,13 +2029,22 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     - Helper: with a listening socket as standard input it passes its checks and
       answers `HELLO` and `GET_STATUS` from a client with the socket owner's
       UID. With one capability more in the bounding set, or without
-      `no_new_privs`, it exits with 10.
-    - Network Agent: it passes its checks and completes `HELLO` with the test's
+      `no_new_privs`, it exits with 10. Without `helper.conf` it logs
+      `config_defaults file=helper.conf` and starts; with a valid one it
+      starts without that line; with an unknown key in it, it logs
+      `input_error` with that file, the kind and the line, does not log
+      `config_defaults`, and exits with 11 (from step 3 on).
+    - Network Agent (from step 4 on): it passes its checks and completes `HELLO` with the test's
       listening socket, which root made. With `NOTIFY_SOCKET` set as above, the
       notify socket stays empty for longer than `BEAT_INTERVAL` and past a
       second `HELLO`. First, a control process with the same user and
       privileges sends one datagram to it, which must arrive. With a
-      capability left, or without `no_new_privs`, it exits with 10.
+      capability left, or without `no_new_privs`, it exits with 10. With
+      `agent.conf` missing, and again with an unknown key in it, it logs
+      `input_error` for that file and then `no_controller_contact`, does not
+      exit, and offers the saved ruleset; without `surma.conf` it exits with
+      11. From #41 on, the test also checks that it opens no connection to the
+      controller's address in this state.
     - Both together (from step 4 on, in `surma-agent/tests`): the Helper and
       the Network Agent, each with its own user and privileges, over one
       listening socket that root made. A signed ruleset in
@@ -2024,29 +2199,39 @@ is read-only as a whole.
 ### Implementation steps
 
 1. `surma-agent-io` and `Machine::disconnect`; the program does not change.
-2. The new logic in `surma-agent-core`. The single process runs on it.
-   `combined_step` stays for now: it calls `accepted` before the first turn
-   and turns `Disconnect` and `Lost` into the exits 20 to 23 of ADR 0004.
-   **The single process reads `surma.conf` instead of `agent.conf` from this
-   step on**, with `[timers] boot_wait_limit`, which the new `HelperLoop`
-   needs. The name changes here and not later, because from step 3 on two
-   programs use the same parser and the same label. The same pull request
-   corrects what the other documents say about the code on `main`: spec,
-   status note and §9; ARCHITECTURE.md §24.1 and §25.1; `docs/development.md`.
-   `AgentLoop`, with `take_answer`, comes in this step too, with its Tier 1
-   tests, although the single process does not use it: the tests of
-   `surma-helper` in step 3 need it as their client. What no earlier step
-   needs comes with the program that uses it: `Privileges` in step 3,
-   `HangCheck` and `ConnectLog` in step 4, the host-ID functions in step 5.
+2. In two pull requests (U13):
+   - **2a, configuration.** The three files of D2. **From this step on the
+     single process reads `surma.conf`, `helper.conf` and `agent.conf`**, each
+     by D7: first the Helper's inputs, with `/var/lib/surma/host-id` last,
+     then `agent.conf`. A missing or faulty `agent.conf` ends it with exit 11,
+     although it uses no value from the file yet. That the rules are restored
+     all the same is the Network Agent's behaviour and comes in step 4.
+     `boot_wait_limit` is checked but has no effect until 2b. The files change
+     here and not later, because from step 3 on two programs use the same
+     parsers and labels.
+   - **2b, loops.** The new logic of D5 and D6 in `surma-agent-core`. The
+     single process runs on it, and `boot_wait_limit` takes effect.
+     `combined_step` stays for now: it calls `accepted` before the first turn
+     and turns `Disconnect` and `Lost` into the exits 20 to 23 of ADR 0004.
+     `AgentLoop`, with `take_answer`, comes in this step too, with its Tier 1
+     tests, although the single process does not use it: the tests of
+     `surma-helper` in step 3 need it as their client. What no earlier step
+     needs comes with the program that uses it: `Privileges` in step 3,
+     `HangCheck` and `ConnectLog` in step 4, the host-ID functions in step 5.
 3. `surma-helper`, beside the single process, which keeps its own
    `read_helper_inputs`, `Notifier` and `/var/lib/surma/host-id`.
-4. `surma-agent` becomes the Network Agent. What steps 2 and 3 kept is
+4. `surma-agent` becomes the Network Agent. It restores the rules also
+   without a usable `agent.conf` (D7), with `read_agent_inputs`, the line
+   `no_controller_contact` and their tests. No code contacts the controller
+   yet; #41 SHALL keep to D7 when it adds that. What steps 2 and 3 kept is
    removed.
 5. `surma-host-id`. This completes #29.
 
 The units follow in #30 (spec §57 step 6).
 
-On 2026-12-23 the user approved five points with "yes to all five":
+On 2026-12-23 the user approved five points with "yes to all five". (The
+first speaks of five pull requests. Splitting step 2 makes them six, which the
+user approved later that day, U13.)
 
 - starting the code for the two services, in the five pull requests above;
 - the internal crates `surma-agent-io`, `surma-helper` and `surma-host-id`;
@@ -2092,9 +2277,11 @@ The first is needed whatever is decided about the second.
   - The IPC target gains disconnects.
 - **ADR 0004:**
   - D1's scope line for #29; D2 (crates, features); D3 (start order).
-  - D4: the name `agent.conf`, and the location, owner and reasoning of
-    `host-id`. The known and interpreted keys gain `[timers]
-    boot_wait_limit`. The grammar and the file checks stay.
+  - D4: the one file `agent.conf`, which becomes the three of D2, with their
+    keys and what a missing or faulty one does (D7), and the location, owner
+    and reasoning of `host-id`. `[timers] boot_wait_limit` is new. The line
+    grammar and the file checks stay. U4 (unknown sections and keys are
+    rejected) now holds for each file by itself.
   - D5: where the loop returns an `Exit` for the channel or the heartbeat,
     and `R`, which gains the boot wait limit. The order of work stays.
   - D6 (the combined loop) ends.
@@ -2176,6 +2363,7 @@ Later on 2026-12-23 the user answered Q1, Q2, Q3 and Q5:
   - The session proposed in the same question that `failsafe.conf`,
     `ruleset-keys/` and the token stay separate files, each readable by one
     service only. The answer does not mention this.
+  - U13 later divided the settings of `surma.conf` among three files.
 - **U10. How long the network may wait** (Q2): "yes, but can we make it
   configurable?" The yes is to up to 45 s if the Helper hangs before it is
   ready, and up to 30 s more on the start that creates the host ID. D6 has
@@ -2201,12 +2389,63 @@ Later on 2026-12-23 the user answered Q1, Q2, Q3 and Q5:
 Later on 2026-12-23 the user also approved five points about carrying out
 this design. They are recorded under "Implementation steps".
 
+After that, on the same day:
+
+- **U13. Three configuration files.**
+  - *The user asked:* "Do they have common settings or do they just have
+    their own sections in the same file? I wonder if it would be neater to
+    have /etc/surma/{agent,helper}.conf files separately?"
+  - *The session proposed* `surma.conf` for how to reach the controller,
+    `endpoint` and `ca_cert` included, read by both services; `agent.conf` for
+    the token file, the Network Agent's timers, logging and its
+    `landlock_required`; and `helper.conf` for `boot_wait_limit` and the
+    Helper's `landlock_required`. The last two could be optional, with
+    defaults and a log line when missing. Its reasons: a mistake in a setting
+    of the Network Agent's alone must not stop the Helper and leave the host
+    without rules at the next boot; the controller's addresses are not
+    written twice; Landlock can be relaxed for one service alone.
+  - *The answer:* "yes to both, use the three-file layout". (The other of the
+    two is not a matter of this ADR.)
+  - *Then four questions were put,* the first of them because the first reason
+    is only partly true: separate files keep the Helper running, but the
+    Network Agent restores the rules at a boot (D7). *The answer:* "yes to
+    all but 3. Use surma.conf only for settings that are used by both."
+    1. Yes: with a mistake in `agent.conf`, the Network Agent ignores the
+       file, uses the strict Landlock setting, restores the saved rules, logs
+       the error and does not contact the controller until the file is
+       corrected and the service restarted. The user was told that the
+       controller then sees the host as disconnected, and that this is built
+       in step 4.
+    2. Yes: one log line when an optional file is missing, and a report of a
+       missing `agent.conf` to the controller once there is a connection. The
+       user was told what a missing file means: `failsafe_timeout` is off,
+       and a boot wait above 30 s is back at 30 s.
+    3. No to leaving `endpoint` and `ca_cert` in `surma.conf`. The user was
+       told that moving them divides the settings for the controller between
+       two files and makes `agent.conf` required.
+    4. Yes: step 2 in two pull requests, six for #29 instead of five. The
+       user was told that until 2b `boot_wait_limit` is checked but has no
+       effect.
+  - *What follows, and is my reading:* the third answer makes `agent.conf`
+    required, so only `helper.conf` is optional. A missing `agent.conf` is an
+    error like any other in that file, and the first answer applies. The
+    report to the controller in the second answer then has no case left:
+    without the file there is no `endpoint` and no connection to report over.
+  - *The failsafe after a mistake:* that a configured failsafe is then not
+    entered follows from ignoring the file, and is my choice (A22). Before
+    answering, the user was told only that `failsafe_timeout` is off when the
+    file is missing. That the same holds for any mistake in it, the user was
+    told after the answer, on 2026-12-23, and has not answered on it.
+  - *The limits of the answers:* they do not mention the sections, which keys
+    are required, the defaults other than those named above, owners and modes,
+    what counts as missing, or the log lines. Those are mine (A22).
+
 Everything else in this ADR is a design decision of its author, not the
 user's.
 
 ### Open questions
 
-None. The other questions are answered (U9 to U12); Q4 keeps its number.
+None. The other questions are answered (U9 to U13); Q4 keeps its number.
 
 - **Q4. A certificate lost at enrollment.** Closed: see ADR 0006, D1 to D6.
   The user first answered: "This must be investigated more thoroughly". It was
@@ -2244,7 +2483,7 @@ the spec or an earlier ADR.
   stray file there prevents the creation of an ID, which is reported and
   easily repaired. The opposite mistake would be silent.
 - **A10.** The condition on the token names the default path. A host whose
-  `surma.conf` sets another `token_file` needs a drop-in for the unit, or a
+  `agent.conf` sets another `token_file` needs a drop-in for the unit, or a
   `host-id` supplied in advance.
 - **A11.** `host-id` is a version 4 UUID. The Helper and the controller
   accept any 16 bytes that are not all zero.
@@ -2286,15 +2525,41 @@ the spec or an earlier ADR.
   place of the packaging files; tests of the whole programs as root; where
   the tests of both programs together are, and that dev-dependencies count in
   D11's lists; `AgentLoop::take_answer`; and the content of the
-  implementation steps, `surma.conf` and `AgentLoop` in step 2 included. The
-  user approved starting the code in five pull requests in this order
-  ("Implementation steps").
+  implementation steps, the configuration files and `AgentLoop` in step 2
+  included. The user approved starting the code in five pull requests in this
+  order, and later step 2 in two ("Implementation steps"; U13).
+- **A22.** For the three configuration files, everything that U13 does not
+  quote or list as told to the user:
+  - the sections, and `[controller]` in two files. The name says what the
+    keys are about, and a key in the wrong one of the two is an error;
+  - `endpoint` as the one required key of `agent.conf`, and the default of
+    `ca_cert`, the path that D2 gives the file. A CA certificate that is not
+    there cannot be mistaken for one that is;
+  - owners, groups and modes; what is missing and what is faulty; the read
+    order; the two new log lines; no hint at the right file for a misplaced
+    key; the types and functions;
+  - that the Network Agent does not use correct lines of a faulty
+    `agent.conf`, does not read it again, and does not enter the failsafe
+    without it, also when `failsafe_timeout` is set in it (U13 says what the
+    user was told about this, and when);
+  - exit 11 for an unusable `agent.conf` in the single process, and that
+    `endpoint` is required there although nothing uses it yet. The file that
+    is valid now then stays valid, as far as its keys go, when #37 and #41
+    use it.
 
 ## Consequences
 
 - The rules are repaired while the Network Agent is down, restarted or
   upgraded.
 - An administrator can treat the two as ordinary services.
+- From step 4 on, a mistake in `agent.conf` stops neither service and leaves
+  the rules in force, also after a boot, except on a kernel without Landlock
+  (D7). Its cost is silence: the host gets no updates, its certificate is not
+  renewed, a configured failsafe is switched off, and only the Network
+  Agent's log and the controller's view of a disconnected host show it. A
+  mistake in `surma.conf` or `helper.conf` still leaves a host without
+  Surma's rules at the next boot, so a service should be restarted after its
+  file was changed.
 - Operators have new steps: place the token before `surma.target` starts, or
   restart it afterwards; restart both services after replacing files by
   hand; reset clones; restore a lost `host-id` from the controller.

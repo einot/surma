@@ -3,8 +3,8 @@
 //! are built by the harness's own netlink writer (`netlink.rs`) and marker
 //! formatter (`nft_seeds.rs`), from the spec and ADR 0002 (§25, §27, §42).
 //! The `agent_inputs` seeds are texts written out in `agent_seeds.rs`, from
-//! ADR 0004 D4; the `saved_ruleset` seeds there are the vectors, and files
-//! built from the header of the vector `minimal`.
+//! ADR 0004 D4 and ADR 0005 D2 and D6; the `saved_ruleset` seeds there are
+//! the vectors, and files built from the header of the vector `minimal`.
 
 use crate::agent_seeds::{self, AgentExpected};
 use crate::examples::{
