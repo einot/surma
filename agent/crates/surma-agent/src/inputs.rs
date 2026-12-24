@@ -1,5 +1,5 @@
-//! The bootstrap inputs and the saved ruleset (ADR 0004 D4;
-//! docs/linux-agent-security-spec.md §9 Helper inputs, §42 Reboots).
+//! The bootstrap inputs and the saved ruleset (ADR 0004 D4; ADR 0005 D2, D7,
+//! U13; docs/linux-agent-security-spec.md §9 Helper inputs, §42 Reboots).
 //!
 //! The file checks are `surma-agent-io`'s. A directory is checked before
 //! anything in it is opened.
@@ -18,11 +18,13 @@ const KEY_FILE_LIMIT: usize = 65;
 /// The limit of `host-id`: 36 bytes of UUID text and an LF.
 const HOST_ID_LIMIT: usize = 37;
 
-/// Reads the helper's inputs in the order of ADR 0004 D4 (A39) and returns
-/// the first failure: `/etc/surma`, `agent.conf`, `failsafe.conf` (missing
-/// means no failsafe), `ruleset-keys/` and its entries, then
+/// Reads the helper's inputs in the order of ADR 0004 D4 (A39) and ADR 0005
+/// D2 and D7 (U13), and returns the first failure: `/etc/surma`,
+/// `surma.conf`, `helper.conf` (missing means the defaults), `failsafe.conf`
+/// (missing means no failsafe), `ruleset-keys/` and its entries, then
 /// `/var/lib/surma` and `host-id`, whose failures leave no host ID and are
-/// never errors.
+/// never errors. Only a `helper.conf` that does not exist is missing; one
+/// that fails a check is an error, never the defaults.
 ///
 /// The `Option` is the reason when there is no host ID, and `None` exactly
 /// when there is one (ADR 0004 D4 Reasons, A45): file `StateDir` with the
@@ -36,10 +38,21 @@ pub fn read_helper_inputs(
     let limit = agent::MAX_CONFIG_FILE;
     check_directory(&paths.config_dir, config_uid, InputFile::ConfigDir)?;
 
-    let agent_conf = paths.config_dir.join("agent.conf");
-    let text = read_checked(&agent_conf, config_uid, limit, InputFile::AgentConf)?;
-    let parsed = agent::parse_agent_conf(&text);
-    let controller = parsed.map_err(at_parse(InputFile::AgentConf))?;
+    let surma_conf = paths.config_dir.join("surma.conf");
+    let text = read_checked(&surma_conf, config_uid, limit, InputFile::SurmaConf)?;
+    let parsed = agent::parse_surma_conf(&text);
+    let controller = parsed.map_err(at_parse(InputFile::SurmaConf))?;
+
+    let helper_conf = paths.config_dir.join("helper.conf");
+    let text = read_checked(&helper_conf, config_uid, limit, InputFile::HelperConf);
+    let helper = match text {
+        Ok(text) => {
+            let parsed = agent::parse_helper_conf(&text);
+            Some(parsed.map_err(at_parse(InputFile::HelperConf))?)
+        }
+        Err(error) if error.kind == InputErrorKind::Missing => None,
+        Err(error) => return Err(error),
+    };
 
     let failsafe_conf = paths.config_dir.join("failsafe.conf");
     let text = read_checked(&failsafe_conf, config_uid, limit, InputFile::FailsafeConf);
@@ -59,11 +72,22 @@ pub fn read_helper_inputs(
     };
     let inputs = agent::HelperInputs {
         controller,
+        helper,
         failsafe,
         keys,
         host_id,
     };
     Ok((inputs, reason))
+}
+
+/// Reads the Network Agent's `agent.conf` (ADR 0005 D2, U13). The file is
+/// required, so `Missing` is an error like any other. The caller has checked
+/// `/etc/surma`; this function does not.
+pub fn read_agent_conf(paths: &Paths, owners: &Owners) -> Result<agent::AgentConfig, InputError> {
+    let path = paths.config_dir.join("agent.conf");
+    let input = InputFile::AgentConf;
+    let text = read_checked(&path, owners.config_uid, agent::MAX_CONFIG_FILE, input)?;
+    agent::parse_agent_conf(&text).map_err(at_parse(input))
 }
 
 /// Reads `ruleset.bin` for the client (ADR 0004 D4): `Missing` if the file

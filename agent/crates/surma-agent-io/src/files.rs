@@ -47,7 +47,12 @@ pub struct Owners {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputFile {
     ConfigDir,
+    /// `/etc/surma/surma.conf` (ADR 0005 D2, U13).
+    SurmaConf,
+    /// `/etc/surma/agent.conf` (ADR 0005 D2, U13).
     AgentConf,
+    /// `/etc/surma/helper.conf` (ADR 0005 D2, U13).
+    HelperConf,
     FailsafeConf,
     KeysDir,
     Key,
@@ -64,7 +69,9 @@ impl InputFile {
     pub(crate) fn label(self) -> &'static str {
         match self {
             InputFile::ConfigDir => "config_dir",
+            InputFile::SurmaConf => "surma.conf",
             InputFile::AgentConf => "agent.conf",
+            InputFile::HelperConf => "helper.conf",
             InputFile::FailsafeConf => "failsafe.conf",
             InputFile::KeysDir => "ruleset-keys",
             InputFile::Key => "ruleset-keys/entry",
@@ -115,7 +122,9 @@ impl InputErrorKind {
     }
 }
 
-/// The first failure of the helper's inputs (ADR 0004 D4).
+/// The first failure in reading an input, and the input it concerns: one of
+/// the helper's inputs, the Network Agent's `agent.conf`, or the client's
+/// `ruleset.bin` (ADR 0004 D4; ADR 0005 D2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputError {
     pub file: InputFile,

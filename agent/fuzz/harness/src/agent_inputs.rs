@@ -1,35 +1,42 @@
 //! The `agent_inputs` target (ADR 0003 D4): the parsers of the bootstrap
-//! files against recognisers written from the rules of ADR 0004 D4.
+//! files against recognisers written from the rules of ADR 0004 D4 and
+//! ADR 0005 D2 and D6 (U13).
 //!
-//! Input layout: byte 0 modulo 7 selects the parser, and the rest is its
-//! input. Empty data is an empty `agent.conf`.
+//! Input layout: byte 0 modulo 11 selects the parser, and the rest is its
+//! input. Empty data is an empty `surma.conf`.
 //!
-//! - 0: `agent.conf`
+//! - 0: `surma.conf`
 //! - 1: `failsafe.conf`
 //! - 2: the name of a key file
 //! - 3: a key file
 //! - 4: `host-id`
-//! - 5: `agent.conf`, padded
+//! - 5: `surma.conf`, padded
 //! - 6: `failsafe.conf`, padded
+//! - 7: `helper.conf`
+//! - 8: `agent.conf`
+//! - 9: `helper.conf`, padded
+//! - 10: `agent.conf`, padded
 //!
 //! A padded file reaches the size limit from a short input. Byte 1 (0 if
 //! absent) gives its length, 65,529 + (byte 1 & 15). It is bytes 2 and on,
 //! an LF, and then comment lines of 1,023 `#` and an LF, cut off at exactly
 //! that length.
 //!
-//! For the two configuration files the oracle computes the set of faults of
+//! For the four configuration files the oracle computes the set of faults of
 //! each line and never which of them the parser reports: ADR 0004 D4 orders
 //! the lines, not the checks within one.
 
 use std::sync::{LazyLock, Once};
 
 use surma_agent_core::{
-    AGENT_CONF_KEYS, ControllerConfig, MAX_CONFIG_FILE, MAX_CONFIG_LINE, MAX_SAVED_RULESET,
-    ParseError, ParseErrorKind, parse_agent_conf, parse_failsafe_conf, parse_host_id,
-    parse_key_file, parse_key_name,
+    AGENT_CONF_KEYS, AgentConfig, BOOT_WAIT_DEFAULT, BOOT_WAIT_MAX_SECONDS, BOOT_WAIT_MIN_SECONDS,
+    ControllerConfig, HELPER_CONF_KEYS, HelperConfig, MAX_CONFIG_FILE, MAX_CONFIG_LINE,
+    MAX_SAVED_RULESET, ParseError, ParseErrorKind, SURMA_CONF_KEYS, parse_agent_conf,
+    parse_failsafe_conf, parse_helper_conf, parse_host_id, parse_key_file, parse_key_name,
+    parse_surma_conf,
 };
 use surma_ipc::ruleset::{Family, Prefix, PublicKey};
-use surma_nft::Address;
+use surma_nft::{Address, Millis};
 
 use crate::agent_seeds::AgentObserved;
 use crate::hex::{from_hex, to_hex};
@@ -39,18 +46,19 @@ use crate::vectors::vectors;
 /// Sections and the keys known in each.
 type Table = &'static [(&'static str, &'static [&'static str])];
 
-/// The sections and keys of `agent.conf` (ADR 0004 D4).
+/// The section a file must have, and the keys it must have there; `None` if
+/// nothing is required.
+type Required<'a> = Option<(&'a str, &'a [&'a str])>;
+
+/// The section and keys of `surma.conf` (ADR 0005 D2, U13).
+const SURMA_KEYS: Table = &[(
+    "controller",
+    &["stream_port", "enrollment_port", "addresses"],
+)];
+
+/// The sections and keys of `agent.conf` (ADR 0005 D2, U13).
 const AGENT_KEYS: Table = &[
-    (
-        "controller",
-        &[
-            "endpoint",
-            "stream_port",
-            "enrollment_port",
-            "addresses",
-            "ca_cert",
-        ],
-    ),
+    ("controller", &["endpoint", "ca_cert"]),
     ("bootstrap", &["token_file"]),
     ("security", &["landlock_required"]),
     (
@@ -65,6 +73,12 @@ const AGENT_KEYS: Table = &[
     ("logging", &["level"]),
 ];
 
+/// The sections and keys of `helper.conf` (ADR 0005 D2, U13).
+const HELPER_KEYS: Table = &[
+    ("timers", &["boot_wait_limit"]),
+    ("security", &["landlock_required"]),
+];
+
 /// The section and key of `failsafe.conf` (ADR 0004 D4).
 const FAILSAFE_KEYS: Table = &[("failsafe", &["allow_ssh_from"])];
 
@@ -75,9 +89,9 @@ const BASE_POINT: [u8; 32] = {
     b
 };
 
-/// Checks, once, the crate's constants against ADR 0004 D4, and that the
-/// `Debug` text of a public key tells keys apart, because the key file oracle
-/// compares keys by it.
+/// Checks, once, the crate's constants against ADR 0004 D4 and ADR 0005 D2
+/// and D6, and that the `Debug` text of a public key tells keys apart,
+/// because the key file oracle compares keys by it.
 fn check_constants() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -94,8 +108,28 @@ fn check_constants() {
             "MAX_SAVED_RULESET is {MAX_SAVED_RULESET}, not 863342"
         );
         oracle!(
+            SURMA_CONF_KEYS == SURMA_KEYS,
+            "SURMA_CONF_KEYS is {SURMA_CONF_KEYS:?}, not {SURMA_KEYS:?}"
+        );
+        oracle!(
             AGENT_CONF_KEYS == AGENT_KEYS,
             "AGENT_CONF_KEYS is {AGENT_CONF_KEYS:?}, not {AGENT_KEYS:?}"
+        );
+        oracle!(
+            HELPER_CONF_KEYS == HELPER_KEYS,
+            "HELPER_CONF_KEYS is {HELPER_CONF_KEYS:?}, not {HELPER_KEYS:?}"
+        );
+        oracle!(
+            BOOT_WAIT_MIN_SECONDS == 10,
+            "BOOT_WAIT_MIN_SECONDS is {BOOT_WAIT_MIN_SECONDS}, not 10"
+        );
+        oracle!(
+            BOOT_WAIT_MAX_SECONDS == 300,
+            "BOOT_WAIT_MAX_SECONDS is {BOOT_WAIT_MAX_SECONDS}, not 300"
+        );
+        oracle!(
+            BOOT_WAIT_DEFAULT == Millis(30_000),
+            "BOOT_WAIT_DEFAULT is {BOOT_WAIT_DEFAULT:?}, not 30000 ms"
         );
         let Some((_, key)) = vectors().keys.iter().find(|(id, _)| *id == 1) else {
             panic!("harness: vectors.txt has no key 1");
@@ -119,13 +153,15 @@ struct Refusal {
     kinds: Vec<ParseErrorKind>,
 }
 
-/// The values of either file.
+/// The values of any of the files.
 #[derive(Default)]
 struct Values {
     addresses: Vec<Address>,
     stream_port: u16,
     enrollment_port: u16,
     prefixes: Vec<Prefix>,
+    /// In seconds; `None` without the key.
+    boot_wait_limit: Option<u32>,
 }
 
 /// The bytes `from..to` of a line; empty at first.
@@ -418,6 +454,17 @@ fn read_port(value: &[u8], out: &mut u16) -> Vec<ParseErrorKind> {
     }
 }
 
+/// 10 to 300 seconds (ADR 0005 D6, U13).
+fn read_boot_wait(value: &[u8], out: &mut Option<u32>) -> Vec<ParseErrorKind> {
+    match number(value, 300) {
+        Some(n) if n >= 10 => {
+            *out = Some(n);
+            Vec::new()
+        }
+        _ => vec![ParseErrorKind::BadBootWaitLimit],
+    }
+}
+
 impl Values {
     /// Reads the value of `key`; returns the value's faults. A key without
     /// rules of its own takes any value.
@@ -442,14 +489,15 @@ impl Values {
                 prefix,
                 &mut self.prefixes,
             ),
+            "boot_wait_limit" => read_boot_wait(value, &mut self.boot_wait_limit),
             _ => Vec::new(),
         }
     }
 }
 
 /// What the rules say about a file whose sections and keys are `table`, and
-/// which must have the section `section` with the keys `needed`.
-fn predict(text: &[u8], table: Table, section: &str, needed: &[&str]) -> Result<Values, Refusal> {
+/// which must have what `required` names.
+fn predict(text: &[u8], table: Table, required: Required<'_>) -> Result<Values, Refusal> {
     let whole_file = |kind| Refusal {
         line: 0,
         kinds: vec![kind],
@@ -459,7 +507,7 @@ fn predict(text: &[u8], table: Table, section: &str, needed: &[&str]) -> Result<
     }
     let mut values = Values::default();
     let mut sections: Vec<&str> = Vec::new();
-    // No key is in two sections, and no section is read twice.
+    // No key is in two sections of a file, and no section is read twice.
     let mut keys: Vec<&str> = Vec::new();
     let mut current: Option<&[&str]> = None;
     for (number, line) in (1u32..).zip(text.split(|b| *b == b'\n')) {
@@ -497,11 +545,13 @@ fn predict(text: &[u8], table: Table, section: &str, needed: &[&str]) -> Result<
             });
         }
     }
-    if !sections.contains(&section) {
-        return Err(whole_file(ParseErrorKind::MissingSection));
-    }
-    if needed.iter().any(|k| !keys.contains(k)) {
-        return Err(whole_file(ParseErrorKind::MissingKey));
+    if let Some((section, needed)) = required {
+        if !sections.contains(&section) {
+            return Err(whole_file(ParseErrorKind::MissingSection));
+        }
+        if needed.iter().any(|k| !keys.contains(k)) {
+            return Err(whole_file(ParseErrorKind::MissingKey));
+        }
     }
     Ok(values)
 }
@@ -528,6 +578,16 @@ pub(crate) fn describe_config(c: &ControllerConfig) -> String {
     )
 }
 
+/// The settings of `helper.conf` for a message.
+pub(crate) fn describe_helper(c: &HelperConfig) -> String {
+    format!("boot_wait_limit {} ms", c.boot_wait_limit.0)
+}
+
+/// The settings of `agent.conf` for a message; it has no field yet.
+pub(crate) fn describe_agent(_: &AgentConfig) -> String {
+    "accepted".to_string()
+}
+
 /// The prefixes for a message: the addresses are printed as hex.
 pub(crate) fn describe_prefixes(prefixes: &[Prefix]) -> String {
     let prefixes: Vec<String> = prefixes
@@ -551,7 +611,7 @@ pub(crate) fn describe_result<T>(
     }
 }
 
-/// The oracle of both files: equal values, or an error at the predicted line
+/// The oracle of the four files: equal values, or an error at the predicted line
 /// that is one of that line's faults.
 fn compare<T: PartialEq>(
     data: &[u8],
@@ -578,22 +638,43 @@ fn compare<T: PartialEq>(
     );
 }
 
-fn agent_conf(data: &[u8], text: &[u8]) -> AgentObserved {
-    let got = parse_agent_conf(text);
-    let needed = ["addresses", "stream_port", "enrollment_port"];
-    let values = predict(text, AGENT_KEYS, "controller", &needed);
+fn surma_conf(data: &[u8], text: &[u8]) -> AgentObserved {
+    let got = parse_surma_conf(text);
+    let needed: &[&str] = &["addresses", "stream_port", "enrollment_port"];
+    let values = predict(text, SURMA_KEYS, Some(("controller", needed)));
     let want = values.map(|v| ControllerConfig {
         addresses: v.addresses,
         stream_port: v.stream_port,
         enrollment_port: v.enrollment_port,
     });
-    compare(data, "parse_agent_conf", &got, &want, describe_config);
+    compare(data, "parse_surma_conf", &got, &want, describe_config);
+    AgentObserved::SurmaConf(got)
+}
+
+/// Nothing is required; without the key the limit is 30 s.
+fn helper_conf(data: &[u8], text: &[u8]) -> AgentObserved {
+    let got = parse_helper_conf(text);
+    let values = predict(text, HELPER_KEYS, None);
+    let want = values.map(|v| HelperConfig {
+        boot_wait_limit: Millis(u64::from(v.boot_wait_limit.unwrap_or(30)) * 1_000),
+    });
+    compare(data, "parse_helper_conf", &got, &want, describe_helper);
+    AgentObserved::HelperConf(got)
+}
+
+fn agent_conf(data: &[u8], text: &[u8]) -> AgentObserved {
+    let got = parse_agent_conf(text);
+    let needed: &[&str] = &["endpoint"];
+    let values = predict(text, AGENT_KEYS, Some(("controller", needed)));
+    let want = values.map(|_| AgentConfig {});
+    compare(data, "parse_agent_conf", &got, &want, describe_agent);
     AgentObserved::AgentConf(got)
 }
 
 fn failsafe_conf(data: &[u8], text: &[u8]) -> AgentObserved {
     let got = parse_failsafe_conf(text);
-    let values = predict(text, FAILSAFE_KEYS, "failsafe", &["allow_ssh_from"]);
+    let needed: &[&str] = &["allow_ssh_from"];
+    let values = predict(text, FAILSAFE_KEYS, Some(("failsafe", needed)));
     let want = values.map(|v| v.prefixes);
     let describe = |v: &Vec<Prefix>| describe_prefixes(v);
     compare(data, "parse_failsafe_conf", &got, &want, describe);
@@ -712,21 +793,26 @@ fn host_id(data: &[u8], text: &[u8]) -> AgentObserved {
 }
 
 /// `agent_inputs`: each parser gives exactly what the rules of ADR 0004 D4
-/// say. Returns what the crate gave, for the corpus tool's check of a seed.
+/// and ADR 0005 D2 and D6 say. Returns what the crate gave, for the corpus
+/// tool's check of a seed.
 pub fn agent_inputs(data: &[u8]) -> AgentObserved {
     check_tables();
     check_constants();
     let (selector, rest) = match data.split_first() {
-        Some((b, rest)) => (b % 7, rest),
+        Some((b, rest)) => (b % 11, rest),
         None => (0, data),
     };
     match selector {
-        0 => agent_conf(data, rest),
+        0 => surma_conf(data, rest),
         1 => failsafe_conf(data, rest),
         2 => key_name(data, rest),
         3 => key_file(data, rest),
         4 => host_id(data, rest),
-        5 => agent_conf(data, &padded(rest)),
-        _ => failsafe_conf(data, &padded(rest)),
+        5 => surma_conf(data, &padded(rest)),
+        6 => failsafe_conf(data, &padded(rest)),
+        7 => helper_conf(data, rest),
+        8 => agent_conf(data, rest),
+        9 => helper_conf(data, &padded(rest)),
+        _ => agent_conf(data, &padded(rest)),
     }
 }

@@ -54,6 +54,14 @@ pub fn input_error(error: &crate::InputError) {
     );
 }
 
+/// An optional configuration file is missing and its defaults apply
+/// (ADR 0005 D2, U13).
+#[cfg(target_os = "linux")]
+pub fn config_defaults(file: crate::InputFile) {
+    let file = file.label();
+    line(NOTICE, format_args!("config_defaults file={file}"));
+}
+
 /// Why `host-id` or `ruleset.bin` is unusable, at the level `priority`: the
 /// event, the file's label, the kind and the errno (ADR 0004 D4 Reasons,
 /// D10, A45). The start goes on.
@@ -111,5 +119,6 @@ fn parse_kind(kind: surma_agent_core::ParseErrorKind) -> &'static str {
         Kind::BadPort => "bad_port",
         Kind::BadPrefix => "bad_prefix",
         Kind::TooManyPrefixes => "too_many_prefixes",
+        Kind::BadBootWaitLimit => "bad_boot_wait_limit",
     }
 }

@@ -27,7 +27,7 @@ mod start;
 mod sys;
 
 #[cfg(target_os = "linux")]
-pub use inputs::{read_helper_inputs, read_saved_ruleset};
+pub use inputs::{read_agent_conf, read_helper_inputs, read_saved_ruleset};
 #[cfg(target_os = "linux")]
 pub use notify::Notifier;
 #[cfg(target_os = "linux")]

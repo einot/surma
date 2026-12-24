@@ -1,6 +1,6 @@
 //! The bootstrap input checks, in temporary directories with `Owners` set to
 //! the test user (ADR 0004 D4 file checks, order and outcomes; D15 Tier 2;
-//! spec §9, §35).
+//! ADR 0005 D2, D7 and U13, the three configuration files; spec §9, §35).
 //!
 //! The owner check of a single file cannot be arranged without another user's
 //! file, so it is left to review (D15). The owner of a directory can: `Owners`
@@ -27,21 +27,29 @@ use std::path::PathBuf;
 use common::{HOST_ID, TempDir, chmod, file_of, hex_of, make_dir, mkfifo, vector_key, write_file};
 use surma_agent::{
     InputError, InputErrorKind, InputFile, OPEN_FLAGS, Owners, Paths, open_for_reading,
-    read_helper_inputs, read_saved_ruleset,
+    read_agent_conf, read_helper_inputs, read_saved_ruleset,
 };
-use surma_agent_core::{HelperInputs, MAX_SAVED_RULESET, Saved, SavedRuleset};
+use surma_agent_core::{
+    HelperConfig, HelperInputs, MAX_SAVED_RULESET, ParseError, ParseErrorKind, Saved, SavedRuleset,
+};
 use surma_ipc::ruleset::Family;
+use surma_nft::Millis;
 
-const AGENT_CONF: &str = "[controller]\naddresses = 10.46.10.5, 2001:db8:46:10::5\n\
+const SURMA_CONF: &str = "[controller]\naddresses = 10.46.10.5, 2001:db8:46:10::5\n\
                           stream_port = 9443\nenrollment_port = 9444\n";
+const AGENT_CONF: &str = "[controller]\nendpoint = surma.example.com\n";
+const HELPER_CONF: &str = "[timers]\nboot_wait_limit = 60\n";
+const BAD_LINE: &[u8] = b"this is not a line\n";
 const HOST_ID_TEXT: &str = "00112233-4455-6677-8899-aabbccddeeff\n";
 const FAILSAFE_CONF: &str = "[failsafe]\nallow_ssh_from = 10.46.99.0/24\n";
 
 /// A valid layout in a temporary directory:
 ///
 /// ```text
-/// etc/agent.conf, etc/ruleset-keys/1.pub        (directories 0755, files 0644)
+/// etc/surma.conf, etc/agent.conf, etc/ruleset-keys/1.pub
+///                                              (directories 0755, files 0644)
 /// var/host-id, var/ruleset.bin
+/// (no etc/helper.conf)
 /// ```
 struct Layout {
     dir: TempDir,
@@ -56,6 +64,7 @@ impl Layout {
         make_dir(&layout.config(), 0o755);
         make_dir(&layout.keys(), 0o755);
         make_dir(&layout.state(), 0o755);
+        write_file(&layout.surma_conf(), SURMA_CONF.as_bytes(), 0o644);
         write_file(&layout.agent_conf(), AGENT_CONF.as_bytes(), 0o644);
         let key = format!("{}\n", hex_of(&vector_key(1)));
         write_file(&layout.key_file("1.pub"), key.as_bytes(), 0o644);
@@ -76,8 +85,21 @@ impl Layout {
         self.dir.path().join("var")
     }
 
+    fn surma_conf(&self) -> PathBuf {
+        self.config().join("surma.conf")
+    }
+
     fn agent_conf(&self) -> PathBuf {
         self.config().join("agent.conf")
+    }
+
+    fn helper_conf(&self) -> PathBuf {
+        self.config().join("helper.conf")
+    }
+
+    /// `read_agent_conf`, without the value, which has no field yet.
+    fn agent(&self) -> Result<(), InputError> {
+        read_agent_conf(&self.paths(), &self.owners()).map(|_| ())
     }
 
     fn failsafe_conf(&self) -> PathBuf {
@@ -193,6 +215,7 @@ fn valid_layout() {
     assert_eq!(inputs.keys.len(), 1);
     assert_eq!(inputs.keys[0].0, 1);
     assert!(inputs.failsafe.is_none());
+    assert!(inputs.helper.is_none(), "no helper.conf in the layout");
     assert_eq!(inputs.host_id, Some(HOST_ID));
 
     // With a failsafe.conf, the failsafe is configured.
@@ -210,34 +233,34 @@ fn config_file_failures() {
 
     // `InputFile` is not `Copy`.
     fn conf() -> InputFile {
-        InputFile::AgentConf
+        InputFile::SurmaConf
     }
 
     let l = Layout::new("conf-missing");
-    std::fs::remove_file(l.agent_conf()).unwrap();
+    std::fs::remove_file(l.surma_conf()).unwrap();
     assert_eq!(l.error(), error(conf(), Missing));
 
     let l = Layout::new("conf-symlink");
-    let target = l.elsewhere(AGENT_CONF.as_bytes());
-    std::fs::remove_file(l.agent_conf()).unwrap();
-    symlink(&target, l.agent_conf()).unwrap();
+    let target = l.elsewhere(SURMA_CONF.as_bytes());
+    std::fs::remove_file(l.surma_conf()).unwrap();
+    symlink(&target, l.surma_conf()).unwrap();
     assert_eq!(l.error(), error(conf(), Symlink));
 
     let l = Layout::new("conf-directory");
-    std::fs::remove_file(l.agent_conf()).unwrap();
-    make_dir(&l.agent_conf(), 0o755);
+    std::fs::remove_file(l.surma_conf()).unwrap();
+    make_dir(&l.surma_conf(), 0o755);
     assert_eq!(l.error(), error(conf(), NotRegular));
 
     let l = Layout::new("conf-mode");
-    chmod(&l.agent_conf(), 0o664);
+    chmod(&l.surma_conf(), 0o664);
     assert_eq!(l.error(), error(conf(), Mode));
 
     let l = Layout::new("conf-large");
-    write_file(&l.agent_conf(), &vec![b'#'; 65_537], 0o644);
+    write_file(&l.surma_conf(), &vec![b'#'; 65_537], 0o644);
     assert_eq!(l.error(), error(conf(), TooLarge));
 
     let l = Layout::new("conf-parse");
-    write_file(&l.agent_conf(), b"this is not a line\n", 0o644);
+    write_file(&l.surma_conf(), BAD_LINE, 0o644);
     let got = l.error();
     assert_eq!(got.file, conf());
     assert!(
@@ -548,9 +571,9 @@ fn saved_ruleset_reasons() {
 fn world_writable_alone_fails_the_mode_check() {
     use InputErrorKind::Mode;
 
-    let l = Layout::new("world-agent-conf");
-    chmod(&l.agent_conf(), 0o646);
-    assert_eq!(l.error(), error(InputFile::AgentConf, Mode));
+    let l = Layout::new("world-surma-conf");
+    chmod(&l.surma_conf(), 0o646);
+    assert_eq!(l.error(), error(InputFile::SurmaConf, Mode));
 
     let l = Layout::new("world-failsafe-conf");
     write_file(&l.failsafe_conf(), FAILSAFE_CONF.as_bytes(), 0o646);
@@ -569,9 +592,9 @@ fn world_writable_alone_fails_the_mode_check() {
     assert_eq!(l.error(), error(InputFile::KeysDir, Mode));
 }
 
-/// `MIN` plus comment lines of at most 1,024 bytes each, `total` bytes long.
-fn padded_agent_conf(total: usize) -> Vec<u8> {
-    let mut s = String::from(AGENT_CONF);
+/// `base` plus comment lines of at most 1,024 bytes each, `total` bytes long.
+fn padded(base: &str, total: usize) -> Vec<u8> {
+    let mut s = String::from(base);
     while s.len() < total {
         let chunk = (total - s.len()).min(1_025);
         if chunk == 1 {
@@ -597,15 +620,15 @@ fn size_limits_are_exact() {
     write_file(&l.key_file("1.pub"), &bytes, 0o644);
     assert_eq!(l.error(), error(InputFile::Key, InputErrorKind::TooLarge));
 
-    // agent.conf: exactly 65,536 bytes are accepted.
+    // surma.conf: exactly 65,536 bytes are accepted.
     let l = Layout::new("size-conf-at-limit");
-    write_file(&l.agent_conf(), &padded_agent_conf(65_536), 0o644);
+    write_file(&l.surma_conf(), &padded(SURMA_CONF, 65_536), 0o644);
     let (_, got) = l.inputs().unwrap();
     assert_eq!(got, None);
 
     let l = Layout::new("size-conf-over");
-    write_file(&l.agent_conf(), &padded_agent_conf(65_537), 0o644);
-    let want = error(InputFile::AgentConf, InputErrorKind::TooLarge);
+    write_file(&l.surma_conf(), &padded(SURMA_CONF, 65_537), 0o644);
+    let want = error(InputFile::SurmaConf, InputErrorKind::TooLarge);
     assert_eq!(l.error(), want);
 }
 
@@ -618,6 +641,199 @@ fn a_symlinked_key_entry_is_refused() {
     std::fs::remove_file(l.key_file("1.pub")).unwrap();
     symlink(&target, l.key_file("1.pub")).unwrap();
     let want = error(InputFile::Key, InputErrorKind::Symlink);
+    assert_eq!(l.error(), want);
+}
+
+// ---------------------------------------------------------------------------
+// helper.conf and agent.conf (ADR 0005 D2, D7)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "Tier 2: Linux"]
+fn helper_conf_is_optional() {
+    let limit = |millis| {
+        Some(HelperConfig {
+            boot_wait_limit: Millis(millis),
+        })
+    };
+
+    let l = Layout::new("helper-conf");
+    let (inputs, reason) = l.inputs().unwrap();
+    assert_eq!(inputs.helper, None);
+    assert_eq!(reason, None);
+
+    write_file(&l.helper_conf(), HELPER_CONF.as_bytes(), 0o644);
+    assert_eq!(l.inputs().unwrap().0.helper, limit(60_000));
+
+    write_file(&l.helper_conf(), b"", 0o644);
+    assert_eq!(l.inputs().unwrap().0.helper, limit(30_000));
+}
+
+#[test]
+#[ignore = "Tier 2: Linux"]
+fn agent_conf_is_required() {
+    let l = Layout::new("agent-conf");
+    assert_eq!(l.agent(), Ok(()));
+
+    std::fs::remove_file(l.agent_conf()).unwrap();
+    let want = error(InputFile::AgentConf, InputErrorKind::Missing);
+    assert_eq!(l.agent(), Err(want));
+}
+
+/// One of the two files that one service alone reads.
+struct OwnFile {
+    name: &'static str,
+    valid: &'static str,
+    file: fn() -> InputFile,
+    read: fn(&Layout) -> Result<(), InputError>,
+}
+
+impl OwnFile {
+    /// A layout with a valid copy of the file, and the file's path.
+    fn layout(&self, case: &str) -> (Layout, PathBuf) {
+        let layout = Layout::new(&format!("{}-{case}", self.name));
+        let path = layout.config().join(self.name);
+        write_file(&path, self.valid.as_bytes(), 0o644);
+        (layout, path)
+    }
+
+    fn assert_error(&self, layout: &Layout, kind: InputErrorKind) {
+        let want = error((self.file)(), kind);
+        assert_eq!((self.read)(layout), Err(want), "{}", self.name);
+    }
+}
+
+fn own_files() -> [OwnFile; 2] {
+    [
+        OwnFile {
+            name: "helper.conf",
+            valid: HELPER_CONF,
+            file: || InputFile::HelperConf,
+            read: |l| l.inputs().map(|_| ()),
+        },
+        OwnFile {
+            name: "agent.conf",
+            valid: AGENT_CONF,
+            file: || InputFile::AgentConf,
+            read: Layout::agent,
+        },
+    ]
+}
+
+/// Only a name that does not exist is "missing" (D7): each of these is an
+/// error, and for helper.conf never the defaults.
+#[test]
+#[ignore = "Tier 2: Linux"]
+fn a_faulty_own_file_is_an_error() {
+    use InputErrorKind::{Io, Mode, NotRegular, Symlink, TooLarge};
+
+    for f in own_files() {
+        let (l, path) = f.layout("symlink");
+        let target = l.elsewhere(f.valid.as_bytes());
+        std::fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        f.assert_error(&l, Symlink);
+
+        let (l, path) = f.layout("dangling");
+        std::fs::remove_file(&path).unwrap();
+        symlink(l.dir.path().join("nowhere"), &path).unwrap();
+        f.assert_error(&l, Symlink);
+
+        let (l, path) = f.layout("directory");
+        std::fs::remove_file(&path).unwrap();
+        make_dir(&path, 0o755);
+        f.assert_error(&l, NotRegular);
+
+        for mode in [0o664, 0o646] {
+            let (l, path) = f.layout("mode");
+            chmod(&path, mode);
+            f.assert_error(&l, Mode);
+        }
+
+        // EACCES: the tests run as an ordinary user.
+        let (l, path) = f.layout("unreadable");
+        chmod(&path, 0o000);
+        f.assert_error(&l, Io { errno: 13 });
+
+        let (l, path) = f.layout("large");
+        write_file(&path, &vec![b'#'; 65_537], 0o644);
+        f.assert_error(&l, TooLarge);
+
+        let (l, path) = f.layout("at-limit");
+        write_file(&path, &padded(f.valid, 65_536), 0o644);
+        assert_eq!((f.read)(&l), Ok(()), "{}", f.name);
+
+        let (l, path) = f.layout("parse");
+        write_file(&path, BAD_LINE, 0o644);
+        let got = (f.read)(&l).unwrap_err();
+        assert_eq!(got.file, (f.file)());
+        assert!(
+            matches!(got.kind, InputErrorKind::Parse(_)),
+            "a parse error, got {got:?}"
+        );
+    }
+}
+
+/// D7 order: the directory, surma.conf, helper.conf, failsafe.conf.
+#[test]
+#[ignore = "Tier 2: Linux"]
+fn the_first_faulty_file_wins() {
+    let l = Layout::new("order-surma-helper");
+    write_file(&l.surma_conf(), BAD_LINE, 0o644);
+    write_file(&l.helper_conf(), BAD_LINE, 0o644);
+    assert_eq!(l.error().file, InputFile::SurmaConf);
+
+    let l = Layout::new("order-helper-failsafe");
+    write_file(&l.helper_conf(), BAD_LINE, 0o644);
+    write_file(&l.failsafe_conf(), BAD_LINE, 0o644);
+    assert_eq!(l.error().file, InputFile::HelperConf);
+
+    let l = Layout::new("order-dir-surma");
+    write_file(&l.surma_conf(), BAD_LINE, 0o644);
+    chmod(&l.config(), 0o775);
+    assert_eq!(l.error(), error(InputFile::ConfigDir, InputErrorKind::Mode));
+}
+
+#[test]
+#[ignore = "Tier 2: Linux"]
+fn each_service_reads_only_its_own_file() {
+    let l = Layout::new("apart-agent-missing");
+    std::fs::remove_file(l.agent_conf()).unwrap();
+    assert!(l.inputs().is_ok());
+
+    let l = Layout::new("apart-agent-malformed");
+    write_file(&l.agent_conf(), BAD_LINE, 0o644);
+    assert!(l.inputs().is_ok());
+
+    let l = Layout::new("apart-agent-unreadable");
+    chmod(&l.agent_conf(), 0o000);
+    assert!(l.inputs().is_ok());
+
+    let l = Layout::new("apart-helper-malformed");
+    write_file(&l.helper_conf(), BAD_LINE, 0o644);
+    assert_eq!(l.agent(), Ok(()));
+}
+
+/// An `agent.conf` of ADR 0004 is never accepted in silence (D2).
+#[test]
+#[ignore = "Tier 2: Linux"]
+fn an_old_agent_conf_is_refused() {
+    let old = "[controller]\nendpoint = surma.example.com\nstream_port = 9443\n\
+               enrollment_port = 9444\naddresses = 10.46.10.5\n\
+               ca_cert = /etc/surma/ca.pem\n";
+
+    // Beside surma.conf: the first key that moved, on line 3.
+    let l = Layout::new("old-beside");
+    write_file(&l.agent_conf(), old.as_bytes(), 0o644);
+    let kind = InputErrorKind::Parse(ParseError {
+        line: 3,
+        kind: ParseErrorKind::UnknownKey,
+    });
+    assert_eq!(l.agent(), Err(error(InputFile::AgentConf, kind)));
+
+    // Without surma.conf: that file is missing.
+    std::fs::remove_file(l.surma_conf()).unwrap();
+    let want = error(InputFile::SurmaConf, InputErrorKind::Missing);
     assert_eq!(l.error(), want);
 }
 

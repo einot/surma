@@ -20,15 +20,17 @@ toolchains and dependencies, below).
 
 This guide describes the code on `main` as it is today: one agent program,
 `surma-agent` (ADR 0004). **Planned, not yet true:** issue #29 splits it into
-two services (ADR 0005). The pull requests that implement it update this
-guide. The first of the five is done: the library `surma-agent-io` holds the
-Linux code that the programs will share. Still to come:
+two services (ADR 0005). The six pull requests that implement it update this
+guide. Two are done (steps 1 and 2a of ADR 0005, Implementation steps): the
+library `surma-agent-io` holds the Linux code that the programs will share,
+and the program reads `surma.conf`, `helper.conf` and `agent.conf`
+(ARCHITECTURE.md §25.1). `boot_wait_limit` in `helper.conf` is checked but
+has no effect yet. Still to come:
 
 - the workspace gains the crates `surma-helper` and `surma-host-id`, and the
   Tier 2 commands cover the new crates too;
 - each shipped program is built by itself (`cargo build -p <crate>`), so that
-  a feature one of them needs is not switched on in another;
-- `agent.conf` is called `surma.conf` (ADR 0005, U9).
+  a feature one of them needs is not switched on in another.
 
 ## Pinned toolchains and dependencies
 
@@ -182,7 +184,7 @@ shipped agent. There is no cargo-fuzz: the targets are built with plain
 | `nft_events` | `surma_nft::classify_events` and `NetlinkKernel::drain_events` | 4096 |
 | `nft_marker` | `surma_nft::Marker::parse` and `encode` | 128 |
 | `nft_read` | `NetlinkKernel::read_table`, `generation` and `foreign_base_chains`, over a scripted socket | 8192 |
-| `agent_inputs` | `surma_agent_core`'s parsers of `agent.conf`, `failsafe.conf`, key file names, key files and `host-id`, one per input | 4096 |
+| `agent_inputs` | `surma_agent_core`'s parsers of `surma.conf`, `agent.conf`, `helper.conf`, `failsafe.conf`, key file names, key files and `host-id`, one per input | 4096 |
 | `saved_ruleset` | `surma_agent_core::SavedRuleset`, the saved `ruleset.bin` | 4096 |
 
 Each target checks more than "does not crash". ADR 0003 lists the checks,

@@ -1,5 +1,5 @@
 //! `run()` on Linux: the start order and the combined loop (ADR 0004 D3, D4
-//! Reasons, D6, D7 Answers, D8, D9, D10, A45, A46, A47;
+//! Reasons, D6, D7 Answers, D8, D9, D10, A45, A46, A47; ADR 0005 D2, D7, U13;
 //! docs/linux-agent-security-spec.md §4, §9, §37, §41, §44, §53, §54).
 
 use std::os::unix::ffi::OsStrExt;
@@ -50,7 +50,7 @@ pub(crate) fn start() -> Exit {
         log::line(log::NOTICE, format_args!("notify_socket_unset"));
     }
 
-    // Step 4.
+    // Step 4: the helper's inputs, then agent.conf (ADR 0005 D2, D7, U13).
     let paths = crate::Paths::production();
     let owners = crate::Owners {
         config_uid: 0,
@@ -63,10 +63,19 @@ pub(crate) fn start() -> Exit {
             return Exit::Configuration;
         }
     };
+    // boot_wait_limit has been checked; it is used from step 2b of #29 on.
+    if inputs.helper.is_none() {
+        log::config_defaults(crate::InputFile::HelperConf);
+    }
     if let Some(reason) = host_id_reason {
         // Every ruleset is rejected until host-id is repaired (ADR 0004 D4,
         // D4 Reasons, A45).
         log::unusable(log::WARNING, "host_id_unusable", &reason);
+    }
+    // AgentConfig has no field yet, so only the error matters.
+    if let Err(error) = crate::read_agent_conf(&paths, &owners) {
+        log::input_error(&error);
+        return Exit::Configuration;
     }
     let (host, config) = match agent::helper_config(inputs, agent_uid, DEFAULT_LIMITS) {
         Ok(pair) => pair,

@@ -27,7 +27,7 @@ The implementation language is Rust.
 
 ### Implementation status
 
-This specification describes the target. Until issue #29 is implemented, the code on `main` is the single process of ADR 0004: it runs both parts in one process, with one user, a socketpair and no separation, reads `agent.conf` and `/var/lib/surma/host-id`, and exits when its channel fails. It SHALL NOT be shipped (§57). ADR 0005 lists what changes.
+This specification describes the target. Until issue #29 is implemented, the code on `main` is the single process of ADR 0004: it runs both parts in one process, with one user, a socketpair and no separation, and exits when its channel fails. It reads `surma.conf`, `helper.conf` and `agent.conf` (§9) and `/var/lib/surma/host-id`. It exits also when `agent.conf` is missing or faulty, and it checks `boot_wait_limit` but does not use it yet. It SHALL NOT be shipped (§57). ADR 0005 lists what changes.
 
 ### Terms
 
@@ -343,7 +343,7 @@ The network waits only for the Firewall Helper. It SHALL send `READY=1` at the f
 1. At startup, `table inet surma` already exists, its marker matches this helper's schema version (§42), and its table flags are 0 (a dormant table enforces nothing). This is the normal case after a service restart: the rules survived in the kernel.
 2. The first `SYNC_COMMIT` succeeded. At boot, this is the restore of the saved ruleset (§42).
 3. The Network Agent sent `STARTUP_COMPLETE` because nothing can be restored: the host has not enrolled yet, or the saved ruleset is missing or failed validation. `protected` is then 0 in `GET_STATUS`, because the table is absent or its schema is outdated (§19 Status), and the agent reports this to the controller.
-4. The boot wait limit has passed since the helper's process started, whatever the state of the table. It is 30 seconds unless `boot_wait_limit` in `surma.conf` sets another value (Startup timeout, below). The host may then have none of Surma's rules. The helper SHALL log this at error level and show it in its status text (below). `GET_STATUS` reports `protected` as it is, and the Network Agent reports it to the controller.
+4. The boot wait limit has passed since the helper's process started, whatever the state of the table. It is 30 seconds unless `boot_wait_limit` in `helper.conf` sets another value (Startup timeout, below). The host may then have none of Surma's rules. The helper SHALL log this at error level and show it in its status text (below). `GET_STATUS` reports `protected` as it is, and the Network Agent reports it to the controller.
 
 The helper judges case 4 only after it has handled a message that was waiting (§53). If it is carrying out a commit when the limit passes, it therefore reports readiness once the kernel has answered. If records of a restore are still arriving, it reports readiness, boot continues, and so does the restore; its commit may then take effect after the network has started.
 
@@ -367,7 +367,7 @@ The helper sends a short, fixed status text (`STATUS=`) when its state changes, 
 
 `network-pre.target` waits until the helper's start job has finished, successfully or not. The helper reports readiness at the boot wait limit at the latest (Readiness, case 4), so a failing or missing restore delays network configuration by at most that time, 30 seconds by default, and never blocks boot.
 
-The limit is `boot_wait_limit` in the `[timers]` section of `surma.conf`, in whole seconds from 10 to 300: decimal digits without a sign, a unit or a leading zero. A missing key means 30. Any other value is an error in `surma.conf` like every other: the file is rejected as a whole, the helper does not start, and at a boot the network then does not wait for it (§9). 0 is not allowed, because the network would then start without waiting for the restore at every boot. With less than 30 seconds, the network may start earlier without rules; with more, a host whose rules cannot be restored is without a network for longer.
+The limit is `boot_wait_limit` in the `[timers]` section of `helper.conf`, in whole seconds from 10 to 300: decimal digits without a sign, a unit or a leading zero. A missing key, section or file means 30. Any other value is an error in `helper.conf` like every other: the file is rejected as a whole, the helper does not start, and at a boot the network then does not wait for it (§9). 0 is not allowed, because the network would then start without waiting for the restore at every boot. With less than 30 seconds, the network may start earlier without rules; with more, a host whose rules cannot be restored is without a network for longer.
 
 `TimeoutStartSec=45s` is longer than the default limit on purpose, so that systemd does not end a helper that is about to report readiness. It applies to a helper that hangs before it can: systemd then marks the start as failed and stops the unit, `Restart=always` starts it again, and boot continues after 45 seconds. If the limit is above 30 seconds, the helper SHALL ask systemd for more time with `EXTEND_TIMEOUT_USEC=`, up to 15 seconds after the limit, so that the administrator sets one value in one place. It sends this once, from its loop, and tries again every 100 ms until it is sent or the helper is ready. A failure SHALL NOT end the process. In systemd 249 the message can only lengthen the start timeout, never shorten it. A helper that hangs afterwards delays boot until 15 seconds after the limit, and one that hangs before that until 45 seconds.
 
@@ -527,6 +527,8 @@ Path                             Owner:group                Mode  Read by
 /etc/surma/surma.conf            root:surma                 0640  both
 /etc/surma/identity/             root:surma                 0750  both
 /etc/surma/identity/host-id      root:surma                 0640  both
+/etc/surma/agent.conf            root:surma-agent           0640  agent
+/etc/surma/helper.conf           root:surma-helper          0640  helper (optional)
 /etc/surma/failsafe.conf         root:surma-helper          0640  helper
 /etc/surma/ruleset-keys/         root:surma-helper          0750  helper
 /etc/surma/ruleset-keys/*.pub    root:surma-helper          0640  helper
@@ -542,7 +544,21 @@ Path                             Owner:group                Mode  Read by
 /usr/lib/surma/ and programs     root:root                  0755  everyone
 ```
 
-Neither service can write anything in `/etc/surma`. The helper writes no file at all. The user confirmed that all of the agent's configuration is under `/etc/surma` and the controller's under `/etc/surma-controller`; the answer does not mention the places of the socket and the state, which had been proposed with them (ADR 0005, U9). The directory `/etc/surma/identity/` is the architect's choice. `surma.conf` is the file that ADR 0004 and the code on `main` call `agent.conf`.
+Neither service can write anything in `/etc/surma`. The helper writes no file at all. The user confirmed that all of the agent's configuration is under `/etc/surma` and the controller's under `/etc/surma-controller`; the answer does not mention the places of the socket and the state, which had been proposed with them (ADR 0005, U9). The directory `/etc/surma/identity/` is the architect's choice.
+
+### Configuration files
+
+There are three. `surma.conf` holds only the settings that both services use. `agent.conf` holds the Network Agent's own, and `helper.conf` the helper's own. The user decided on the three files and on that rule (ADR 0005, U13). ADR 0004 had one file, `agent.conf`.
+
+ADR 0005, D2 lists the keys and their defaults, and ARCHITECTURE.md §25.1 shows an example of each file. `surma.conf` and `agent.conf` are required, `helper.conf` is optional. A service SHALL check each of its files as a whole and reject it as a whole if any line is malformed or names an unknown section or key, a key of another file included. It SHALL NOT open the other service's file.
+
+A missing or faulty file has these effects:
+
+* **`/etc/surma` or `surma.conf`:** neither service starts.
+* **`helper.conf`:** if it is missing, the helper uses the defaults and logs that. *Missing* means only that the name does not exist. With any other fault, a dangling symlink or an unreadable file included, the helper SHALL NOT start, and SHALL NOT use the defaults. The Network Agent is not affected.
+* **`agent.conf`:** the helper is not affected. The Network Agent SHALL start all the same and restore the saved ruleset, because nothing else offers it to the helper at a boot (§42). A mistake in one of its settings must not leave the host without rules. It SHALL use nothing from the file, treat `landlock_required` as `true` (§31), log the error, and SHALL NOT contact the controller or enter the failsafe until the file is corrected and the service restarted. A missing `agent.conf` is treated in the same way. The controller sees the host as disconnected.
+
+For a mistake in `agent.conf`, the user decided that the Network Agent ignores the file, uses the strict Landlock setting, restores the saved rules, logs the error, and does not contact the controller until the file is corrected and the service restarted. That it then does not enter the failsafe either follows from ignoring the file, which holds `failsafe_timeout`, and is the architect's choice. Before deciding, the user was told that the failsafe is off when the file is missing, and only afterwards, on 2026-12-23, that the same holds for any mistake in it; the user has not answered on that. That a missing file is treated like a faulty one is the architect's reading of the user's answers (ADR 0005, U13, A22). ADR 0005, D7 has the details and the log lines.
 
 ### Helper inputs
 
@@ -562,11 +578,11 @@ From the owner of /run/surma/helper.sock (§16):
 
 The parser SHALL be small and hand-written for exactly these keys, not a general configuration library (§49).
 
-The grammar of the files is in ADR 0004, D4: `surma.conf` (its `[controller]` keys `addresses`, `stream_port` and `enrollment_port`), `failsafe.conf`, `ruleset-keys/<id>.pub` and `identity/host-id`. Each is checked for type, owner and mode before it is read, and read with a size limit. The helper reads all of `surma.conf` and rejects it whole if any line is malformed or names an unknown key, but interprets only those three keys, `[timers] boot_wait_limit` (§4) and `[security] landlock_required` (§31). Any error in `surma.conf`, `failsafe.conf` or `ruleset-keys/` stops the helper. A missing or unusable host ID (malformed, or with a wrong owner or mode) does not: the helper then has the all-zero host ID, which no ruleset may carry (§20), so every ruleset is rejected with `bad_host_id` until the file is repaired and the helper restarted. The helper logs this at error level. It still repairs a failsafe table and reports its state, which a helper that did not start could not.
+The grammar of the files is in ADR 0004, D4: `surma.conf` (`[controller]` with `addresses`, `stream_port` and `enrollment_port`, all required), `helper.conf` (`[timers] boot_wait_limit`, §4, and `[security] landlock_required`, §31), `failsafe.conf`, `ruleset-keys/<id>.pub` and `identity/host-id`. Each is checked for type, owner and mode before it is read, and read with a size limit. Any error in `surma.conf`, `helper.conf`, `failsafe.conf` or `ruleset-keys/` stops the helper; that `helper.conf` or `failsafe.conf` does not exist is not an error. A missing or unusable host ID (malformed, or with a wrong owner or mode) does not: the helper then has the all-zero host ID, which no ruleset may carry (§20), so every ruleset is rejected with `bad_host_id` until the file is repaired and the helper restarted. The helper logs this at error level. It still repairs a failsafe table and reports its state, which a helper that did not start could not.
 
 Whether a failsafe policy is configured is one value, read once. The IPC state machine's check (§19, `UNSUPPORTED`) and the nftables backend's (§25) SHALL both be derived from it: the helper sets the state machine's `failsafe_configured` from the backend's parsed host configuration (`Host::has_failsafe`, ADR 0002), never from a second reading. If they disagreed anyway, the backend refuses rather than exits (§19 Startup and failsafe).
 
-The Network Agent reads everything else: its own settings from `surma.conf`, which it also checks as a whole, the pinned CA certificate, the bootstrap token, the host ID, its certificate and private key, the continuity value, and the saved ruleset.
+The Network Agent reads everything else: `surma.conf`, for the addresses and ports of the controller, `agent.conf`, for its own settings, the pinned CA certificate, the bootstrap token, the host ID, its certificate and private key, the continuity value, and the saved ruleset.
 
 ### Host ID
 
@@ -580,7 +596,7 @@ The host ID names this installation. The controller signs each ruleset for one h
 
 The program first looks whether `host-id` exists, and if so ends without changing anything. Otherwise it draws the ID with blocking `getrandom()`, removes a leftover temporary file, creates a new one in `/etc/surma/identity` (`O_EXCL`), writes and syncs it, gives it its final name with a hard link, which fails if the name exists, and removes the temporary name. A crash therefore leaves no `host-id` or a complete one, and an existing one is never replaced. The leftover SHALL NOT be opened for writing: after a crash between the last two steps it is the same file as `host-id`. A `host-id` supplied in advance is used as it is.
 
-The program is the only one of Surma's that runs with UID 0. It has no capability, and its unit makes the whole file system read-only except `/etc/surma/identity`: it can neither change `surma.conf`, `failsafe.conf` and `ruleset-keys/` nor create one that does not exist. Without a capability, UID 0 could still ask systemd or D-Bus to act for it, or signal other root processes. The unit therefore denies it every socket and the system calls that send signals. It also denies io_uring (`@aio`), through which a process can create and connect sockets without the denied calls.
+The program is the only one of Surma's that runs with UID 0. It has no capability, and its unit makes the whole file system read-only except `/etc/surma/identity`: it can neither change `surma.conf`, `agent.conf`, `helper.conf`, `failsafe.conf` and `ruleset-keys/` nor create one that does not exist. Without a capability, UID 0 could still ask systemd or D-Bus to act for it, or signal other root processes. The unit therefore denies it every socket and the system calls that send signals. It also denies io_uring (`@aio`), through which a process can create and connect sockets without the denied calls.
 
 The helper reads the host ID once, at its start. The Network Agent SHALL read it again before every connection to the helper and before every attempt to enroll, because it can keep running while an administrator repairs the file. Without a usable host ID it SHALL NOT try to enroll.
 
@@ -2341,7 +2357,7 @@ The helper's final allowlist should therefore be derived empirically.
 
 # 31. Landlock Strategy
 
-Landlock SHALL be used as an additional restriction for both processes. If the kernel does not support Landlock, each service SHALL refuse to start unless `landlock_required = false` is set in the `[security]` section of `surma.conf`. Each service reads this key itself, the helper as one of the five keys it interprets (§9). A missing key means `true`; a value other than `true` or `false` is an error that stops the service.
+Landlock SHALL be used as an additional restriction for both processes. If the kernel does not support Landlock, each service SHALL refuse to start unless `landlock_required = false` is set in the `[security]` section of its own file: `helper.conf` for the helper, `agent.conf` for the Network Agent (§9). They are two settings, and one can be relaxed without the other. A missing key means `true`, and so does a missing `helper.conf`. A value other than `true` or `false` is an error in the file. In `helper.conf` it stops the helper. In `agent.conf`, as with every error in that file and when the file is missing, the Network Agent treats the setting as `true` (§9). On a kernel without Landlock it then does not start, and nothing restores the saved ruleset at a boot.
 
 The Network Agent's policy allows read-only access to `/etc/surma`, read-write access to `/var/lib/surma`, and read access to whatever its TLS stack and resolver need (for example `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf` and the NSS libraries when glibc is used). Like the seccomp policy, the exact list is derived from the real implementation.
 
@@ -3043,15 +3059,22 @@ every packet above a LOG_DROP rule's log rate is dropped (Tier 3)
 
 ### Agent process tests (ADR 0004, ADR 0005)
 
-These entries describe the two services. Where an entry differs from the single process of ADR 0004 (exits on a failed channel, the location of `host-id`), the tests on `main` still check the single process until issue #29 is implemented.
+These entries describe the two services. Where an entry differs from the single process of ADR 0004 (exits on a failed channel or an unusable `agent.conf`, the location of `host-id`), the tests on `main` still check the single process until issue #29 is implemented.
 
 ```
-surma.conf, failsafe.conf, key files and host-id → every grammar rule of
-    ADR 0004 D4 accepted and rejected at its boundary (Tier 1)
-surma.conf, failsafe.conf, ruleset-keys/ or a key file, or /etc/surma
-    itself, that is a symlink, not of its type, of the wrong owner, group-
-    or world-writable, or one byte over its limit → the helper does not
-    start (Tier 2)
+surma.conf, agent.conf, helper.conf, failsafe.conf, key files and host-id →
+    every grammar rule of ADR 0004 D4 accepted and rejected at its boundary;
+    a key in each file it does not belong to → rejected (Tier 1)
+surma.conf, helper.conf, failsafe.conf, ruleset-keys/ or a key file, or
+    /etc/surma itself, that is a symlink, not of its type, of the wrong
+    owner, group- or world-writable, or one byte over its limit → the helper
+    does not start (Tier 2)
+surma.conf missing → neither service starts; helper.conf missing → the
+    helper starts with the defaults and logs it; a dangling symlink or an
+    unreadable file in its place → the helper does not start (Tier 2)
+agent.conf missing, or faulty in any of these ways → the helper is not
+    affected; the Network Agent logs it, restores the saved ruleset, does
+    not exit and opens no connection to the controller (Tier 2)
 the same for host-id or identity/, or host-id a FIFO → the helper starts
     with no host ID; for ruleset.bin or /var/lib/surma, or ruleset.bin a
     FIFO → the Network Agent sends STARTUP_COMPLETE RULESET_INVALID; both
@@ -3101,7 +3124,7 @@ response with another version, or BAD_VERSION → logged as a version
 nothing restored → READY=1 at the boot wait limit, not before; a commit
     waiting at that moment is handled first
 boot_wait_limit missing → 30 s; 10 and 300 → accepted; 9, 301, 0, a sign, a
-    unit, a leading zero, empty → surma.conf is rejected
+    unit, a leading zero, empty → helper.conf is rejected
 boot_wait_limit above 30 → EXTEND_TIMEOUT_USEC= is sent once with the time
     left until 15 s after the limit; EAGAIN → repeated every 100 ms, no exit;
     30 or less, or already ready → not sent

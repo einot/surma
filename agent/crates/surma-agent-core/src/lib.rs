@@ -1,7 +1,7 @@
 //! Single-process agent logic that needs no operating system: the parsers of
 //! the bootstrap inputs, the helper's configuration, the saved ruleset, the
 //! notify target and the exit codes (docs/linux-agent-security-spec.md §9,
-//! §20, §25; ADR 0004 D2, D4, D8, D9).
+//! §20, §25; ADR 0004 D2, D4, D8, D9; ADR 0005 D2, D6, U13).
 //!
 //! It also holds the helper loop, the client and the combined loop's order
 //! of calls (spec §16, §17, §19, §21-§24, §41, §42, §53; ADR 0004 D5, D6,
@@ -35,7 +35,7 @@ use surma_nft as nft;
 use surma_nft::Millis;
 
 pub use client::{Answer, Client, Phase};
-pub use conf::{parse_agent_conf, parse_failsafe_conf};
+pub use conf::{parse_agent_conf, parse_failsafe_conf, parse_helper_conf, parse_surma_conf};
 pub use helper::{HelperBackend, HelperLoop};
 pub use io::{ChannelIo, HelperIo, Received};
 pub use keys::{parse_host_id, parse_key_file, parse_key_name};
@@ -51,10 +51,11 @@ pub const HEARTBEAT_INTERVAL: Millis = Millis(1_000);
 pub const HEARTBEAT_TIMEOUT: Millis = Millis(5_000);
 /// How often `WATCHDOG=1` is sent (ADR 0004 D8).
 pub const WATCHDOG_INTERVAL: Millis = Millis(10_000);
-/// The largest `agent.conf` or `failsafe.conf` (ADR 0004 D4).
+/// The largest `surma.conf`, `agent.conf`, `helper.conf` or `failsafe.conf`
+/// (ADR 0004 D4; ADR 0005 D2).
 pub const MAX_CONFIG_FILE: usize = 65_536;
-/// The longest line of `agent.conf` or `failsafe.conf`, without its LF
-/// (ADR 0004 D4).
+/// The longest line of `surma.conf`, `agent.conf`, `helper.conf` or
+/// `failsafe.conf`, without its LF (ADR 0004 D4; ADR 0005 D2).
 pub const MAX_CONFIG_LINE: usize = 1_024;
 /// The most entries in `/etc/surma/ruleset-keys/` (ADR 0004 D4).
 pub const MAX_KEYS: usize = 16;
@@ -65,18 +66,16 @@ pub const MAX_SAVED_RULESET: usize = 863_342;
 pub const READY_RETRY_INTERVAL: Millis = Millis(100);
 /// How long a `READY=1` refused with `EAGAIN` is retried (ADR 0004 D8).
 pub const READY_RETRY_LIMIT: Millis = Millis(5_000);
-/// Known sections and keys of agent.conf (ARCHITECTURE.md §25.1).
+/// Known sections and keys of `surma.conf`, which holds only settings both
+/// services use (ADR 0005 D2, U13).
+pub const SURMA_CONF_KEYS: &[(&str, &[&str])] = &[(
+    "controller",
+    &["stream_port", "enrollment_port", "addresses"],
+)];
+/// Known sections and keys of `agent.conf`, which only the Network Agent
+/// uses (ADR 0005 D2, U13).
 pub const AGENT_CONF_KEYS: &[(&str, &[&str])] = &[
-    (
-        "controller",
-        &[
-            "endpoint",
-            "stream_port",
-            "enrollment_port",
-            "addresses",
-            "ca_cert",
-        ],
-    ),
+    ("controller", &["endpoint", "ca_cert"]),
     ("bootstrap", &["token_file"]),
     ("security", &["landlock_required"]),
     (
@@ -90,6 +89,18 @@ pub const AGENT_CONF_KEYS: &[(&str, &[&str])] = &[
     ),
     ("logging", &["level"]),
 ];
+/// Known sections and keys of `helper.conf`, which only the Firewall Helper
+/// uses (ADR 0005 D2, U13).
+pub const HELPER_CONF_KEYS: &[(&str, &[&str])] = &[
+    ("timers", &["boot_wait_limit"]),
+    ("security", &["landlock_required"]),
+];
+/// `boot_wait_limit` when `helper.conf` does not set it (ADR 0005 D6, U13).
+pub const BOOT_WAIT_DEFAULT: Millis = Millis(30_000);
+/// The least `boot_wait_limit`, in seconds (ADR 0005 D6, U13).
+pub const BOOT_WAIT_MIN_SECONDS: u32 = 10;
+/// The greatest `boot_wait_limit`, in seconds (ADR 0005 D6, U13).
+pub const BOOT_WAIT_MAX_SECONDS: u32 = 300;
 
 /// The exit code of a fatal error (ADR 0004 D9). Code 0 is never used, and
 /// code 1 is left to the Rust runtime.
@@ -102,7 +113,8 @@ pub enum Exit {
     NotLinux = 3,
     /// The uid, `NOTIFY_SOCKET`, or the notify socket's connect.
     Environment = 10,
-    /// The helper inputs, or `Host::new`.
+    /// The helper inputs, or `Host::new`; until step 4 of #29 also
+    /// `agent.conf`, the Network Agent's file (ADR 0005 D7).
     Configuration = 11,
     /// The netlink sockets, or `NftBackend::new` (the startup probe).
     KernelInit = 12,
@@ -131,9 +143,9 @@ impl Exit {
     }
 }
 
-/// Why `agent.conf` or `failsafe.conf` was rejected (ADR 0004 D4). The first
-/// error in file order is returned; `MissingSection` and `MissingKey` only if
-/// no line has an error.
+/// Why `surma.conf`, `agent.conf`, `helper.conf` or `failsafe.conf` was
+/// rejected (ADR 0004 D4; ADR 0005 D2). The first error in file order is
+/// returned; `MissingSection` and `MissingKey` only if no line has an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseError {
     /// The line, counted from 1; 0 for the whole file.
@@ -167,10 +179,12 @@ pub enum ParseErrorKind {
     BadPort,
     BadPrefix,
     TooManyPrefixes,
+    /// Not a decimal number from [`BOOT_WAIT_MIN_SECONDS`] to
+    /// [`BOOT_WAIT_MAX_SECONDS`] (ADR 0005 D6, U13).
+    BadBootWaitLimit,
 }
 
-/// The `[controller]` keys of `agent.conf` the bootstrap interprets
-/// (ADR 0004 D4).
+/// The `[controller]` keys of `surma.conf` (ADR 0004 D4; ADR 0005 D2, U13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerConfig {
     /// In file order.
@@ -179,10 +193,35 @@ pub struct ControllerConfig {
     pub enrollment_port: u16,
 }
 
-/// Everything the helper reads at bootstrap (spec §9; ADR 0004 D4).
+/// The settings of `helper.conf` (spec §9; ADR 0005 D2, D6, U13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HelperConfig {
+    /// How long the helper may hold back the network at boot while no ruleset
+    /// is restored.
+    pub boot_wait_limit: Millis,
+}
+
+impl Default for HelperConfig {
+    /// The settings when `helper.conf` is missing or sets nothing.
+    fn default() -> HelperConfig {
+        HelperConfig {
+            boot_wait_limit: BOOT_WAIT_DEFAULT,
+        }
+    }
+}
+
+/// The settings of `agent.conf` (ADR 0005 D2, U13). There is no `Default`,
+/// because the file is required. No field yet: #31, #37 and #41 add them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentConfig {}
+
+/// Everything the helper reads at bootstrap (spec §9; ADR 0004 D4; ADR 0005
+/// D2, U13).
 #[derive(Clone, Debug)]
 pub struct HelperInputs {
     pub controller: ControllerConfig,
+    /// `None`: no helper.conf; the defaults apply.
+    pub helper: Option<HelperConfig>,
     /// `None`: no `failsafe.conf`.
     pub failsafe: Option<Vec<ruleset::Prefix>>,
     /// Sorted by ID, 1 to [`MAX_KEYS`] of them.
@@ -194,6 +233,9 @@ pub struct HelperInputs {
 /// Builds both configurations from one reading (§9): Host::new, then
 /// ipc::Config { host_id: host_id or all zero, keys, limits,
 /// failsafe_configured: host.has_failsafe() }.
+///
+/// `inputs.helper` is not used here: the loop takes it from step 2b of #29
+/// on (ADR 0005 D6, U13).
 pub fn helper_config(
     inputs: HelperInputs,
     agent_uid: u32,

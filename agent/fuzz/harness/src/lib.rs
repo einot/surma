@@ -1,8 +1,9 @@
 //! Harness for the Surma fuzz targets (ADR 0003): the input layouts; the
 //! oracles, which come from docs/linux-agent-security-spec.md §16-§24 for
 //! the IPC and ruleset targets, from §25, §27 and §42 and ADR 0002 for the
-//! nftables targets, and from ADR 0004 D4 for `agent_inputs` and
-//! `saved_ruleset`, and not from the crates under test; the seed corpora,
+//! nftables targets, from ADR 0004 D4 for `agent_inputs` and
+//! `saved_ruleset`, and from ADR 0005 D2 and D6 for `agent_inputs`, and
+//! not from the crates under test; the seed corpora,
 //! generated from testdata/ruleset/vectors.txt, the worked examples of §24,
 //! the harness's own netlink writer and the texts in `agent_seeds.rs`; and
 //! the loader for the regression inputs in agent/fuzz/regressions/.
