@@ -1,7 +1,8 @@
 //! A startup against the real kernel (ADR 0004 D3 steps 6-8, D5, D6, D7, D15
-//! Tier 2; spec §4, §42, §44 "Agent process tests"): `HelperLoop` and `Client`
-//! driven turn by turn by `combined_step`, over a real `NetlinkKernel`, a real
-//! socketpair and a real `NftBackend`.
+//! Tier 2; ADR 0005 "Behaviour per call" and "Implementation steps"; spec §4,
+//! §42, §44 "Agent process tests"): `HelperLoop` and `Client` driven turn by
+//! turn by `combined_step`, over a real `NetlinkKernel`, a real socketpair and a
+//! real `NftBackend`.
 //!
 //! Every test needs `CAP_NET_ADMIN` in a fresh network namespace whose only
 //! interface is `lo`, and `nft` as the oracle of the table's existence. Run
@@ -29,8 +30,8 @@ use common::{file_of, vector_key};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use surma_agent::{Channel, Clock, channel_pair, session_id};
 use surma_agent_core::{
-    Answer, ChannelIo, Client, Exit, HelperIo, HelperLoop, Notice, Phase, Received, Saved,
-    SavedRuleset, combined_step,
+    Answer, BOOT_WAIT_DEFAULT, ChannelIo, Client, Exit, HelperIo, HelperLoop, Notice, Phase,
+    Received, Saved, SavedRuleset, ServiceStatus, combined_step,
 };
 use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, PublicKey};
 use surma_ipc::{Config, MAX_IPC_MESSAGE, Machine, Operation, StartupReason};
@@ -233,7 +234,13 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn start(clock: &'a Clock, agent_uid: u32, saved: Saved) -> Session<'a> {
         let machine = Machine::new(config());
-        let helper = HelperLoop::new(machine, backend(agent_uid), clock.now());
+        let helper = HelperLoop::new(
+            machine,
+            backend(agent_uid),
+            true,
+            clock.now(),
+            BOOT_WAIT_DEFAULT,
+        );
         let (helper_end, client_end) = channel_pair().unwrap();
         let client = Client::new(session_id().unwrap(), saved, clock.now()).unwrap();
         Session {
@@ -290,6 +297,38 @@ impl<'a> Session<'a> {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+
+    /// The text of the latest status notice.
+    fn latest_status(&self) -> Option<ServiceStatus> {
+        self.hio.notices.iter().rev().find_map(|n| match n {
+            Notice::Status(status) => Some(*status),
+            _ => None,
+        })
+    }
+
+    /// Goes on stepping until the latest status notice is `AgentConnected`, at
+    /// most 5 seconds. A changed text is sent at most once per second.
+    fn run_to_agent_connected(&mut self) {
+        let start = Instant::now();
+        while self.latest_status() != Some(ServiceStatus::AgentConnected) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "after 5 s the latest status is {:?}",
+                self.latest_status()
+            );
+            assert_eq!(self.step(), Ok(()), "step {}", self.steps + 1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Goes on stepping for `duration`, every step Ok.
+    fn step_for(&mut self, duration: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < duration {
+            assert_eq!(self.step(), Ok(()), "step {}", self.steps + 1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 fn answer(phase: Phase, operation: Operation) -> Answer {
@@ -329,6 +368,7 @@ fn restore_at_boot() {
     assert!(table_exists());
     let want = [answer(Phase::Restore, Operation::SyncCommit)];
     assert_eq!(session.answers, want);
+    session.run_to_agent_connected();
 }
 
 #[test]
@@ -354,6 +394,7 @@ fn restart_with_the_table_present() {
     assert!(second.helper.backend().ready());
     let want = [answer(Phase::Reload, Operation::SyncCommit)];
     assert_eq!(second.answers, want);
+    second.run_to_agent_connected();
 }
 
 #[test]
@@ -374,4 +415,14 @@ fn nothing_saved() {
     let phase = Phase::StartupComplete(StartupReason::NoRuleset);
     let want = [answer(phase, Operation::StartupComplete)];
     assert_eq!(session.answers, want);
+
+    // A changed text goes out at the earliest STATUS_INTERVAL (1 s) after the
+    // last attempt, so the text after STARTUP_COMPLETE is seen only later.
+    session.step_for(Duration::from_millis(1_500));
+    assert_eq!(session.latest_status(), Some(ServiceStatus::Unprotected));
+    for notice in &session.hio.notices {
+        if let Notice::Status(status) = notice {
+            assert_eq!(*status, ServiceStatus::Unprotected);
+        }
+    }
 }

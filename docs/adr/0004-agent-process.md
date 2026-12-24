@@ -13,13 +13,34 @@
   two fuzz targets in ADR 0003, D4. No decision changes.
 - **Partly superseded on 2026-12-23 by ADR 0005** (two services). The text
   below is unchanged, except for a note in D14, and describes the code on
-  `main` until issue #29 is implemented. ADR 0005, "What this ADR supersedes", has the exact list. In
-  short: D2, D3 and D14 (one program, the start order, the fork split), D6
-  (the combined loop), the exits of D5, D7 and D9 for a lost connection,
-  the notices of D8 (only the helper sends them), some log lines of D10,
-  and in D4 the file `agent.conf`, which is now three files (ADR 0005, D2 and
-  U13; in the code on `main` too), and the place and owner of `host-id`. The
-  line grammar and file checks of D4, the order of work in D5, D11-D13, D15 and U3-U7 stay.
+  `main` until issue #29 is implemented. ADR 0005, "What this ADR
+  supersedes", has the exact list. In short: D2, D3 and D14 (one program, the
+  start order, the fork split), D6 (the combined loop), the exits of D5, D7
+  and D9 for a lost connection, the notices of D8 (only the helper sends
+  them), some log lines of D10, and in D4 the file `agent.conf`, which is now
+  three files (ADR 0005, D2 and U13; in the code on `main` too), and the
+  place and owner of `host-id`. The line grammar and file checks of D4, the
+  order of work in D5, D11-D13, D15 and U3-U7 stay.
+  Since step 2b of ADR 0005 ("Implementation steps"), the code on `main` also
+  differs from the text below. The main points are these; ADR 0005, D5, D6
+  and "Behaviour per call", has the rest:
+  - D3 step 8 and D5: the heartbeat timer starts at `accepted`, which the
+    first `combined_step` calls, and not when the loop is created;
+  - D5: readiness is also reported at the boot wait limit, and a
+    `WATCHDOG=1` that failed with `EAGAIN` is tried again after 100 ms.
+    `wake_at` has more terms;
+  - D5 to D7: the loops report the end of a connection, and only
+    `combined_step` turns it into the exits 20 to 23. When it ends on the
+    helper's side, the helper loop first does the rest of its step. If
+    `READY=1` finally fails there, the exit is 31 instead of 20, 21 or 22;
+  - D7: a response with `BAD_VERSION` is not recorded as an answer, and with
+    an `active_generation` other than 0 the client goes to Steady;
+  - D8: the notices `STATUS=` and `EXTEND_TIMEOUT_USEC=` are new. They and
+    `WATCHDOG=1` can still be sent after the heartbeat has been judged
+    expired, in the rest of that step;
+  - D10: the levels of failed notices other than `READY=1`; the names
+    `EXTEND_TIMEOUT` and `STATUS` in `notify_failed`; and a new line,
+    `<3>boot_wait_limit_reached protected=<0|1>`.
 - Date: 2026-12-22
 - Issues: einot/surma#28, #17, #26
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),

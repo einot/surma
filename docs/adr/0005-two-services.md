@@ -13,6 +13,8 @@
   implementation: the interfaces a coder would have had to guess, and the
   steps. Amended for U13: three configuration files instead of one (D2, D6,
   D7, the interfaces, the test plan, and step 2 in two parts).
+- Amended 2026-12-24 for step 2b: "Behaviour per call" is more exact (A23),
+  and U13 records the user's answer on the failsafe.
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -1358,7 +1360,7 @@ tests need them; #55 puts them into the package. A Tier 1 test in
 | A saved ruleset is one the Helper has accepted | one whose outcome is unknown, or that was refused, is kept and tried once per connection at a start | an attempt more. If it does not succeed and the table is absent, an older policy comes into force (D9). Before, that happened after every reboot between commit and saving | none; my design, stricter in effect |
 | The controller sends its ruleset whenever the host reports an older one | after three sends in a row without an outcome it stops and alerts an operator (`docs/controller-recovery-design.md`) | a host whose connection fails three times just after a send keeps its older ruleset, or none, until an operator acts or a newer ruleset is compiled | U12 |
 | Boot waits at most 30 s for Surma | up to 45 s if the Helper hangs before it is ready; up to 30 s more on a start that creates the host ID; and the limit can be configured (D6) | with the default, the network comes up later, never earlier. An administrator who configures less than 30 s accepts that it may come up earlier without rules; one who configures more accepts a longer wait | U10 |
-| An error in `agent.conf` ends the start (ADR 0004, D4: exit 11) | from step 4 on, the Network Agent keeps running without the file and restores the rules (D7) | no updates and no renewal of the certificate until the file is corrected and the service restarted, and a configured failsafe is off. Only the Network Agent's log and a disconnected host at the controller show it | U13; that the failsafe is off is my choice (A22) |
+| An error in `agent.conf` ends the start (ADR 0004, D4: exit 11) | from step 4 on, the Network Agent keeps running without the file and restores the rules (D7) | no updates and no renewal of the certificate until the file is corrected and the service restarted, and a configured failsafe is off. Only the Network Agent's log and a disconnected host at the controller show it | U13; that the failsafe is off is my choice (A22), which the user accepted on 2026-12-24 |
 
 ## Threats
 
@@ -1686,48 +1688,125 @@ pub fn host_id_text(id: &[u8; 16]) -> [u8; 37];            // with the LF
 
 Behaviour per call:
 
-- While not connected, `message` calls neither `io.recv` nor `io.send`. It
-  still handles readiness, `ExtendStart`, the status text and the watchdog.
-- `message` judges in this order: one received message, the heartbeat,
-  the boot wait limit (readiness), `ExtendStart`, the watchdog, the status
-  text. `ReadyFailed` for a full notify socket stays as in ADR 0004, D5.
+*`HelperLoop::message`.* R is the readiness step of ADR 0004, D5.
+
+- It does, in this order:
+  1. R;
+  2. if connected: one receive, the handling of the message, the response,
+     the restart of the heartbeat timer, and R;
+  3. the heartbeat, if connected;
+  4. the boot wait limit, then R;
+  5. `ExtendStart`;
+  6. the watchdog;
+  7. the status text.
+- While not connected, it calls neither `io.recv` nor `io.send`. The other
+  steps are the same.
+- When the connection ends (receive, send or heartbeat), it calls
+  `Machine::disconnect()` at once, allows the next accept after
+  `ACCEPT_INTERVAL`, does the remaining steps as not connected, and returns
+  `Ok(Some(reason))` last. An `Err` of a later step wins. If there were more
+  reasons than one, the first is returned.
+- If the backend is fatal after a message was handled, it returns
+  `Err(BackendFatal)` at once, with no response and no notice.
+- If the response cannot be sent, the heartbeat timer does not restart. The R
+  after the boot wait limit runs in every call, so readiness gained by that
+  message is reported in the same call.
+- A received length beyond the buffer is `RecvFailed(90)`, and an impossible
+  response length `SendFailed(90)` (90 is `EMSGSIZE`).
+- `ReadyFailed` for a full notify socket stays as in ADR 0004, D5.
+
+*Readiness and the boot wait limit.*
+
 - The three cases of D6 are judged where ADR 0004, D5 judges readiness. The
-  boot wait limit is judged only in `message`, after the received message and
-  the heartbeat. `take_limit_reached` is recorded before `Ready` is sent, so
-  the line is logged even if `Ready` fails or there is no notify socket.
-- `ExtendStart` is due from the first call on, if `boot_wait_limit` is above
-  `BOOT_WAIT_DEFAULT` and neither it nor `Ready` has been sent. Its value is
-  `started` + `boot_wait_limit` + `START_MARGIN` - `now`; if that is not
-  positive, nothing is sent. After a failure, whatever the errno, it is due
-  again after `EXTEND_RETRY_INTERVAL`. It never returns `Err`.
-- After a `Watchdog` that failed with `EAGAIN` (11), the next is due after
-  `WATCHDOG_RETRY_INTERVAL`; after success or any other error, after
-  `WATCHDOG_INTERVAL`. After a `Status`, sent or failed, the next is due
-  after `STATUS_INTERVAL`, and only if the text last sent is not the present
-  one. Neither ever returns `Err`.
-- `AgentLoop::turn` calls `Client::turn` if connected, and nothing
-  otherwise. `wake_at` is the earliest of `now` + `BEAT_INTERVAL`,
-  `Client::wake_at` if connected, and the next connect if not.
-- `AgentLoop::take_answer` gives the present `Client`'s answers while
-  connected, and after the end of a connection those its `Client` still held,
-  oldest first. `connected` discards any that are left. An answer never
-  delays or prevents a reconnect.
-- A response that gives `Lost::Version` records no answer: it is judged
-  before the checks, and only a response that passed them is recorded (ADR
-  0004, D7). `helper_version_mismatch` reports it.
+  limit is judged only in `message`, and only while `Ready` has not been
+  sent, the backend is not ready and the limit has not been recorded. It has
+  passed when `now` >= `started` + `boot_wait_limit`.
+- What `take_limit_reached` gives is recorded before `Ready` is tried, so the
+  line is logged even if `Ready` fails or there is no notify socket. From
+  then on R treats the backend as ready.
+
+*Notices.* One for which `notify` returned `Ok` counts as sent.
+
+- `ExtendStart` is attempted only in `message`. It is due from the first call
+  on, if `boot_wait_limit` is above `BOOT_WAIT_DEFAULT`, neither it nor
+  `Ready` has been sent, and its value, `started` + `boot_wait_limit` +
+  `START_MARGIN` - `now`, is positive. After a failure, whatever the errno,
+  it is tried again after `EXTEND_RETRY_INTERVAL`, with the value of that
+  moment. It never causes an `Err`.
+- The first `Watchdog` is due at `started`. After one that failed with
+  `EAGAIN` (11), the next is due after `WATCHDOG_RETRY_INTERVAL`; after
+  success or any other error, after `WATCHDOG_INTERVAL`.
+- The status text is computed once per `message`, from `Backend::status()`.
+  It is sent if it differs from the text last sent successfully and
+  `STATUS_INTERVAL` has passed since the last attempt, sent or failed. The
+  first is due at once. Neither `Watchdog` nor `Status` ever causes an `Err`.
+- The loop does not check for a fatal backend after its own calls of
+  `Backend::status()`.
+
+*Accepting.*
+
+- `may_accept` is true while not connected and once the time of the next
+  accept has come, which is `started` at first. `accepted` starts the
+  heartbeat timer at its `now`. None of `accepted`, `refused` and
+  `accept_failed` touches the `Machine`.
 - `HelperLoop` passes `Peer::OtherVersion` to `helper_status` from the end of
-  a connection on which it answered `BAD_VERSION` and accepted no `HELLO`,
-  until the next `accepted`.
-- When `message` returns `Some`, the next accept is allowed after
-  `ACCEPT_INTERVAL`.
-- `wake_at` is the earliest of: the heartbeat deadline (only if connected);
-  the next watchdog; the next status text, if one is due; the backend's
-  deadline; while READY is pending, the boot wait limit or the retry times of
-  ADR 0004, and the next `ExtendStart`, if one is due; and, while not
-  connected, the time of the next accept if that is later than `now`.
-- `Client`: with `active_generation` not 0, the phase after `Status` is
-  `Steady`. A first byte other than `PROTOCOL_VERSION`, or the status
-  `BAD_VERSION`, is `Lost::Version`, judged before every other check.
+  a connection on which it answered `BAD_VERSION` and no session was ever
+  established, until the next `accepted`. `refused` and `accept_failed` do
+  not end it.
+
+*`HelperLoop::wake_at`* is the earliest of:
+
+- the heartbeat deadline, only if connected;
+- the next watchdog;
+- the next permitted attempt of the status text, only if the text computed
+  last differs from the one last sent, or if none has been computed since
+  `new` or `accepted`;
+- the backend's deadline;
+- `started` + `boot_wait_limit`, only while the limit would be judged (above);
+- while a retry of `Ready` is pending, its limit of 5 s (ADR 0004, D5), and
+  its time only if `Ready` may be sent: the backend is ready, or the boot
+  wait limit has been recorded. Otherwise R would not act on that time;
+- the next attempt of `ExtendStart`, only if one is due at `now`;
+- while not connected, the next accept, only if later than `now`.
+
+After a `message` at `now` that returned `Ok`, `wake_at(now)` is thus later
+than `now`, unless the backend's own deadline has come. A time on which no
+step acts would make every `poll` return at once, and the loop would spin.
+
+*`Client`.*
+
+- A response is `Lost::Version` if it has a first byte and that is not
+  `PROTOCOL_VERSION`, or if it has a byte 30, the status, and that is
+  `BAD_VERSION`. This is judged before every other check, those of the
+  transport and of an outstanding request included. It records no answer,
+  because only a response that passed the checks is recorded (ADR 0004, D7).
+  `helper_version_mismatch` reports it.
+- A response that is missing for `HEARTBEAT_TIMEOUT` is `NoAnswer`. End of
+  file is `Closed`. Receive and send errors carry their errno; a received
+  length beyond the buffer is `RecvFailed(90)`. Everything else that was
+  `ClientResponse` in ADR 0004 is `BadResponse`.
+- `held` is set by every `GET_STATUS` response that passed the checks. A
+  later commit does not change it.
+- With `active_generation` not 0, the phase after `Status` is `Steady`,
+  whatever the table's state and the saved ruleset are. From then on only
+  `PING` is sent.
+
+*`AgentLoop`.*
+
+- `turn` calls `Client::turn` if connected, and nothing otherwise. When the
+  connection ends, it keeps the answers not yet taken (at most two), drops
+  the `Client`, and allows the next connect at `io.now()` +
+  `Lost::retry_after()`.
+- `take_answer` gives the present `Client`'s answers while connected, and
+  after the end of a connection those that were kept, oldest first.
+  `connected` discards any that are left. An answer never delays or prevents
+  a reconnect.
+- `wake_at` is the earlier of `now` + `BEAT_INTERVAL` and either
+  `Client::wake_at`, if connected, or the next connect. It may lie in the
+  past.
+
+*Removed later.*
+
 - `combined_step` and `poll_timeout`'s client argument are removed. This holds
   from step 4 of "Implementation steps" on; until then both stay.
 
@@ -2034,17 +2113,17 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
       starts without that line; with an unknown key in it, it logs
       `input_error` with that file, the kind and the line, does not log
       `config_defaults`, and exits with 11 (from step 3 on).
-    - Network Agent (from step 4 on): it passes its checks and completes `HELLO` with the test's
-      listening socket, which root made. With `NOTIFY_SOCKET` set as above, the
-      notify socket stays empty for longer than `BEAT_INTERVAL` and past a
-      second `HELLO`. First, a control process with the same user and
-      privileges sends one datagram to it, which must arrive. With a
-      capability left, or without `no_new_privs`, it exits with 10. With
-      `agent.conf` missing, and again with an unknown key in it, it logs
-      `input_error` for that file and then `no_controller_contact`, does not
-      exit, and offers the saved ruleset; without `surma.conf` it exits with
-      11. From #41 on, the test also checks that it opens no connection to the
-      controller's address in this state.
+    - Network Agent (from step 4 on): it passes its checks and completes
+      `HELLO` with the test's listening socket, which root made. With
+      `NOTIFY_SOCKET` set as above, the notify socket stays empty for longer
+      than `BEAT_INTERVAL` and past a second `HELLO`. First, a control process
+      with the same user and privileges sends one datagram to it, which must
+      arrive. With a capability left, or without `no_new_privs`, it exits with
+      10. With `agent.conf` missing, and again with an unknown key in it, it
+      logs `input_error` for that file and then `no_controller_contact`, does
+      not exit, and offers the saved ruleset; without `surma.conf` it exits
+      with 11. From #41 on, the test also checks that it opens no connection
+      to the controller's address in this state.
     - Both together (from step 4 on, in `surma-agent/tests`): the Helper and
       the Network Agent, each with its own user and privileges, over one
       listening socket that root made. A signed ruleset in
@@ -2211,8 +2290,18 @@ is read-only as a whole.
      parsers and labels.
    - **2b, loops.** The new logic of D5 and D6 in `surma-agent-core`. The
      single process runs on it, and `boot_wait_limit` takes effect.
-     `combined_step` stays for now: it calls `accepted` before the first turn
-     and turns `Disconnect` and `Lost` into the exits 20 to 23 of ADR 0004.
+     `combined_step` stays for now, with its signature. If the helper loop is
+     not connected, it first calls `accepted`; then it makes its calls in the
+     order of ADR 0004, D6. The first end of a connection or error ends the
+     step, and it turns `Disconnect` and `Lost` into the exits of ADR 0004:
+
+     | Exit | From `Disconnect` | From `Lost` |
+     |---|---|---|
+     | `ChannelClosed` (20) | `Closed` | `Closed` |
+     | `ChannelFailed` (21) | `RecvFailed`, `SendFailed` | `RecvFailed`, `SendFailed` |
+     | `HelperHeartbeat` (22) | `Silent` | |
+     | `ClientResponse` (23) | | `NoAnswer`, `BadResponse`, `Version` |
+
      `AgentLoop`, with `take_answer`, comes in this step too, with its Tier 1
      tests, although the single process does not use it: the tests of
      `surma-helper` in step 3 need it as their client. What no earlier step
@@ -2289,8 +2378,8 @@ The first is needed whatever is decided about the second.
     the answers: the Network Agent takes them from `AgentLoop`, which keeps
     them past the end of a connection, and a response with `BAD_VERSION` is
     no longer recorded. The rest stays.
-  - D8: the notices gain `STATUS=` and `EXTEND_TIMEOUT_USEC=`. Only the Helper sends notices and reads
-    `NOTIFY_SOCKET`.
+  - D8: the notices gain `STATUS=` and `EXTEND_TIMEOUT_USEC=`. Only the Helper
+    sends notices and reads `NOTIFY_SOCKET`.
   - D9: codes 20-23 are retired, 14 and 24 are new. Code 0 is used by
     `surma-host-id`.
   - D10: `side=` in `channel_failed` names the service; the exit lines for a
@@ -2435,7 +2524,10 @@ After that, on the same day:
     entered follows from ignoring the file, and is my choice (A22). Before
     answering, the user was told only that `failsafe_timeout` is off when the
     file is missing. That the same holds for any mistake in it, the user was
-    told after the answer, on 2026-12-23, and has not answered on it.
+    told after the answer, on 2026-12-23. Asked on 2026-12-24 whether it is
+    acceptable that any mistake in `agent.conf` also turns off a configured
+    `failsafe_timeout`, the user accepted it: "yes to both". (The other
+    question is not a matter of this ADR.)
   - *The limits of the answers:* they do not mention the sections, which keys
     are required, the defaults other than those named above, owners and modes,
     what counts as missing, or the log lines. Those are mine (A22).
@@ -2540,12 +2632,19 @@ the spec or an earlier ADR.
     key; the types and functions;
   - that the Network Agent does not use correct lines of a faulty
     `agent.conf`, does not read it again, and does not enter the failsafe
-    without it, also when `failsafe_timeout` is set in it (U13 says what the
-    user was told about this, and when);
+    without it, also when `failsafe_timeout` is set in it. The user accepted
+    the last of these three on 2026-12-24 (U13); that answer does not cover
+    the other two;
   - exit 11 for an unusable `agent.conf` in the single process, and that
     `endpoint` is required there although nothing uses it yet. The file that
     is valid now then stays valid, as far as its keys go, when #37 and #41
     use it.
+- **A23.** Of "Behaviour per call" and the mapping in step 2b, everything that
+  D5 and D6 do not say. Among it: errno 90 for an impossible length; that the
+  steps after the end of a connection are still done in the same call, and
+  that an `Err` of theirs wins; that the status text is computed once per
+  `message`; when each time counts in `wake_at`; and that `held` does not
+  follow a commit.
 
 ## Consequences
 

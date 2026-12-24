@@ -58,6 +58,16 @@ scopes, or they overlap, or any concurrent agent has Bash or otherwise
 unfenced writes, say you cannot attribute anything, as an `unverified`
 finding.
 
+When several `coder`, `junior-coder` or `test-author` dispatches ran at the
+same time, the guards do not keep them apart. Each worker's write scope is
+then the exact list of files in its brief, and the session also gives you
+a record of the files this worker edited, taken from its worktree or its
+logged Edit and Write calls. The worker's own report is not that record. An
+edit in the record outside this worker's list is a `scope-violation`, even
+if the file is on another worker's list. If a list or the record is
+missing, or a file is on two lists, say you cannot attribute the changes,
+as an `unverified` finding.
+
 If the git evidence is missing, say so as an `unverified` finding and
 answer only what you can. Do not fall back on ambient context — a git
 snapshot from elsewhere in the conversation may predate the dispatch, and

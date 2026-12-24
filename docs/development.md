@@ -21,11 +21,14 @@ toolchains and dependencies, below).
 This guide describes the code on `main` as it is today: one agent program,
 `surma-agent` (ADR 0004). **Planned, not yet true:** issue #29 splits it into
 two services (ADR 0005). The six pull requests that implement it update this
-guide. Two are done (steps 1 and 2a of ADR 0005, Implementation steps): the
-library `surma-agent-io` holds the Linux code that the programs will share,
-and the program reads `surma.conf`, `helper.conf` and `agent.conf`
-(ARCHITECTURE.md §25.1). `boot_wait_limit` in `helper.conf` is checked but
-has no effect yet. Still to come:
+guide. Three are done (steps 1, 2a and 2b of ADR 0005, Implementation
+steps): the library `surma-agent-io` holds the Linux code that the programs
+will share; the program reads `surma.conf`, `helper.conf` and `agent.conf`
+(ARCHITECTURE.md §25.1); and it uses the helper loop and the client that the
+two services will use. It reports readiness at `boot_wait_limit` at the
+latest and sends systemd a status text, but still exits when the channel
+between its two parts fails.
+Still to come:
 
 - the workspace gains the crates `surma-helper` and `surma-host-id`, and the
   Tier 2 commands cover the new crates too;

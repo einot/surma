@@ -4772,8 +4772,7 @@ What a mistake does (spec §9):
                   agent does not start and restores nothing.
 
 The code on main, still one program, exits on any of these
-mistakes, and does not use boot_wait_limit yet (ADR 0005,
-Implementation steps).
+mistakes (ADR 0005, Implementation steps).
 
 After a change, restart the services that read the file: a mistake
 then shows at once. Otherwise it shows at the next boot, where a

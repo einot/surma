@@ -327,8 +327,7 @@ their write scopes are disjoint: no path that two of them may write,
 judged by the guards in `.claude/settings.json`, not by the briefs.
 `coder` (in its own worktree), `test-author` and `architect` are disjoint
 and may run together, and read-only agents with no Bash beside anything.
-Run in series two dispatches to one write-capable agent, `coder` and
-`junior-coder` (one shared write scope), an agent beside
+Run in series two dispatches to `architect`, an agent beside
 the session's own edits to its paths, and any agent whose writes no guard
 fences: an agent given Bash can write anywhere, so its scope overlaps
 every other. Snapshot the main checkout before the batch and after every
@@ -336,6 +335,16 @@ dispatch in it has finished, then pair each dispatch on its own, giving
 `supervisor` its slice of the evidence (for `coder`, its worktree's own
 evidence), every change under no concurrent agent's scope, and the write
 scope of each concurrent dispatch.
+
+One exception to judging by the guards (the user's decision of
+2026-12-24): several `coder`, `junior-coder` or `test-author` dispatches
+may run at the same time when each brief lists the exact files it may
+write and no file is on two lists. Before using the results, the session
+checks each worker's changes against its list, using the worker's worktree
+or its logged Edit and Write calls, never its report, and gives
+`supervisor` that record and the lists. An edit outside the list is
+reported to the user and stops the work. Each dispatch still gets its own
+`supervisor` review, and the merge bar runs on the combined result.
 
 **Resumed workers.** Before resuming a worker for another round, snapshot
 its state (commit it, or save `git diff`), and give `supervisor` the diff

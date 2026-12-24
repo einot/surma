@@ -27,7 +27,7 @@ The implementation language is Rust.
 
 ### Implementation status
 
-This specification describes the target. Until issue #29 is implemented, the code on `main` is the single process of ADR 0004: it runs both parts in one process, with one user, a socketpair and no separation, and exits when its channel fails. It reads `surma.conf`, `helper.conf` and `agent.conf` (§9) and `/var/lib/surma/host-id`. It exits also when `agent.conf` is missing or faulty, and it checks `boot_wait_limit` but does not use it yet. It SHALL NOT be shipped (§57). ADR 0005 lists what changes.
+This specification describes the target. Until issue #29 is implemented, the code on `main` is the single process of ADR 0004: it runs both parts in one process, with one user, a socketpair and no separation, and exits when its channel fails. It reads `surma.conf`, `helper.conf` and `agent.conf` (§9) and `/var/lib/surma/host-id`. It exits also when `agent.conf` is missing or faulty. Readiness with the boot wait limit, the helper's status text and its watchdog messages already work as §4 describes. It SHALL NOT be shipped (§57). ADR 0005 lists what changes.
 
 ### Terms
 
@@ -558,7 +558,7 @@ A missing or faulty file has these effects:
 * **`helper.conf`:** if it is missing, the helper uses the defaults and logs that. *Missing* means only that the name does not exist. With any other fault, a dangling symlink or an unreadable file included, the helper SHALL NOT start, and SHALL NOT use the defaults. The Network Agent is not affected.
 * **`agent.conf`:** the helper is not affected. The Network Agent SHALL start all the same and restore the saved ruleset, because nothing else offers it to the helper at a boot (§42). A mistake in one of its settings must not leave the host without rules. It SHALL use nothing from the file, treat `landlock_required` as `true` (§31), log the error, and SHALL NOT contact the controller or enter the failsafe until the file is corrected and the service restarted. A missing `agent.conf` is treated in the same way. The controller sees the host as disconnected.
 
-For a mistake in `agent.conf`, the user decided that the Network Agent ignores the file, uses the strict Landlock setting, restores the saved rules, logs the error, and does not contact the controller until the file is corrected and the service restarted. That it then does not enter the failsafe either follows from ignoring the file, which holds `failsafe_timeout`, and is the architect's choice. Before deciding, the user was told that the failsafe is off when the file is missing, and only afterwards, on 2026-12-23, that the same holds for any mistake in it; the user has not answered on that. That a missing file is treated like a faulty one is the architect's reading of the user's answers (ADR 0005, U13, A22). ADR 0005, D7 has the details and the log lines.
+For a mistake in `agent.conf`, the user decided that the Network Agent ignores the file, uses the strict Landlock setting, restores the saved rules, logs the error, and does not contact the controller until the file is corrected and the service restarted. That it then does not enter the failsafe either follows from ignoring the file, which holds `failsafe_timeout`, and is the architect's choice. Before deciding, the user was told that the failsafe is off when the file is missing, and only afterwards, on 2026-12-23, that the same holds for any mistake in it. Asked on 2026-12-24 whether it is acceptable that any mistake in `agent.conf` also turns off a configured `failsafe_timeout`, the user accepted it. That a missing file is treated like a faulty one is the architect's reading of the user's answers (ADR 0005, U13, A22). ADR 0005, D7 has the details and the log lines.
 
 ### Helper inputs
 
@@ -3059,7 +3059,7 @@ every packet above a LOG_DROP rule's log rate is dropped (Tier 3)
 
 ### Agent process tests (ADR 0004, ADR 0005)
 
-These entries describe the two services. Where an entry differs from the single process of ADR 0004 (exits on a failed channel or an unusable `agent.conf`, the location of `host-id`), the tests on `main` still check the single process until issue #29 is implemented.
+These entries describe the two services. Where an entry differs from the single process of ADR 0004 (exits on a failed channel or an unusable `agent.conf`, the location of `host-id`), the tests of the program on `main` still check the single process until issue #29 is implemented. The tests of the helper's loop and of the Network Agent's client already check that a lost connection does not end them.
 
 ```
 surma.conf, agent.conf, helper.conf, failsafe.conf, key files and host-id →
