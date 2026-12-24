@@ -64,7 +64,9 @@ pub fn config_defaults(file: crate::InputFile) {
 
 /// Why `host-id` or `ruleset.bin` is unusable, at the level `priority`: the
 /// event, the file's label, the kind and the errno (ADR 0004 D4 Reasons,
-/// D10, A45). The start goes on.
+/// D10, A45). The program goes on: the Helper calls this at its start, for
+/// `host-id`, and the Network Agent before a connect, for the saved ruleset
+/// (ADR 0005 D7).
 #[cfg(target_os = "linux")]
 pub fn unusable(priority: u8, event: &str, error: &crate::InputError) {
     let file = error.file.label();

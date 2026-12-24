@@ -14,10 +14,7 @@ use rustix::net::sockopt::{socket_acceptconn, socket_domain, socket_peercred, so
 use rustix::net::{
     AddressFamily, SocketAddrAny, SocketAddrUnix, SocketFlags, SocketType, accept_with,
 };
-use surma_agent_io::{Channel, errno, log};
-
-/// The name systemd binds the socket to (ADR 0005 D4; spec §16).
-pub const SOCKET_PATH: &str = "/run/surma/helper.sock";
+use surma_agent_io::{Channel, SOCKET_PATH, errno, log};
 
 /// Group- or world-writable: refused for the socket's directory (ADR 0005 D4).
 const WRITABLE_BY_OTHERS: u32 = 0o022;

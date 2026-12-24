@@ -1,7 +1,7 @@
-//! The combined loop's decisions about time and logging, kept here so tests
-//! reach them: the poll timeout, the level and text of an answer's line, and
-//! the level of a failed notice (ADR 0004 D6, D7 Answers, D8, D10, A46;
-//! ADR 0005 D6).
+//! Decisions of the two services' loops about time and logging, kept here so
+//! tests reach them: the poll timeout of both, the level and text of an
+//! answer's line in the Network Agent, and the level of a failed notice in the
+//! Helper (ADR 0004 D6, D7 Answers, D8, D10, A46; ADR 0005 D6, D7).
 
 use core::fmt;
 
@@ -38,7 +38,8 @@ pub fn poll_timeout(helper_wake: Millis, client_wake: Option<Millis>, now: Milli
 /// D10's answer table: the sd-daemon priority, 3, 4 or 6.
 ///
 /// The first match wins (ADR 0004 D7 Answers, D10, A46). Any answer not in
-/// the table ends the process with `ClientResponse`, so it is an error.
+/// the table ends the connection with `Lost::BadResponse`, not the process,
+/// so it is an error (ADR 0005 D5).
 pub const fn answer_priority(answer: &Answer) -> u8 {
     use ipc::StartupReason::{NoRuleset, RulesetInvalid};
     let commit = matches!(answer.operation, ipc::Operation::SyncCommit);

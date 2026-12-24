@@ -39,9 +39,9 @@ impl Paths {
 }
 
 /// The owners the checks require: in production 0 for `/etc/surma` and the
-/// service uid for `/var/lib/surma` (ADR 0004 D4). `state_uid` is `getuid()`
-/// in the single process. The Helper passes the Network Agent's UID and does
-/// not use it (ADR 0005 D2).
+/// Network Agent's UID for `/var/lib/surma` (ADR 0004 D4; ADR 0005 D2).
+/// `state_uid` is the Network Agent's own UID. The Helper passes the Network
+/// Agent's UID and does not use it (ADR 0005 D2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owners {
     pub config_uid: u32,
@@ -65,8 +65,7 @@ pub enum InputFile {
     StateDir,
     /// `/etc/surma/identity` (ADR 0005 D2, D8).
     IdentityDir,
-    /// `/etc/surma/identity/host-id` (ADR 0005 D2, D8); in the single process
-    /// `/var/lib/surma/host-id` (ADR 0004 D4 Reasons, A45).
+    /// `/etc/surma/identity/host-id` (ADR 0005 D2, D8).
     HostId,
     /// `/var/lib/surma/ruleset.bin` (ADR 0004 D4 Reasons, A45).
     SavedRuleset,

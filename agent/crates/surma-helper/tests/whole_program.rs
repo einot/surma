@@ -47,7 +47,7 @@ const RUN_DIR: &str = "/run/surma";
 const SOCKET: &str = "/run/surma/helper.sock";
 
 /// As in the tests of `read_helper_inputs` in
-/// `agent/crates/surma-agent/tests/files.rs`.
+/// `agent/crates/surma-helper/tests/inputs.rs`.
 const SURMA_CONF: &str = "[controller]\naddresses = 10.46.10.5, 2001:db8:46:10::5\n\
                           stream_port = 9443\nenrollment_port = 9444\n";
 const HOST_ID_TEXT: &str = "00112233-4455-6677-8899-aabbccddeeff\n";

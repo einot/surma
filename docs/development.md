@@ -19,25 +19,26 @@ None of the last three is pinned (ADR 0003, assumptions 38 and 39; Pinned
 toolchains and dependencies, below).
 
 This guide describes the code on `main` as it is today. Issue #29 splits the
-agent into two services (ADR 0005), in six pull requests that update this
-guide. Four are done (steps 1, 2a, 2b and 3 of ADR 0005, Implementation
-steps). There are now two programs, and neither may be shipped yet:
+agent into two services (ADR 0005), in several pull requests that update this
+guide. The two services exist as programs (steps 1 to 4a of ADR 0005,
+Implementation steps), and neither may be shipped yet:
 
-- `surma-agent` is still the single process of ADR 0004, with both parts of
-  the agent in it. It reads `surma.conf`, `helper.conf` and `agent.conf`
-  (ARCHITECTURE.md §25.1), reports readiness at `boot_wait_limit` at the
-  latest and sends systemd a status text, but still exits when the channel
-  between its two parts fails.
-- `surma-helper` is the Firewall Helper as a program of its own. It takes its
-  listening socket as standard input and starts only with the user and the
-  privileges of its unit. No unit starts it yet, and `surma-agent` does not
-  connect to it: only the tests do.
+- `surma-helper` is the Firewall Helper. It takes its listening socket as
+  standard input, starts only with the user and the privileges of its unit,
+  reports readiness at `boot_wait_limit` at the latest and sends systemd a
+  status text.
+- `surma-agent` is the Network Agent. It starts only as a user of its own
+  without any capability, connects to `/run/surma/helper.sock`, offers the
+  saved ruleset `/var/lib/surma/ruleset.bin`, and connects again when the
+  connection ends. It does not contact a controller, and nothing writes that
+  file yet. It tells systemd nothing.
 
-Both use the libraries `surma-agent-core` and `surma-agent-io`.
-Still to come:
+Both read their files in `/etc/surma` (ARCHITECTURE.md §25.1) and use the
+libraries `surma-agent-core` and `surma-agent-io`. No unit starts them yet:
+only the tests do. Still to come:
 
-- `surma-agent` becomes the Network Agent, and the workspace gains the crate
-  `surma-host-id`;
+- step 4b removes code that no program uses any more;
+- the workspace gains the crate `surma-host-id`;
 - each shipped program is built by itself (`cargo build -p <crate>`), so that
   a feature one of them needs is not switched on in another.
 
@@ -603,9 +604,7 @@ of test:
 - **Ordinary tests.** A plain `cargo test` runs them. Some need Linux, but no
   privilege.
 - **Tier 2 tests, marked ignored.** They need a capability or a network
-  namespace. A plain `cargo test` skips them. In `surma-agent`, some that need
-  only Linux are still marked too; new and moved tests are not (ADR 0005,
-  Test plan).
+  namespace. A plain `cargo test` skips them.
 - **Whole-program tests,** also marked ignored, with names that begin with
   `whole_program_`. They need root and have a command of their own.
 
@@ -733,7 +732,7 @@ Last, the whole-program tests, as root:
 (
   set -eu
   export CARGO_TERM_COLOR=never
-  expected=7
+  expected=13
   out="$(cargo test --locked --offline --no-run --workspace 2>&1)" || {
     printf '%s\n' "$out"
     exit 1
@@ -760,8 +759,10 @@ Last, the whole-program tests, as root:
 )
 ```
 
-These tests start the built `surma-helper` with `setpriv`, as UID 64998 with
-only `CAP_NET_ADMIN`, and a client as UID 64999 without any capability.
+These tests start the built programs with `setpriv`: `surma-helper` as UID
+64998 with only `CAP_NET_ADMIN`, and `surma-agent`, or a client in its place, as
+UID 64999 without any capability. Keep `--workspace`: the test of both programs
+together takes `surma-helper` from the build output beside `surma-agent`.
 
 - cargo does not run as root. Only the built test programs that contain such
   tests do, with an empty environment but for `PATH`.
@@ -787,17 +788,17 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
   loaded on the host, the kernel adds a fallback device to each new
   namespace, and every such test fails. Do not weaken the check; fix the
   host.
-- **A non-root user and no `/etc/surma`** for `missing_config_exits_11`.
-- **Root, `setpriv`, `unshare`, and neither `/etc/surma` nor `/run/surma`**
-  for the whole-program tests. Not as root, they fail and say so. They create
-  both directories and remove them at the end. If one exists, they fail and
-  leave it as it is. A run that was killed leaves them behind, and possibly a
-  running Helper. Clean up before anything else, and only in the virtual
-  machine:
+- **Root, `setpriv`, `unshare`, and none of `/etc/surma`, `/run/surma` and
+  `/var/lib/surma`** for the whole-program tests. Not as root, they fail and
+  say so. They create the directories they need and remove them at the end. If
+  one exists, they fail and leave it as it is. A run that was killed leaves
+  them behind, and possibly a running Helper or Network Agent. Clean up before
+  anything else, and only in the virtual machine:
 
   ```bash
   sudo pkill -x surma-helper
-  sudo rm -rf /etc/surma /run/surma /tmp/surma-helper-*
+  sudo pkill -x surma-agent
+  sudo rm -rf /etc/surma /run/surma /var/lib/surma /tmp/surma-helper-* /tmp/surma-agent-*
   ```
 
   `/etc/surma` then holds a test key as a trusted ruleset key, and its private

@@ -12,11 +12,10 @@ policy on routers and switches in the forwarding path.
 
 **Surma is in early development. There is no runnable controller and nothing
 deployable yet. Agent binaries exist, but they are development builds that
-must not be shipped or run on a production host:** the agent is still a single
-process with one user, not the two separate services described below, and it
-is not confined
+must not be shipped or run on a production host:** the agent's two services
+have no systemd units yet and are not confined
 ([`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md),
-Section 57, step 4). What exists today is:
+Section 57). What exists today is:
 
 - the agent-to-controller gRPC contract and the Go code generated from it;
 - the canonical ruleset format, with decoding and signature verification
@@ -26,13 +25,11 @@ Section 57, step 4). What exists today is:
   state machine, in Rust;
 - the Firewall Helper's nftables backend, which turns a verified ruleset into
   one netlink batch, tested against a real Linux kernel;
-- the single-process agent, `surma-agent`, which reads its local
-  configuration and restores a saved ruleset at start. It has no connection
-  to a controller, so it cannot enroll or receive a ruleset, and nothing
-  saves a ruleset for it yet;
-- the Firewall Helper as a program of its own, `surma-helper`, the first of
-  the two services. Only tests use it so far: it has no systemd unit, and
-  `surma-agent` does not connect to it yet;
+- the agent's two services as programs: the Firewall Helper, `surma-helper`,
+  and the Network Agent, `surma-agent`, which connects to it and has it
+  restore a saved ruleset. The Network Agent has no connection to a
+  controller, so it cannot enroll or receive a ruleset, and nothing saves a
+  ruleset for it yet. Only tests start the two so far;
 - fuzz targets for the parsers of the ruleset format, the IPC messages, the
   kernel's netlink replies and the agent's local files;
 - the architecture, the Linux agent security specification and the
@@ -96,10 +93,10 @@ goal without it is design only.
   sandboxing. Only the program that creates the host's ID runs as root, once.
   See
   [`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md).
-  *Today:* the agent refuses to run as root, but it is one process, all of
-  it with `CAP_NET_ADMIN`, and has no seccomp, Landlock or systemd
-  sandboxing. The separate `surma-helper` starts only as a non-root user with
-  exactly `CAP_NET_ADMIN`, but is not in use yet.
+  *Today:* each service refuses to start as root or with other capabilities
+  than its own, exactly `CAP_NET_ADMIN` for the Firewall Helper and none for
+  the Network Agent. There are no units yet, nothing creates the two users,
+  and there is no seccomp, Landlock or systemd sandboxing.
 - **Signed, fail-closed rulesets.** The helper applies only rulesets the
   controller signed for that host, and rejects any ruleset that needs a
   feature it does not implement. See `ARCHITECTURE.md` Section 9.3 and the
@@ -136,7 +133,7 @@ goal without it is design only.
 | `agent/crates/surma-agent-core/` | Agent logic that needs no operating system: input parsers, helper loop, IPC client |
 | `agent/crates/surma-agent-io/` | Linux code the agent's programs share: sockets, file checks, privilege queries, clock, logging |
 | `agent/crates/surma-helper/` | The `surma-helper` binary, the Firewall Helper: start order, listening socket, bootstrap inputs and loop |
-| `agent/crates/surma-agent/` | The `surma-agent` binary, still the single-process agent: start order, bootstrap inputs and the main loop |
+| `agent/crates/surma-agent/` | The `surma-agent` binary, the Network Agent: start order, connection to the Firewall Helper, its configuration, the saved ruleset and its own watchdog |
 | `agent/fuzz/` | libFuzzer targets, a separate workspace that is not part of the shipped agent |
 | `agent/packaging/` | List of the kernel modules the agent needs loaded at boot (modules-load.d) |
 | `testdata/ruleset/vectors.txt` | Test vectors both implementations must pass |
