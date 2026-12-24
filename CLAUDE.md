@@ -340,7 +340,9 @@ One exception to judging by the guards (the user's decision of
 2026-12-24): several `coder`, `junior-coder` or `test-author` dispatches
 may run at the same time when each brief lists the exact files it may
 write and no file is on two lists. Before using the results, the session
-checks each worker's changes against its list. An edit outside the list is
+checks each worker's changes against its list, using the worker's worktree
+or its logged Edit and Write calls, never its report, and gives
+`supervisor` that record and the lists. An edit outside the list is
 reported to the user and stops the work. Each dispatch still gets its own
 `supervisor` review, and the merge bar runs on the combined result.
 
