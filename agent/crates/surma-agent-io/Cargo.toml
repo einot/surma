@@ -13,7 +13,7 @@ surma-agent-core = { path = "../surma-agent-core", version = "=0.1.0" }
 [target.'cfg(target_os = "linux")'.dependencies]
 surma-ipc = { path = "../surma-ipc", version = "=0.1.0" }
 surma-nft = { path = "../surma-nft", version = "=0.1.0" }
-rustix = { workspace = true, features = ["rand"] }
+rustix = { workspace = true, features = ["event", "process", "rand", "std", "thread"] }
 
 [lints]
 workspace = true

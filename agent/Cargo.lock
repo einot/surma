@@ -235,6 +235,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "surma-helper"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "surma-agent-core",
+ "surma-agent-io",
+ "surma-ipc",
+ "surma-nft",
+ "surma-nlsock",
+]
+
+[[package]]
 name = "surma-ipc"
 version = "0.1.0"
 dependencies = [

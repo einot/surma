@@ -11,8 +11,8 @@ policy on routers and switches in the forwarding path.
 ## Status
 
 **Surma is in early development. There is no runnable controller and nothing
-deployable yet. An agent binary exists, but it is a development build that
-must not be shipped or run on a production host:** it is still a single
+deployable yet. Agent binaries exist, but they are development builds that
+must not be shipped or run on a production host:** the agent is still a single
 process with one user, not the two separate services described below, and it
 is not confined
 ([`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md),
@@ -30,6 +30,9 @@ Section 57, step 4). What exists today is:
   configuration and restores a saved ruleset at start. It has no connection
   to a controller, so it cannot enroll or receive a ruleset, and nothing
   saves a ruleset for it yet;
+- the Firewall Helper as a program of its own, `surma-helper`, the first of
+  the two services. Only tests use it so far: it has no systemd unit, and
+  `surma-agent` does not connect to it yet;
 - fuzz targets for the parsers of the ruleset format, the IPC messages, the
   kernel's netlink replies and the agent's local files;
 - the architecture, the Linux agent security specification and the
@@ -95,7 +98,8 @@ goal without it is design only.
   [`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md).
   *Today:* the agent refuses to run as root, but it is one process, all of
   it with `CAP_NET_ADMIN`, and has no seccomp, Landlock or systemd
-  sandboxing.
+  sandboxing. The separate `surma-helper` starts only as a non-root user with
+  exactly `CAP_NET_ADMIN`, but is not in use yet.
 - **Signed, fail-closed rulesets.** The helper applies only rulesets the
   controller signed for that host, and rejects any ruleset that needs a
   feature it does not implement. See `ARCHITECTURE.md` Section 9.3 and the
@@ -130,8 +134,9 @@ goal without it is design only.
 | `agent/crates/surma-nft/` | nftables backend: rulesets to netlink messages, and the kernel's replies |
 | `agent/crates/surma-nlsock/` | The Firewall Helper's netlink sockets (Linux only) |
 | `agent/crates/surma-agent-core/` | Agent logic that needs no operating system: input parsers, helper loop, IPC client |
-| `agent/crates/surma-agent-io/` | Linux code the agent's programs share: sockets, file checks, clock, logging |
-| `agent/crates/surma-agent/` | The `surma-agent` binary: start order, bootstrap inputs and the main loop |
+| `agent/crates/surma-agent-io/` | Linux code the agent's programs share: sockets, file checks, privilege queries, clock, logging |
+| `agent/crates/surma-helper/` | The `surma-helper` binary, the Firewall Helper: start order, listening socket, bootstrap inputs and loop |
+| `agent/crates/surma-agent/` | The `surma-agent` binary, still the single-process agent: start order, bootstrap inputs and the main loop |
 | `agent/fuzz/` | libFuzzer targets, a separate workspace that is not part of the shipped agent |
 | `agent/packaging/` | List of the kernel modules the agent needs loaded at boot (modules-load.d) |
 | `testdata/ruleset/vectors.txt` | Test vectors both implementations must pass |

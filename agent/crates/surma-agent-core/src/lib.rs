@@ -1,7 +1,8 @@
-//! Single-process agent logic that needs no operating system: the parsers of
-//! the bootstrap inputs, the helper's configuration, the saved ruleset, the
-//! notify target and the exit codes (docs/linux-agent-security-spec.md §9,
-//! §20, §25; ADR 0004 D2, D4, D8, D9; ADR 0005 D2, D6, U13).
+//! The logic of the agent's programs that needs no operating system: the
+//! parsers of the bootstrap inputs, the helper's configuration, the saved
+//! ruleset, the notify target, the judgement of a service's privileges and the
+//! exit codes (docs/linux-agent-security-spec.md §9, §10, §13, §20, §25;
+//! ADR 0004 D2, D4, D8, D9; ADR 0005 D2, D6, D7, U13).
 //!
 //! It also holds the helper loop and the client (spec §16, §17, §19,
 //! §21-§24, §41, §42, §53; ADR 0004 D5, D7), the Network Agent's loop, whose
@@ -32,6 +33,7 @@ mod helper;
 mod io;
 mod keys;
 mod notify;
+mod privileges;
 mod report;
 mod saved;
 mod status;
@@ -50,6 +52,7 @@ pub use helper::{Disconnect, HelperBackend, HelperLoop};
 pub use io::{ChannelIo, HelperIo, Received};
 pub use keys::{parse_host_id, parse_key_file, parse_key_name};
 pub use notify::{Notice, NotifyTarget, notify_target};
+pub use privileges::Privileges;
 pub use report::{NoticeLog, answer_priority, poll_timeout};
 pub use saved::{Saved, SavedRuleset};
 pub use status::{Peer, ServiceStatus, helper_status};
@@ -147,14 +150,17 @@ pub enum Exit {
     Usage = 2,
     /// Built for an operating system other than Linux.
     NotLinux = 3,
-    /// The uid, `NOTIFY_SOCKET`, or the notify socket's connect.
+    /// The uid, `NOTIFY_SOCKET`, or the notify socket's connect; also a
+    /// service's privileges, its PID namespace, or disabling core dumps
+    /// (ADR 0005 D7).
     Environment = 10,
     /// The helper inputs, or `Host::new`; until step 4 of #29 also
     /// `agent.conf`, the Network Agent's file (ADR 0005 D7).
     Configuration = 11,
     /// The netlink sockets, or `NftBackend::new` (the startup probe).
     KernelInit = 12,
-    /// The socketpair, or the session ID.
+    /// The socketpair, or the session ID; also the Helper's listening socket
+    /// and its file (ADR 0005 D4).
     IpcSetup = 13,
     /// End of file on an IPC end (spec §16, §41).
     ChannelClosed = 20,
@@ -164,6 +170,8 @@ pub enum Exit {
     HelperHeartbeat = 22,
     /// A client check failed, or a response timed out (spec §17, §41).
     ClientResponse = 23,
+    /// The Helper's listening socket is unusable (ADR 0005 D4).
+    ListenerFailed = 24,
     /// A broken invariant in the backend (spec §35).
     BackendFatal = 30,
     /// `READY=1` could not be sent.

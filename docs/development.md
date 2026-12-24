@@ -18,20 +18,26 @@ Nothing is installed globally except:
 None of the last three is pinned (ADR 0003, assumptions 38 and 39; Pinned
 toolchains and dependencies, below).
 
-This guide describes the code on `main` as it is today: one agent program,
-`surma-agent` (ADR 0004). **Planned, not yet true:** issue #29 splits it into
-two services (ADR 0005). The six pull requests that implement it update this
-guide. Three are done (steps 1, 2a and 2b of ADR 0005, Implementation
-steps): the library `surma-agent-io` holds the Linux code that the programs
-will share; the program reads `surma.conf`, `helper.conf` and `agent.conf`
-(ARCHITECTURE.md §25.1); and it uses the helper loop and the client that the
-two services will use. It reports readiness at `boot_wait_limit` at the
-latest and sends systemd a status text, but still exits when the channel
-between its two parts fails.
+This guide describes the code on `main` as it is today. Issue #29 splits the
+agent into two services (ADR 0005), in six pull requests that update this
+guide. Four are done (steps 1, 2a, 2b and 3 of ADR 0005, Implementation
+steps). There are now two programs, and neither may be shipped yet:
+
+- `surma-agent` is still the single process of ADR 0004, with both parts of
+  the agent in it. It reads `surma.conf`, `helper.conf` and `agent.conf`
+  (ARCHITECTURE.md §25.1), reports readiness at `boot_wait_limit` at the
+  latest and sends systemd a status text, but still exits when the channel
+  between its two parts fails.
+- `surma-helper` is the Firewall Helper as a program of its own. It takes its
+  listening socket as standard input and starts only with the user and the
+  privileges of its unit. No unit starts it yet, and `surma-agent` does not
+  connect to it: only the tests do.
+
+Both use the libraries `surma-agent-core` and `surma-agent-io`.
 Still to come:
 
-- the workspace gains the crates `surma-helper` and `surma-host-id`, and the
-  Tier 2 commands cover the new crates too;
+- `surma-agent` becomes the Network Agent, and the workspace gains the crate
+  `surma-host-id`;
 - each shipped program is built by itself (`cargo build -p <crate>`), so that
   a feature one of them needs is not switched on in another.
 
@@ -591,16 +597,26 @@ it merges.
 
 The Firewall Helper's netlink code and the agent's Linux I/O are tested
 against a real Linux kernel (`docs/linux-agent-security-spec.md` §44,
-ADR 0002 section 10, ADR 0004 D15). These tests
-are marked ignored, so a plain `cargo test` skips them. Run them before
-opening a pull request that touches `agent/`. On macOS that takes a virtual
-machine.
+ADR 0002 section 10, ADR 0004 D15, ADR 0005 Test plan). There are three kinds
+of test:
+
+- **Ordinary tests.** A plain `cargo test` runs them. Some need Linux, but no
+  privilege.
+- **Tier 2 tests, marked ignored.** They need a capability or a network
+  namespace. A plain `cargo test` skips them. In `surma-agent`, some that need
+  only Linux are still marked too; new and moved tests are not (ADR 0005,
+  Test plan).
+- **Whole-program tests,** also marked ignored, with names that begin with
+  `whole_program_`. They need root and have a command of their own.
+
+Run all three before opening a pull request that touches `agent/`. On macOS
+that takes a virtual machine.
 
 ### Check the Linux-only code on macOS
 
-`surma-nlsock`, the Linux part of `surma-agent` and most of `surma-agent-io`
-(all but a part of its logging) are empty on macOS, so check them for the
-Linux targets. This needs no linker and no virtual machine:
+`surma-nlsock`, the Linux parts of `surma-agent` and `surma-helper`, and most
+of `surma-agent-io` (all but a part of its logging) are empty on macOS, so
+check them for the Linux targets. This needs no linker and no virtual machine:
 
 ```bash
 rustup target add --toolchain 1.98.1 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
@@ -693,19 +709,70 @@ export CARGO_TARGET_DIR="$HOME/surma-target"
 ```
 
 ```bash
-cargo test --locked --no-run -p surma-nlsock -p surma-agent
+cargo test --locked --no-run --workspace
 ```
+
+Then the ordinary and the Tier 2 tests:
 
 ```bash
 sudo unshare -n -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
   --inh-caps=+net_admin --ambient-caps=+net_admin -- \
   env "PATH=$PATH" "HOME=$HOME" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-  cargo test --locked --offline -p surma-nlsock -p surma-agent -- --include-ignored
+  cargo test --locked --offline --workspace -- --include-ignored --skip whole_program_
 ```
 
 `unshare -n` creates a private network namespace as root. `setpriv` then
 runs the tests as your own user with one capability, `CAP_NET_ADMIN`, which
-is close to how the Firewall Helper itself runs.
+is close to how the Firewall Helper itself runs. Keep `--workspace`: with
+crates named one by one, the ignored tests of a crate that is not named are
+skipped and nothing shows it.
+
+Last, the whole-program tests, as root:
+
+```bash
+(
+  set -eu
+  export CARGO_TERM_COLOR=never
+  expected=7
+  out="$(cargo test --locked --offline --no-run --workspace 2>&1)" || {
+    printf '%s\n' "$out"
+    exit 1
+  }
+  printf '%s\n' "$out"
+  bins="$(printf '%s\n' "$out" | sed -n 's|^ *Executable .*(\(.*\))$|\1|p')"
+  found=0
+  root_bins=""
+  for bin in $bins; do
+    bin="$(realpath "$bin")"
+    list="$("$bin" --list --ignored whole_program_)"
+    count="$(printf '%s\n' "$list" | grep -c ': test$' || true)"
+    if [ "$count" -gt 0 ]; then
+      found=$((found + count))
+      root_bins="$root_bins $bin"
+    fi
+  done
+  echo "whole_program_ tests: $found found, $expected expected"
+  test "$found" -eq "$expected"
+  for bin in $root_bins; do
+    sudo unshare -n -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+      "$bin" --ignored --test-threads=1 whole_program_
+  done
+)
+```
+
+These tests start the built `surma-helper` with `setpriv`, as UID 64998 with
+only `CAP_NET_ADMIN`, and a client as UID 64999 without any capability.
+
+- cargo does not run as root. Only the built test programs that contain such
+  tests do, with an empty environment but for `PATH`.
+- The command asks every test program of the workspace, as your own user, how
+  many of these tests it has, and fails unless the sum is the number in
+  `expected`. The command above skips them by name, so a lost test, or one in
+  an unexpected file, would otherwise go unnoticed. When you add or remove a
+  `whole_program_` test, change the number here and in
+  `.github/workflows/ci.yml` (`WHOLE_PROGRAM_TESTS`).
+- Run them only in the virtual machine. They are root there, and only the
+  network namespace separates them from it.
 
 The tests with `worst_case` in their name apply rulesets at the limits. With
 another listener to nf_tables events, which one of them opens itself, the
@@ -721,6 +788,30 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
   namespace, and every such test fails. Do not weaken the check; fix the
   host.
 - **A non-root user and no `/etc/surma`** for `missing_config_exits_11`.
+- **Root, `setpriv`, `unshare`, and neither `/etc/surma` nor `/run/surma`**
+  for the whole-program tests. Not as root, they fail and say so. They create
+  both directories and remove them at the end. If one exists, they fail and
+  leave it as it is. A run that was killed leaves them behind, and possibly a
+  running Helper. Clean up before anything else, and only in the virtual
+  machine:
+
+  ```bash
+  sudo pkill -x surma-helper
+  sudo rm -rf /etc/surma /run/surma /tmp/surma-helper-*
+  ```
+
+  `/etc/surma` then holds a test key as a trusted ruleset key, and its private
+  half can be derived from this public repository. Never install Surma over
+  it.
+- **No root, no `CAP_SYS_PTRACE`, and Yama's `kernel.yama.ptrace_scope` at 0
+  or 1** for `core_dumps_are_disabled` in `surma-agent-io`. This is an ordinary
+  test, so a plain `cargo test` as root fails on it, by design. The test shows
+  that a parent process can open the memory of its child before the call and
+  no longer after it. As root, or with that capability, the second attempt
+  would succeed as well. With `ptrace_scope` 2 or 3 the first one fails
+  already, and the test says that it proves nothing. (That 2 and 3 forbid it
+  is read from the source of Linux 5.15, `security/yama/yama_lsm.c` and
+  `fs/proc/base.c`, not tried.)
 - **The `mkfifo` command** for the file tests.
 - **The nf_tables modules, and `nf_log_syslog`.** The helper's startup probe
   uses `log`, which needs a log backend. In the virtual machine the kernel
@@ -775,9 +866,12 @@ job runs (Nightly fuzzing, below):
   it back, failing if it is not 212992; it loads `nf_tables` and
   `nf_log_syslog` (`sudo modprobe`); and it prints the interfaces of a new
   network namespace (the tests themselves refuse to run if there is more
-  than `lo`). It builds the tests, then runs them with the
-  command of "Run the tests" (`sudo unshare -n` and `setpriv`,
-  `--include-ignored`, without `CARGO_TARGET_DIR`), so no test is skipped.
+  than `lo`). It builds the tests of the whole workspace, then runs them with
+  the commands of "Run the tests", without `CARGO_TARGET_DIR`: first the
+  ordinary and the Tier 2 tests as the runner's user (`sudo unshare -n` and
+  `setpriv`, `--include-ignored --skip whole_program_`), then the
+  whole-program tests as root, whose number must be the one written in the
+  workflow. Between them, no test is skipped.
 - **Rust fuzzing:** in `agent/fuzz/`:
   - a check of the nightly's release manifest against its
     recorded SHA-256;
@@ -844,7 +938,10 @@ stopped at the `net.core.rmem_default` check before any test ran, without
 showing the runner's value; since then the job prints the value and sets it
 (ADR 0002, T5). Its first successful run, the same day, on Linux
 `7.0.0-1020-azure` (x86_64), found the runner's value at 1048576, met every
-other precondition, and passed all 56 tests (ADR 0002, D4).
+other precondition, and passed all 56 tests (ADR 0002, D4). On 2026-12-24
+the user approved two changes to it: its commands cover the whole workspace,
+and one step runs the whole-program tests as root (ADR 0005, U14; ADR 0002,
+D2).
 
 Supply-chain rules for the workflow:
 
@@ -871,8 +968,8 @@ Supply-chain rules for the workflow:
   before them, which compiles nothing, set it to 1 (the user's decision;
   same section).
 - The Tier 2 job uses `sudo` to install the oracle, to set
-  `net.core.rmem_default`, to load the modules and to create the test
-  namespace (ADR 0002, D2). Its network namespace and `CAP_NET_ADMIN`
+  `net.core.rmem_default`, to load the modules, to create the test
+  namespaces and to run the whole-program tests as root (ADR 0002, D2). Its network namespace and `CAP_NET_ADMIN`
   give fidelity to how the Firewall Helper runs, not confinement: the
   runner's user keeps passwordless sudo, so no job may be given a secret or
   a write permission.

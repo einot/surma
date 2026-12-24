@@ -33,7 +33,9 @@
   approved that day: the Tier 2 job sets `net.core.rmem_default` instead
   of only checking it (T5, with notes in D2 and D4). The results of the
   job's first successful run on a GitHub runner, the same day, are recorded
-  in D4, N1, T5, V1, Sources and Not verified.
+  in D4, N1, T5, V1, Sources and Not verified. Amended on 2026-12-24: by a
+  new decision of the user's, one step of the Tier 2 job runs tests as root
+  (D2).
 - **Partly superseded on 2026-12-23 by ADR 0005** (two services). The text
   below is unchanged. No decision about the backend, the encoding or the
   limits changes. What differs once ADR 0005 is implemented (issue #29):
@@ -536,6 +538,31 @@ whole host, so it cannot be set inside the test namespace instead (T5). The
 job's uses of `sudo` are now: the package of D3, this sysctl, the modules,
 and `unshare -n` (twice: once to print the interfaces of a new namespace,
 once for the tests).
+
+*Changed by the user on 2026-12-24 (ADR 0005, U14):* one further step of the
+job runs tests as root. Until then, no test ran as root. All other tests of the
+job still run without root, as changed by N1. The details below are the
+architect's.
+- *What runs as root:* the built test program of the `whole_program_` tests of
+  `surma-helper`, and what it starts: `nft`, `setpriv` and, for one test,
+  `unshare`. cargo does not run
+  as root. `setpriv` starts the Firewall Helper as UID 64998 with only
+  `CAP_NET_ADMIN`, and a client as UID 64999 with no capability. Some tests
+  give the Helper wrong privileges on purpose, UID 0 among them, and it must
+  refuse to start.
+- *Why:* the tests start the built program the way systemd will, with its own
+  user and privileges. Only root can become another user, own `/etc/surma` and
+  `/run/surma`, and give the socket to the Network Agent's user. No other
+  automatic test shows that the built program accepts the right privileges.
+- *What limits it:* the tests run in a private network namespace, so they do
+  not touch the runner's firewall, and with a cleared environment. They
+  refuse to start if `/etc/surma` or `/run/surma` exists, and remove both
+  afterwards. Nothing else confines them: they are root on the runner's file
+  system. That gives the job no new power, because its user has passwordless
+  `sudo` anyway. The runner is discarded after the job, which has no secret
+  and no write permission, and must never get one.
+- *Uses of `sudo`:* those listed above, and one more `unshare -n` for each
+  such test program, at present one.
 
 **D3. `nft` in CI as a test oracle.** *Accepted by the user on
 2026-12-13:* CI may install the Ubuntu `nftables` package at an exact
