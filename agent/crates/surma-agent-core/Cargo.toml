@@ -1,7 +1,7 @@
 [package]
 name = "surma-agent-core"
 version = "0.1.0"
-description = "Single-process agent logic: bootstrap parsers, helper loop and client (ADR 0004)"
+description = "The logic of the agent's programs that needs no operating system (ADR 0004, ADR 0005)"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

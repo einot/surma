@@ -1,4 +1,5 @@
-//! The IPC socketpair and its transport (ADR 0004 D3 step 5, D5;
+//! The IPC channel, an accepted connection or one end of a socketpair, and
+//! its transport (ADR 0004 D3 step 5, D5; ADR 0005 D4;
 //! docs/linux-agent-security-spec.md §15, §16).
 
 use std::mem::MaybeUninit;
@@ -17,7 +18,8 @@ use crate::sys::{EIO, errno};
 /// The control buffer: room for at least 8 descriptors (ADR 0004 D5, A30).
 const CONTROL_SPACE: usize = rustix::cmsg_space!(ScmRights(8));
 
-/// One end of the socketpair, closed on drop (spec §16).
+/// One end of the IPC connection: an accepted connection or one end of the
+/// socketpair. It is closed on drop (spec §16; ADR 0005 D4).
 pub struct Channel {
     fd: OwnedFd,
 }
@@ -32,6 +34,12 @@ pub fn channel_pair() -> Result<(Channel, Channel), u16> {
 }
 
 impl Channel {
+    /// Takes a connected `AF_UNIX`, `SOCK_SEQPACKET` socket as it is: nothing
+    /// is checked, and no flag is changed (ADR 0005 D4).
+    pub fn new(socket: OwnedFd) -> Channel {
+        Channel { fd: socket }
+    }
+
     /// One `recvmsg` with `MSG_CMSG_CLOEXEC | MSG_DONTWAIT` into `buf` and a
     /// control buffer for at least 8 descriptors (ADR 0004 D5; spec §16
     /// Receiving). `EINTR` is retried; `EAGAIN` is `Nothing`; a return value

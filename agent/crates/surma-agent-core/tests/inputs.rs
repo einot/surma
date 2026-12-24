@@ -1056,6 +1056,7 @@ fn exit_codes() {
         (Exit::ChannelFailed, 21),
         (Exit::HelperHeartbeat, 22),
         (Exit::ClientResponse, 23),
+        (Exit::ListenerFailed, 24),
         (Exit::BackendFatal, 30),
         (Exit::ReadyFailed, 31),
         (Exit::PollInvariant, 32),

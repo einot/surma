@@ -1,8 +1,8 @@
-//! `Channel` over a real `SOCK_SEQPACKET` socketpair (ADR 0004 D5 `io.recv`,
-//! D15 Tier 2; spec §16): messages, truncation, `SCM_RIGHTS`, EOF and a full
-//! peer.
+//! `Channel` over a real `SOCK_SEQPACKET` socketpair (ADR 0004 D5 `io.recv`;
+//! ADR 0005 D11, "Public interfaces", `surma-agent-io`, and Test plan; spec
+//! §16): messages, truncation, `SCM_RIGHTS`, EOF and a full peer.
 //!
-//! Run with `cargo test -p surma-agent -- --include-ignored`.
+//! These tests need only Linux. Run with `cargo test -p surma-agent-io`.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -24,8 +24,8 @@ use rustix::net::{
     AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType,
     send, sendmsg, socketpair,
 };
-use surma_agent::{Channel, channel_pair};
 use surma_agent_core::Received;
+use surma_agent_io::{Channel, channel_pair};
 use surma_ipc::{MAX_IPC_MESSAGE, Transport};
 
 /// Every test opens descriptors and two compare the process-wide count, so
@@ -77,7 +77,6 @@ fn socketpairs(n: usize) -> Vec<(OwnedFd, OwnedFd)> {
 }
 
 #[test]
-#[ignore = "Tier 2: Linux"]
 fn round_trip() {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut a, mut b) = pair();
@@ -97,7 +96,6 @@ fn round_trip() {
 }
 
 #[test]
-#[ignore = "Tier 2: Linux"]
 fn oversize_is_truncated() {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, mut b) = pair();
@@ -118,7 +116,6 @@ fn oversize_is_truncated() {
 }
 
 #[test]
-#[ignore = "Tier 2: Linux"]
 fn scm_rights_are_closed() {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, mut b) = pair();
@@ -145,7 +142,6 @@ fn scm_rights_are_closed() {
 }
 
 #[test]
-#[ignore = "Tier 2: Linux"]
 fn too_many_descriptors() {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, mut b) = pair();
@@ -175,7 +171,6 @@ fn too_many_descriptors() {
 }
 
 #[test]
-#[ignore = "Tier 2: Linux"]
 fn peer_closed() {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, mut b) = pair();
@@ -189,7 +184,6 @@ fn peer_closed() {
 /// not EOF. The send is a raw `sendmsg`, since `Channel::send` need not
 /// support an empty message.
 #[test]
-#[ignore = "Tier 2: Linux"]
 fn zero_length_message_is_closed() {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, mut b) = pair();
@@ -207,7 +201,6 @@ fn zero_length_message_is_closed() {
 /// As above, with two descriptors attached: still `Closed`, and the
 /// descriptors that arrived with the empty message are closed (§16).
 #[test]
-#[ignore = "Tier 2: Linux"]
 fn zero_length_message_with_descriptors_is_closed() {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, mut b) = pair();
@@ -230,7 +223,6 @@ fn zero_length_message_with_descriptors_is_closed() {
 }
 
 #[test]
-#[ignore = "Tier 2: Linux"]
 fn full_peer() {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut a, _b) = pair();
@@ -246,4 +238,25 @@ fn full_peer() {
         }
     }
     panic!("the peer never filled up");
+}
+
+/// `Channel::new` takes over a socket that something else made (ADR 0005,
+/// "Public interfaces"): here both ends of a socketpair made with rustix.
+#[test]
+fn channels_from_a_socketpair_carry_a_message() {
+    let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let (x, y) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None).unwrap();
+    let mut a = Channel::new(x);
+    let mut b = Channel::new(y);
+
+    let message: Vec<u8> = (0..30).collect();
+    assert_eq!(a.send(&message), Ok(()));
+    let (result, buf) = recv(&mut b);
+    let want = Received::Message {
+        len: 30,
+        transport: clean(),
+    };
+    assert_eq!(result, Ok(want));
+    assert_eq!(buf[..30], message[..]);
 }

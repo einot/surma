@@ -14,7 +14,12 @@
   steps. Amended for U13: three configuration files instead of one (D2, D6,
   D7, the interfaces, the test plan, and step 2 in two parts).
 - Amended 2026-12-24 for step 2b: "Behaviour per call" is more exact (A23),
-  and U13 records the user's answer on the failsafe.
+  and U13 records the user's answer on the failsafe. Amended the same day for
+  step 3: the listener, the check of the privileges, which tests are
+  ordinary ones, and the labels in the log lines (A24); for the user's
+  decisions on CI and the rustix features (U14); and, after the audit and the
+  review of step 3, for the groups, the PID namespace (D3, D7, A24) and the
+  number of whole-program tests ("Test plan").
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -334,6 +339,17 @@ d /run/surma 0755 root root -
   `RestrictAddressFamilies=`.
 - No unit may use `RuntimeDirectory=surma`: systemd would give `/run/surma`
   to a service user, who could then replace the socket.
+- Neither service's unit may put it in a PID namespace of its own
+  (`PrivatePIDs=`, new in systemd 257). Each service reads `SO_PEERCRED` of
+  the other end (D4): the Helper sees the Network Agent, the Network Agent
+  sees systemd. If that process has no number in the reader's PID namespace,
+  the kernel gives PID 0. rustix 1.1.6 puts the answer into a type in which
+  the PID cannot be 0, and does not check it, so 0 is undefined behaviour in
+  a program that is meant to have none. In a test by the session on 2026-12-24
+  the Helper then took the connection for one that could not be checked and
+  closed it, but nothing guarantees that. An attacker cannot cause it; a
+  change to a unit can. Both services therefore also check it at their start
+  (D7).
 
 Why the units are arranged like this:
 
@@ -407,13 +423,31 @@ with `accept4` (`SOCK_CLOEXEC | SOCK_NONBLOCK`), then:
 3. Otherwise this is the connection. The Helper accepts no other until it
    ends.
 
+If the credentials cannot be read, or the `poll` of step 2 fails, the Helper
+closes the connection, logs `connection_unchecked` with the errno, and goes on
+as if there had been no connection. A connection that could not be checked is
+never used. The likely cause is a seccomp filter or a security module that
+denies the call. Without the line, nothing would show why the Network Agent
+cannot connect. If the line appears in spite of the check of the PID namespace
+(D3, D7), because the peer is in a namespace that the Helper cannot see, its
+errno means nothing: it is then made from bytes of the credentials.
+
 At least `ACCEPT_INTERVAL` (100 ms) lies between two accepts, whatever came
 of the first. The loop polls the listening socket only while it may accept.
 Otherwise a waiting connection would make every `poll` return at once and
-the loop would spin. `EINTR` and `ECONNABORTED` are ignored. `EMFILE`, `ENFILE`,
-`ENOBUFS` and `ENOMEM` are logged and tried again after `ACCEPT_RETRY`
-(1 s). Any other error ends the Helper (exit 24): the listening socket is
-unusable, and only systemd can make another.
+the loop would spin. `EAGAIN`, `EINTR` and `ECONNABORTED` are not failures:
+there was no connection, and the next accept is due after `ACCEPT_INTERVAL`.
+`EMFILE`, `ENFILE`, `ENOBUFS` and `ENOMEM` are logged and tried again after
+`ACCEPT_RETRY` (1 s). Any other error ends the Helper (exit 24): the
+listening socket is unusable, and only systemd can make another.
+
+The Helper ends in the same way if `poll` reported `POLLHUP`, `POLLRDHUP` or
+`POLLERR` on the listening socket and the accept then found no connection, or
+one that could not be checked: the socket was shut down. These events are the
+listening socket's, not the connection's, so ending is right in both cases.
+The accept alone does not always show the shutdown. In Linux 5.15 it fails with `EINVAL` if the socket was shut down in both
+directions, but gives `EAGAIN` if only its receiving side was (Sources),
+while `poll` goes on reporting the socket as readable.
 
 `SO_PEERCRED` proves which user opened the connection. It does not prove
 which program did, nor who holds the descriptor now. The Helper trusts
@@ -803,10 +837,12 @@ fails, it does not start (exit 10). The units also set `LimitCORE=0`
 **Helper:**
 
 1. An argument given: exit 2. Then no core dumps (above): exit 10.
-2. Checks: UID not 0 and equal to the effective UID; `no_new_privs` set;
+2. Checks: the user and the groups (below); `no_new_privs` set;
    effective and permitted sets and the bounding set exactly
    `{CAP_NET_ADMIN}`. Otherwise exit 10. Then it clears the inheritable and
-   ambient sets and checks that they are empty.
+   ambient sets, reads everything again and checks it again, now with these
+   two empty. A set that cannot be read or cleared is exit 10 as well. Last,
+   the PID namespace (below): exit 10.
 3. `NOTIFY_SOCKET` (ADR 0004, D8): exit 10.
 4. The socket checks of D4: exit 13.
 5. The inputs: `/etc/surma`, `surma.conf`, `helper.conf`, `failsafe.conf`,
@@ -821,8 +857,8 @@ fails, it does not start (exit 10). The units also set `LimitCORE=0`
 **Network Agent:**
 
 1. An argument given: exit 2. Then no core dumps (above): exit 10.
-2. Checks: UID not 0 and equal to the effective UID; `no_new_privs` set; all
-   five capability sets empty. Otherwise exit 10.
+2. Checks: the user and the groups (below); `no_new_privs` set; all
+   five capability sets empty; the PID namespace (below). Otherwise exit 10.
 3. `/etc/surma` and `surma.conf`: exit 11. Then `agent.conf`: missing or
    faulty, the start goes on without contact to the controller (below). Its
    other inputs belong to #37.
@@ -836,6 +872,54 @@ The Network Agent does not read `NOTIFY_SOCKET`.
 The session ID is drawn as in ADR 0004, D3 step 7: an all-zero result is
 drawn again, at most four draws in all, and any other failure is exit 13,
 also at a later connection.
+
+**The user and the groups,** for both services alike:
+
+- the UID is not 0 and equals the effective UID;
+- the GID is not 0 and equals the effective GID;
+- group 0 is not among the supplementary groups;
+- besides the service's own GID, which systemd also puts in that list, there
+  is at most one supplementary group. A group that is in the list more than
+  once counts once.
+
+Notes:
+
+- *Why the groups.* Group 0 or a group such as `disk` or `shadow` gives access
+  to files that Surma's units never meant to give, and neither
+  `no_new_privs` nor the capability sets show it.
+- *Which one other group.* It should be `surma`. The services do not look up
+  names (A5), so they cannot compare it. If it is another group, the service
+  cannot enter `/etc/surma` (D2) and ends with exit 11. No supplementary
+  group at all is accepted here for the same reason.
+- *Why a repeated group counts once.* A drop-in with
+  `SupplementaryGroups=surma` gives nothing new, but by its source systemd 249
+  then appends the group a second time, and Linux 5.15 keeps both entries
+  (Sources; not tried). Counting entries would stop the service at every start
+  although nothing is wrong.
+- *The price.* An administrator who adds a service's user to a further group
+  stops that service at its next start, with a log line that shows the groups.
+  This is as strict as the rule for capabilities.
+- *Saved and filesystem IDs are not read.* A saved UID of 0 would let a
+  process call `setuid(0)`. But no program can start with one that differs
+  from its effective UID: at every `execve()` the kernel copies the effective
+  UID and GID to the saved and the filesystem ones (Sources). The services
+  change none of these IDs, so checking the effective ones covers all.
+  rustix has no call that reads them, so the only source would be
+  `/proc/thread-self/status`: one more text to parse in the privileged
+  program, for values the kernel has already fixed.
+- *How it is read:* `getuid`, `geteuid`, `getgid`, `getegid` and `getgroups`,
+  all safe functions of rustix with the features already approved.
+
+**The PID namespace,** for both services (the reason is in D3). The service
+does not start if its parent process has no number in its own PID namespace,
+that is, if `getppid()` gives 0. The parent of a service is systemd. In a PID
+namespace made for one unit, systemd is outside, and the service itself is
+PID 1. In a container that runs its own systemd the check passes, and is meant
+to. It does not notice a peer that connects from outside such a container.
+Only root of the host could arrange that. The check also passes if a wrapper
+inside the same private namespace starts the service, because the parent is
+then visible; the units exclude this, because `ExecStart=` runs the program
+directly (D3).
 
 **What a missing or faulty configuration file does:**
 
@@ -932,13 +1016,16 @@ and gives 3, whatever its arguments, as in ADR 0004, A44.
 <3>no_controller_contact
 <5>connected
 <4>connection_refused uid=<n>
+<4>connection_unchecked errno=<n>
 <4>connection_ended reason=<closed|recv|send|silent|no_answer|bad_response> errno=<n>
 <3>helper_version_mismatch
 <3>host_id_unusable file=<label> kind=<kind> errno=<n>
 <4>saved_ruleset_stale errno=<n>
 <3>boot_wait_limit_reached protected=<0|1>
 <3>privileges_unreadable errno=<n>
-<3>privileges_unexpected uid=<n> euid=<n> no_new_privs=<0|1> effective=<hex> permitted=<hex> inheritable=<hex> ambient=<hex> bounding=<hex>
+<3>privileges_unexpected uid=<n> euid=<n> gid=<n> egid=<n> groups=<list> no_new_privs=<0|1> effective=<hex> permitted=<hex> inheritable=<hex> ambient=<hex> bounding=<hex>
+<3>privileges_not_cleared errno=<n>
+<3>pid_namespace_unexpected
 <3>core_dumps_not_disabled errno=<n>
 <3>listener_unusable kind=<kind>
 <3>socket_file_refused kind=<kind>
@@ -952,7 +1039,9 @@ and gives 3, whatever its arguments, as in ADR 0004, A44.
 <3>host_id_not_created errno=<n>
 ```
 
-`<hex>` is 16 lowercase hexadecimal digits. `connection_ended` gives
+`<hex>` is 16 lowercase hexadecimal digits. `<list>` is every supplementary
+group as a decimal number, in the kernel's order, separated by commas without
+spaces, or `-` if there is none. `connection_ended` gives
 `Closed` as `closed`, `RecvFailed` as `recv`, `SendFailed` as `send`,
 `Silent` as `silent`, `NoAnswer` as `no_answer` and `BadResponse` as
 `bad_response`, with the errno where there is one and 0 otherwise.
@@ -964,8 +1053,45 @@ names the new notices `EXTEND_TIMEOUT` and `STATUS`. The parse error
 `BadBootWaitLimit` is logged as `bad_boot_wait_limit`. The programs write
 all lines; `surma-agent-core` writes none.
 
-`input_error` (ADR 0004, D10) names the files `surma.conf`, `helper.conf` and
-`agent.conf`. The Helper logs `config_defaults` if `helper.conf` is missing,
+The kind in `listener_unusable` and `socket_file_refused` is the name of the
+error's variant, for example `kind=WrongName`, as in `config_refused` and
+`kernel_init_failed`. The variant `Io` is followed by its errno:
+`kind=Io { errno: 13 }`. `listener_failed` gives errno 0 if the socket was shut
+down and the accept itself did not fail (D4).
+
+*Labels.* `input_error`, `config_defaults`, `host_id_unusable` and
+`saved_ruleset_unusable` (ADR 0004, D10) use these fixed labels and no others:
+
+| `file=` | The input |
+|---|---|
+| `config_dir` | `/etc/surma` itself |
+| `surma.conf`, `agent.conf`, `helper.conf`, `failsafe.conf` | that file |
+| `ruleset-keys` | the directory, or the number of its entries |
+| `ruleset-keys/entry` | one entry of it; the line does not say which |
+| `identity` | the directory `/etc/surma/identity` |
+| `host-id` | `/etc/surma/identity/host-id`; in the single process `/var/lib/surma/host-id` |
+| `state_dir` | `/var/lib/surma` itself |
+| `ruleset.bin` | the saved ruleset |
+
+| `kind=` | Meaning |
+|---|---|
+| `missing` | the name does not exist |
+| `symlink`, `not_regular`, `not_directory` | not the type it must be |
+| `owner` | the wrong owner |
+| `mode` | writable by group or others |
+| `changed` | the opened file is not the one that was checked, or not a regular file |
+| `too_large` | over the size limit of that file |
+| `io` | any other failed call; only here is `errno` not 0 |
+| `no_keys`, `too_many_keys` | the number of entries in `ruleset-keys/` |
+| `bad_key_name`, `bad_key` | the name of an entry, or the content of a key file |
+| `malformed` | the content of `host-id` or `ruleset.bin` |
+| `line_too_long`, `bad_byte`, `syntax`, `outside_section`, `duplicate_section`, `duplicate_key`, `unknown_section`, `unknown_key`, `missing_section`, `missing_key` | the grammar of a configuration file |
+| `bad_address`, `too_many_addresses`, `bad_port`, `bad_prefix`, `too_many_prefixes`, `bad_boot_wait_limit` | a refused value in a configuration file |
+
+Only `input_error` has the field `line`. It is the line of an error of the last
+two rows, and 0 for `missing_section`, `missing_key` and every other kind.
+
+The Helper logs `config_defaults` if `helper.conf` is missing,
 not for a file that leaves keys out. The Network Agent logs
 `no_controller_contact` directly after the `input_error` of an unusable
 `agent.conf`. An `input_error` that ends a program is followed by the exit
@@ -1332,9 +1458,12 @@ to #29.
 | `std` | the listening socket is taken from `std::io::stdin()` without `unsafe`: rustix's descriptor types become std's |
 | `thread` | read the capability sets, clear the inheritable and ambient sets |
 
-- Neither adds a package. The session checked on 2026-12-23 that
-  `Cargo.lock` is unchanged by them, that both Linux targets pass `cargo
-  check`, and that `cargo deny` passes.
+- `std` also turns on rustix's `alloc` and the `std` feature of `bitflags`.
+  Neither adds a package. The user's approval of 2026-12-24 includes both
+  (U14). The session checked with `cargo tree -e features`, for both Linux
+  targets, that no other outside feature is new. It had checked on
+  2026-12-23 that `Cargo.lock` is unchanged by `std` and `thread`, that both Linux targets
+  pass `cargo check`, and that `cargo deny` passes.
 
 The unit files are in `agent/packaging/systemd/`, the others in
 `agent/packaging/sysusers.d/surma.conf` and
@@ -1539,11 +1668,14 @@ pub fn parse_helper_conf(text: &[u8]) -> Result<HelperConfig, ParseError>;
 
 // ---- D7 privileges: what the I/O crate read, judged here ---------------
 pub struct Privileges {              // each set is a bit mask by capability number
-    pub uid: u32, pub euid: u32, pub no_new_privs: bool,
+    pub uid: u32, pub euid: u32, pub gid: u32, pub egid: u32,
+    /// The supplementary groups, as the kernel gives them.
+    pub groups: alloc::vec::Vec<u32>,
+    pub no_new_privs: bool,
     pub effective: u64, pub permitted: u64, pub inheritable: u64,
     pub ambient: u64, pub bounding: u64,
-}
-impl Privileges {
+}                                    // Clone, Debug, PartialEq, Eq; not Copy
+impl Privileges {                    // all three: the user and the groups of D7 too
     /// Before the Helper clears its sets: inheritable and ambient ignored.
     pub fn helper_start_ok(&self) -> bool;
     /// After: inheritable and ambient empty as well.
@@ -1849,8 +1981,15 @@ pub fn read_checked(path: &std::path::Path, owner: u32, limit: usize, file: Inpu
 // rustix feature `std`, the two capability functions need `thread`, and
 // `wait` needs only `event`:
 impl Channel { pub fn new(socket: std::os::fd::OwnedFd) -> Channel; }
+/// Of the calling thread. The bounding and ambient sets are asked for one
+/// capability at a time, from 0 to 63. EINVAL ends the search only at a number
+/// above 40, the last capability of Linux 5.15; below that it is an error.
 pub fn privileges() -> Result<surma_agent_core::Privileges, u16>;
+/// Of the calling thread. Changes no other set.
 pub fn clear_inheritable_and_ambient() -> Result<(), u16>;
+/// D7, the PID namespace: whether the parent process has a number in this
+/// process's PID namespace (getppid() is not 0). Used by both services.
+pub fn parent_is_visible() -> bool;
 /// D7: makes the process non-dumpable and reads the setting back. Used by all
 /// three programs, before they read any file. An unexpected value is EPERM.
 pub fn disable_core_dumps() -> Result<(), u16>;
@@ -1889,17 +2028,26 @@ pub struct Listener { /* private */ }
 pub enum ListenerError { NotSocket, WrongDomain, WrongType, NotListening,
     WrongName, Io { errno: u16 } }
 impl Listener {
-    /// The checks of D4 on the descriptor; makes it non-blocking.
+    /// The checks of D4 on the descriptor, in the order of the variants; then
+    /// makes it non-blocking.
     pub fn new(socket: std::os::fd::OwnedFd, name: &std::path::Path)
         -> Result<Listener, ListenerError>;
-    pub fn from_stdin() -> Result<Listener, ListenerError>;   // SOCKET_PATH
+    /// A duplicate of standard input, close-on-exec, checked with SOCKET_PATH.
+    pub fn from_stdin() -> Result<Listener, ListenerError>;
+    /// One accept. The UID is judged before the hang-up. Err: every errno but
+    /// EAGAIN, EINTR and ECONNABORTED, which are Nothing. A connection that
+    /// could not be checked is closed, logged here (connection_unchecked) and
+    /// Nothing too.
     pub fn accept(&self, agent_uid: u32) -> Result<Accepted, u16>;
 }
+impl std::os::fd::AsFd for Listener {}                       // for poll
 pub enum Accepted { Peer(surma_agent_io::Channel), Nothing, WrongUid { uid: u32 }, HungUp }
+// After Nothing, WrongUid and HungUp the loop calls HelperLoop::refused.
 
 pub enum SocketFileError { Missing, NotDirectory, NotSocket, Owner, Mode, Io { errno: u16 } }
 /// The file checks of D4: the owner of the socket, which is the Network
-/// Agent's UID. `dir_uid` is 0 in production.
+/// Agent's UID. `dir_uid` is 0 in production. First the directory: type,
+/// owner, mode; then the file: type, mode, owner. Nothing follows a symlink.
 pub fn socket_owner(path: &std::path::Path, dir_uid: u32, own_uid: u32)
     -> Result<u32, SocketFileError>;
 /// D7 steps 6 and 8 (and step 7 from #31 and #32 on), after all checks and
@@ -2046,6 +2194,10 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     the single process uses `surma-nlsock`;
   - the unit files, once they exist (#30): values this ADR pins.
 - **Tier 2** (Linux, as in `docs/development.md`):
+  - From step 3 on, a new or moved test is marked `#[ignore]` only if it needs
+    a capability, a network namespace or root. One that needs nothing but
+    Linux is an ordinary test, so that a plain `cargo test` on Linux runs it
+    (ADR 0004, D15 marked those too);
   - `helper.conf` missing: the defaults; faulty in each way that D7 lists and a
     test can arrange: an error, never the defaults. `agent.conf` missing or
     faulty does not affect `read_helper_inputs`, and `helper.conf` does not
@@ -2091,7 +2243,8 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     second `HELLO` that the loop ran on;
   - **whole programs.** Tests whose names begin with `whole_program_` run as
     root in a private network namespace and start the built programs with
-    `setpriv`: another UID and GID, no supplementary groups,
+    `setpriv`: another UID and GID, for the Helper its own group and one more
+    as supplementary groups, as systemd gives them, for a client none,
     `--no-new-privs`, and for the Helper inheritable, ambient and bounding
     sets of exactly `CAP_NET_ADMIN`, for the Network Agent all empty. The test
     copies the program to a directory that UID can reach. It creates
@@ -2107,18 +2260,25 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
       command, also with `--workspace`, runs only them, as root;
     - Helper: with a listening socket as standard input it passes its checks and
       answers `HELLO` and `GET_STATUS` from a client with the socket owner's
-      UID. With one capability more in the bounding set, or without
-      `no_new_privs`, it exits with 10. Without `helper.conf` it logs
+      UID. The client restores a saved ruleset, and the rules in the kernel
+      name the socket owner's UID, not the Helper's. With one capability more
+      in the bounding set, without `no_new_privs`, with UID 0, GID 0, group 0
+      or two further groups, or in a PID namespace of its own, it exits with
+      10. With a `boot_wait_limit` of 10 s and no client it logs
+      `boot_wait_limit_reached protected=0`. Without `helper.conf` it logs
       `config_defaults file=helper.conf` and starts; with a valid one it
       starts without that line; with an unknown key in it, it logs
       `input_error` with that file, the kind and the line, does not log
-      `config_defaults`, and exits with 11 (from step 3 on).
+      `config_defaults`, and exits with 11 (from step 3 on). Also: each socket
+      check of D4 that a test can make fail, a wrong owner for the inputs, and
+      the order of the start checks.
     - Network Agent (from step 4 on): it passes its checks and completes
       `HELLO` with the test's listening socket, which root made. With
       `NOTIFY_SOCKET` set as above, the notify socket stays empty for longer
       than `BEAT_INTERVAL` and past a second `HELLO`. First, a control process
       with the same user and privileges sends one datagram to it, which must
-      arrive. With a capability left, or without `no_new_privs`, it exits with
+      arrive. With a capability left, without `no_new_privs`, with group 0, or
+      in a PID namespace of its own, it exits with
       10. With `agent.conf` missing, and again with an unknown key in it, it
       logs `input_error` for that file and then `no_controller_contact`, does
       not exit, and offers the saved ruleset; without `surma.conf` it exits
@@ -2134,14 +2294,29 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
       its path, in the directory of `CARGO_BIN_EXE_surma-agent`. That is not a
       dependency, so D11's tests are not affected. Cargo puts it there if the
       command covers the whole workspace (`--workspace`), as the Tier 2
-      commands are to do from step 3 on ("Implementation steps"; in CI only
-      with the user's approval); otherwise it may be missing or old. If it is
-      missing, the test SHALL fail and say which command builds it;
-    - They run in the virtual machine and, if the user approves it, in CI;
-    - Running tests as root in CI departs from ADR 0002, D2: the user decided
-      on 2026-12-13 that the CI job's tests run without root. CI therefore
-      needs a new decision of the user's, which has not been made. ADR 0002 is
-      amended only if it is given;
+      commands do from step 3 on ("Implementation steps"); otherwise it may be
+      missing or old. If it is missing, the test SHALL fail and say which
+      command builds it;
+    - They run in the virtual machine and in CI. In CI they are the one step
+      that runs tests as root. The user decided this on 2026-12-24 (U14). It
+      departs from the decision of 2026-12-13 that the CI job's tests run
+      without root, and ADR 0002, D2 is amended;
+    - The command that runs them looks in every test program of the workspace
+      and compares the number it finds with a number written beside it, in CI
+      and in `docs/development.md`. Whoever adds or removes such a test
+      changes both numbers. Without this, a test in an unexpected file, or one
+      that was lost, would be run nowhere, because the ordinary command skips
+      all of them by name;
+    - A run that was killed cannot remove `/etc/surma`, which then holds a
+      test key whose private half is public, nor `/run/surma`. The next run
+      refuses to start until they are gone. `docs/development.md` gives the
+      commands. The runner in CI is discarded. A private mount namespace would
+      avoid the leftovers, but the directories must not exist beforehand, so
+      it would take an overlay over `/etc` and a new `/run`, set up by more
+      commands as root;
+  - `serve` in a process without any capability ends with
+    `Exit::KernelInit` (12), whether or not the test itself has
+    `CAP_NET_ADMIN`;
   - as an ordinary user, each of the three built programs gives exit 2 for an
     argument. Without one, the two services give exit 10 for unexpected
     privileges, and `surma-host-id`, on a host without `/etc/surma`, gives
@@ -2267,12 +2442,19 @@ unit with `TimeoutStartSec=45s`, not the units of D3.
 | H3 | Limit 60 s, the program hung after the message: it had not been ended at about 75 s, when the observation stopped. The expected end was not seen. |
 | H4 | A program that ended with `abort()` without the measures of D7 left a file in `/var/crash` (apport). With `PR_SET_DUMPABLE` 0 and `LimitCORE=0` together it left none. |
 
+The code of step 3 was tested without systemd. The session reported on
+2026-12-24, for Linux on aarch64 in a virtual machine and the code before the
+changes that followed the audit and the review: the ordinary tests, the
+Tier 2 tests and the six `whole_program_` tests of that time pass, and `setpriv` gives
+exactly the capability sets that the Helper expects. The unit is meant to give
+the same sets; that is for #30 and #57 to test.
+
 **Not tested:** that systemd ends a Helper that hangs after
 `EXTEND_TIMEOUT_USEC=`, and when; a boot with a limit other than the default;
 each of the two measures against core dumps alone, and both with
 systemd-coredump; the watchdog thread
 under a seccomp filter; a flood longer than 50 s with the 100 ms retry;
-systemd 249 and 252; RHEL 9 with SELinux; the real programs; an `/etc` that
+systemd 249 and 252; RHEL 9 with SELinux; the real programs under systemd; an `/etc` that
 is read-only as a whole.
 
 ### Implementation steps
@@ -2330,20 +2512,28 @@ user approved later that day, U13.)
   report name, because no agent can delete a file;
 - the systemd units (#30) directly afterwards, before any controller code.
 
-Not decided: the change to CI in step 3. It has two parts:
+The change to CI in step 3 has two parts. The user approved both on 2026-12-24
+(U14):
 
 - The two existing Tier 2 commands, the one that builds and the one that
   runs the tests, cover the whole workspace (`--workspace`) instead of
   naming `surma-nlsock` and `surma-agent`, and the second gets
   `--skip whole_program_`. With names, the kernel tests of a crate that is
-  not named are skipped and nothing shows it. That would happen in step 3 to
-  those of `surma-helper` and to the channel tests, which move from
-  `surma-agent` to `surma-agent-io`, and in step 5 to those of
-  `surma-host-id`. The cost is that the ordinary tests of every crate run a
+  not named are skipped and nothing shows it. That would have happened in
+  step 3 to the ignored tests of `surma-helper` and `surma-agent-io`. The channel tests,
+  which move from `surma-agent` to `surma-agent-io`, need no privilege and
+  become ordinary tests ("Test plan", Tier 2), so they are not affected. The
+  cost is that the ordinary tests of every crate run a
   second time in that job. `docs/development.md` gets the same commands.
-- Whether tests run as root in CI ("Test plan", whole programs).
+- A further step runs the `whole_program_` tests as root ("Test plan", whole
+  programs; ADR 0002, D2). cargo does not run as root, only the built test
+  program does, in a private network namespace and with a cleared
+  environment.
 
-The first is needed whatever is decided about the second.
+How the root step finds these tests is not part of what the user approved. It
+was added afterwards and is my choice (A24): the step looks in every test
+program of the workspace and fails unless it finds exactly the number of such
+tests that is written in it ("Test plan").
 
 ## What this ADR supersedes
 
@@ -2360,6 +2550,7 @@ The first is needed whatever is decided about the second.
     restarts the Helper only.
   - `agent_uid` is the owner of the socket file (D4), not the process's own
     UID.
+  - D2: one step of the CI job runs tests as root (U14).
 - **ADR 0003:**
   - The reasoning of the `agent_inputs` target that the service user writes
     `host-id`. The target stays.
@@ -2532,6 +2723,17 @@ After that, on the same day:
     are required, the defaults other than those named above, owners and modes,
     what counts as missing, or the log lines. Those are mine (A22).
 
+On 2026-12-24, for step 3:
+
+- **U14. CI and the rustix features.** The user answered three questions with
+  "yes to all three":
+  1. The two Tier 2 commands in CI cover the whole workspace and skip the
+     `whole_program_` tests ("Implementation steps").
+  2. A further step of that CI job runs the `whole_program_` tests as root.
+     This departs from the user's decision of 2026-12-13 (ADR 0002, D2).
+  3. The approved rustix features include what `std` turns on: rustix's
+     `alloc` and the `std` feature of `bitflags` (D11).
+
 Everything else in this ADR is a design decision of its author, not the
 user's.
 
@@ -2645,6 +2847,20 @@ the spec or an earlier ADR.
   that an `Err` of theirs wins; that the status text is computed once per
   `message`; when each time counts in `wake_at`; and that `held` does not
   follow a commit.
+- **A24.** For step 3, everything about the listener, the privileges and the
+  tests that D4 and D7 did not say before 2026-12-24: that a listening socket
+  that was shut down ends the Helper; the pause after an accept that found
+  nothing; the order of the checks within the listener and the socket file;
+  the second reading of the privileges and the line `privileges_not_cleared`;
+  how the bounding and ambient sets are read, and the number 40 in it; that a
+  connection which cannot be checked is closed and logged, and does not end
+  the Helper by itself; the labels in D7, which ADR 0004 had left to the code
+  for the most part; and which tests are ordinary ones. Also the rule for the
+  groups, at most one besides the service's own, that a repeated one counts
+  once, and that this one is not compared with `surma`; that saved and filesystem IDs are not read; that a
+  service without a visible parent does not start; that all groups are logged,
+  however many; the fixed number of whole-program tests; and that leftovers of
+  a killed run are removed by hand.
 
 ## Consequences
 
@@ -2735,7 +2951,9 @@ checked and whole files were not:
     `man/systemd.service.xml`, `man/sysusers.d.xml`.
 - Linux v5.15, https://raw.githubusercontent.com/torvalds/linux/v5.15/:
   - `net/unix/af_unix.c`: connecting needs write permission on the socket
-    file; what `SO_PEERCRED` shows on each side;
+    file; what `SO_PEERCRED` shows on each side; what accept and `poll` give
+    for a listening socket that was shut down, with `net/core/datagram.c` for
+    a non-blocking accept;
   - `drivers/char/random.c`, `lib/uuid.c`: `/proc/sys/kernel/random/uuid`
     does not wait for the generator to be seeded; `getrandom()` does;
   - `fs/coredump.c`: a non-dumpable process is not dumped, by file or pipe;
@@ -2744,7 +2962,26 @@ checked and whole files were not:
     `CAP_SYS_PTRACE`, and a process may always see itself;
   - `kernel/cred.c`: when the setting is reset; `fs/proc/base.c`,
     `fs/proc/fd.c`: who owns the files in `/proc/<pid>`, and access to one's
-    own `fd`.
+    own `fd`;
+  - `security/commoncap.c`: at every successful `execve()` the saved and the
+    filesystem UID are set to the effective UID, and the GIDs likewise;
+  - `kernel/groups.c`: `setgroups()` sorts the list and keeps duplicates, and
+    `getgroups()` returns it as it is;
+  - `net/core/sock.c`, `kernel/pid.c`: `SO_PEERCRED` gives the peer's PID as
+    seen from the reader's PID namespace, and 0 if it has none there.
+- execve(2), https://man7.org/linux/man-pages/man2/execve.2.html: the
+  effective IDs are copied to the saved ones. It does not mention the
+  filesystem IDs.
+- pid_namespaces(7), https://man7.org/linux/man-pages/man7/pid_namespaces.7.html:
+  `getppid()` gives 0 if the parent is in another PID namespace; which
+  processes are visible.
+- systemd, https://raw.githubusercontent.com/systemd/systemd/:
+  `v249/src/core/execute.c`: the supplementary groups of a service are those
+  of its user in the group database, with its GID, and then those of
+  `SupplementaryGroups=`, appended without removing duplicates; all three GIDs
+  are set;
+  `main/man/systemd.exec.xml`: `PrivatePIDs=` came with version 257 and makes
+  the service PID 1 of a new namespace.
 - PR_SET_DUMPABLE(2const),
   https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html.
 - unix(7), https://man7.org/linux/man-pages/man7/unix.7.html.
@@ -2753,7 +2990,10 @@ checked and whole files were not:
   `capabilities`, `set_capabilities`, `clear_ambient_capability_set`,
   `capability_is_in_bounding_set` and `no_new_privs` are safe functions; so
   are `set_dumpable_behavior` and `dumpable_behavior` in the module
-  `process`, whose feature is already enabled.
+  `process`, whose feature is already enabled, and `getgid`, `getegid`,
+  `getgroups` (with `alloc`) and `getppid` there. `UCred` holds a PID that
+  cannot be 0, and `socket_peercred` fills it with the kernel's bytes
+  unchecked. There is no function for the saved or filesystem IDs.
 
 ## Not verified
 
@@ -2799,3 +3039,9 @@ checked and whole files were not:
     `boot_wait_limit` exceeds, for example a file system on a device that
     appears only with the network. An administrator who sets more than the
     default should test a boot in which nothing is restored.
+17. That systemd gives the services exactly the groups that D7 accepts. For
+    v249 I take it from the source, which I read through a tool that
+    summarises pages; no test looked at the groups. For #30 and #57.
+18. That kernels other than 5.15 set the saved and filesystem IDs at
+    `execve()` in the same way. execve(2) says it in general for the saved
+    ones only.

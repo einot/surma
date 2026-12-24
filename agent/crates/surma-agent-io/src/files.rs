@@ -1,5 +1,5 @@
-//! The file checks of ADR 0004 D4 (docs/linux-agent-security-spec.md §9
-//! Helper inputs, §42 Reboots).
+//! The file checks of ADR 0004 D4, and reading the host ID with them (ADR 0005
+//! D8; docs/linux-agent-security-spec.md §9 Helper inputs, §42 Reboots).
 //!
 //! Every directory and file is checked with `lstat`, then a file is opened
 //! with [`OPEN_FLAGS`] and checked again with `fstat`, then read with a
@@ -14,6 +14,9 @@ use surma_agent_core as agent;
 
 /// D4 step 2: O_NONBLOCK (2048) | O_NOCTTY (256).
 pub const OPEN_FLAGS: i32 = 2304;
+
+/// The largest `host-id`: 36 characters and an LF (ADR 0004 D4).
+const HOST_ID_LIMIT: usize = 37;
 
 /// Group- or world-writable (ADR 0004 D4 step 1).
 const WRITABLE_BY_OTHERS: u32 = 0o022;
@@ -36,7 +39,9 @@ impl Paths {
 }
 
 /// The owners the checks require: in production 0 for `/etc/surma` and the
-/// service uid, `getuid()`, for `/var/lib/surma` (ADR 0004 D4).
+/// service uid for `/var/lib/surma` (ADR 0004 D4). `state_uid` is `getuid()`
+/// in the single process. The Helper passes the Network Agent's UID and does
+/// not use it (ADR 0005 D2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owners {
     pub config_uid: u32,
@@ -58,6 +63,9 @@ pub enum InputFile {
     Key,
     /// `/var/lib/surma` (ADR 0004 D4 Reasons, A45).
     StateDir,
+    /// `/etc/surma/identity` (ADR 0005 D2, D8).
+    IdentityDir,
+    /// `/etc/surma/identity/host-id` (ADR 0005 D2, D8); in the single process
     /// `/var/lib/surma/host-id` (ADR 0004 D4 Reasons, A45).
     HostId,
     /// `/var/lib/surma/ruleset.bin` (ADR 0004 D4 Reasons, A45).
@@ -76,6 +84,7 @@ impl InputFile {
             InputFile::KeysDir => "ruleset-keys",
             InputFile::Key => "ruleset-keys/entry",
             InputFile::StateDir => "state_dir",
+            InputFile::IdentityDir => "identity",
             InputFile::HostId => "host-id",
             InputFile::SavedRuleset => "ruleset.bin",
         }
@@ -154,6 +163,22 @@ pub fn read_checked(
     file: InputFile,
 ) -> Result<Vec<u8>, InputError> {
     read_file(path, owner, limit).map_err(|kind| InputError { file, kind })
+}
+
+/// The host ID in `identity/host-id` below `Paths::config_dir`, which the
+/// caller has checked, or why it is unusable. Both are owned by
+/// `Owners::config_uid` (ADR 0005 D2, D8). Content that `parse_host_id`
+/// refuses is `HostId` and `Malformed`.
+pub fn read_host_id(paths: &Paths, owners: &Owners) -> Result<[u8; 16], InputError> {
+    let owner = owners.config_uid;
+    let dir = paths.config_dir.join("identity");
+    check_directory(&dir, owner, InputFile::IdentityDir)?;
+    let path = dir.join("host-id");
+    let text = read_checked(&path, owner, HOST_ID_LIMIT, InputFile::HostId)?;
+    agent::parse_host_id(&text).ok_or(InputError {
+        file: InputFile::HostId,
+        kind: InputErrorKind::Malformed,
+    })
 }
 
 fn check_dir(path: &Path, owner: u32) -> Result<(), InputErrorKind> {

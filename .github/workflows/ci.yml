@@ -190,8 +190,8 @@ jobs:
       - name: Dependency policy
         run: '"$RUNNER_TEMP/cargo-deny" --locked check'
 
-  # Tier 2: surma-nlsock and surma-agent against the runner's kernel (ADR
-  # 0002 section 10, D2-D4; ADR 0004 D15; docs/development.md, Tier 2
+  # Tier 2: the agent's crates against the runner's kernel (ADR 0002
+  # section 10, D2-D4; ADR 0004 D15; ADR 0005; docs/development.md, Tier 2
   # tests). The tests run in a private
   # network namespace as the runner's own user with CAP_NET_ADMIN, which is
   # close to how the Firewall Helper runs. That is fidelity, not confinement:
@@ -237,16 +237,57 @@ jobs:
           sudo modprobe -a nf_tables nf_log_syslog
           sudo unshare -n cat /proc/self/net/dev
 
-      # The test namespace has no network, so build first.
+      # The test namespace has no network, so build first. --workspace, so
+      # that no crate's ignored tests can be left out unnoticed (ADR 0005).
       - name: Build
-        run: cargo test --locked --no-run -p surma-nlsock -p surma-agent
+        run: cargo test --locked --no-run --workspace
 
+      # The whole_program_ tests need root and fail without it, so they are
+      # skipped here (ADR 0005, Test plan).
       - name: Tier 2 tests
         run: |
           sudo unshare -n -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
             --inh-caps=+net_admin --ambient-caps=+net_admin -- \
             env "PATH=$PATH" "HOME=$HOME" \
-            cargo test --locked --offline -p surma-nlsock -p surma-agent -- --include-ignored
+            cargo test --locked --offline --workspace -- --include-ignored --skip whole_program_
+
+      # The built surma-helper, started with its own user and privileges
+      # (ADR 0005, Test plan). Root is needed to become that user, to own
+      # /etc/surma and /run/surma, and to make the listening socket. cargo
+      # does not run as root: only the built test programs that contain such
+      # tests do, with setpriv, unshare and nft, in a private network
+      # namespace. The step above skips these tests by name in the whole
+      # workspace, so this one looks for them in every test program and fails
+      # unless it finds exactly WHOLE_PROGRAM_TESTS. Change the number with the
+      # tests, here and in docs/development.md.
+      - name: Whole-program tests (root)
+        env:
+          CARGO_TERM_COLOR: never
+          WHOLE_PROGRAM_TESTS: 7
+        run: |
+          out="$(cargo test --locked --offline --no-run --workspace 2>&1)" || {
+            printf '%s\n' "$out"
+            exit 1
+          }
+          printf '%s\n' "$out"
+          bins="$(printf '%s\n' "$out" | sed -n 's|^ *Executable .*(\(.*\))$|\1|p')"
+          found=0
+          root_bins=""
+          for bin in $bins; do
+            bin="$(realpath "$bin")"
+            list="$("$bin" --list --ignored whole_program_)"
+            count="$(printf '%s\n' "$list" | grep -c ': test$' || true)"
+            if [ "$count" -gt 0 ]; then
+              found=$((found + count))
+              root_bins="$root_bins $bin"
+            fi
+          done
+          echo "whole_program_ tests: $found found, $WHOLE_PROGRAM_TESTS expected"
+          test "$found" -eq "$WHOLE_PROGRAM_TESTS"
+          for bin in $root_bins; do
+            sudo unshare -n -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+              "$bin" --ignored --test-threads=1 whole_program_
+          done
 
   # Fuzzing of the Firewall Helper's and the agent's input parsers (ADR 0003;
   # docs/development.md, "Fuzzing the Rust agent"). agent/fuzz/ is a

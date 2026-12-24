@@ -27,7 +27,9 @@ The implementation language is Rust.
 
 ### Implementation status
 
-This specification describes the target. Until issue #29 is implemented, the code on `main` is the single process of ADR 0004: it runs both parts in one process, with one user, a socketpair and no separation, and exits when its channel fails. It reads `surma.conf`, `helper.conf` and `agent.conf` (§9) and `/var/lib/surma/host-id`. It exits also when `agent.conf` is missing or faulty. Readiness with the boot wait limit, the helper's status text and its watchdog messages already work as §4 describes. It SHALL NOT be shipped (§57). ADR 0005 lists what changes.
+This specification describes the target. Until issue #29 is implemented, the code on `main` is the single process of ADR 0004: it runs both parts in one process, with one user, a socketpair and no separation, and exits when its channel fails. It reads `surma.conf`, `helper.conf` and `agent.conf` (§9) and `/var/lib/surma/host-id`. It exits also when `agent.conf` is missing or faulty. Readiness with the boot wait limit, the helper's status text and its watchdog messages already work as §4 describes.
+
+The Firewall Helper also exists as a program of its own, `surma-helper`, with the listening socket and the peer check (§16), the check of its user and capabilities (§10, §13), no core dumps, and connections that end and begin again (§41). It has no unit, Landlock or seccomp yet, and the single process does not use it. Neither program SHALL be shipped (§57). ADR 0005 lists what changes.
 
 ### Terms
 
@@ -161,6 +163,8 @@ Each account SHALL:
 * have no unnecessary filesystem permissions.
 
 Neither service SHALL rely on UID 0.
+
+Each service SHALL verify its user and groups at start-up and SHALL NOT start otherwise: neither its UID nor its GID is 0, each equals the effective one, group 0 is not among its supplementary groups, and besides its own group there is at most one. The saved and filesystem IDs need no check, because `execve()` sets them to the effective ones (ADR 0005, D7).
 
 ---
 
@@ -738,6 +742,7 @@ The Network Agent has no capability to drop: its unit gives it none (§4). It SH
 
 ```
 verify:
+    user and groups (§3), no_new_privs, PID namespace (§39)
     effective = empty
     permitted = empty
     inheritable = empty
@@ -778,7 +783,7 @@ and:
 permitted == { CAP_NET_ADMIN }
 ```
 
-and that the inheritable and ambient sets are empty after it has cleared them (see §10).
+and that the inheritable and ambient sets are empty after it has cleared them (see §10). It SHALL also verify its user and groups (§3), `no_new_privs` and its PID namespace (§39).
 
 The capability bounding set inherited from systemd SHALL remain:
 
@@ -881,7 +886,9 @@ The helper has at most one connection at a time. While it has none, it accepts o
 1. The peer's UID (`SO_PEERCRED`) SHALL be the Network Agent's. Otherwise, root included, the helper closes the connection and logs it.
 2. If the peer has already closed the connection, the helper closes it too. The Network Agent gave up on it while the helper was busy.
 
-The helper then accepts no other connection until this one ends (§41). Others wait in the socket's queue. It leaves at least 100 ms (`ACCEPT_INTERVAL`) between two accepts, so a peer that connects again and again costs little.
+If either check cannot be made, the helper SHALL close the connection and log it. If the listening socket has been shut down, the helper ends, because only systemd can make another (ADR 0005, D4).
+
+Once a connection has passed, the helper accepts no other connection until this one ends (§41). Others wait in the socket's queue. It leaves at least 100 ms (`ACCEPT_INTERVAL`) between two accepts, so a peer that connects again and again costs little.
 
 `SO_PEERCRED` proves which user opened the connection. It proves neither which program did nor which process holds the descriptor now. The peer check is therefore defence in depth: every message is still untrusted (SO-5).
 
@@ -2581,6 +2588,8 @@ Every service unit sets `IPAddressDeny=any` (§4). `IPAddressDeny=` and `IPAddre
 
 `surma-helper.service` and `surma-agent.service` SHALL NOT use `PrivateUsers=`, `PrivateNetwork=` or any other option that creates a user or network namespace. In a namespace of its own, the helper's `CAP_NET_ADMIN` would apply to that namespace instead of the host, and the helper would configure a firewall that no traffic passes through; the Network Agent would not reach the controller. `surma-host-id.service` needs no network and uses `PrivateNetwork=yes`.
 
+The two services SHALL NOT be given a PID namespace of their own either (`PrivatePIDs=`). Each checks the credentials of the other end of the socket (§16), and the kernel reports PID 0 for a process that is not visible in the reader's PID namespace, a value that rustix's type for the credentials cannot hold. Each service SHALL verify at start-up that its parent process is visible, and SHALL NOT start otherwise (ADR 0005, D3 and D7).
+
 `ProtectKernelModules=` does not prevent nf_tables modules from being loaded on demand, because the kernel loads them itself. The package still ships a `modules-load.d` file, and the helper's unit is ordered after `systemd-modules-load.service` (§4), so that the early-boot restore does not depend on on-demand loading. The file lists the modules that the expressions and chain types of the helper's startup probe (§25 Kernel features) need on the baseline kernels:
 
 ```
@@ -3059,7 +3068,7 @@ every packet above a LOG_DROP rule's log rate is dropped (Tier 3)
 
 ### Agent process tests (ADR 0004, ADR 0005)
 
-These entries describe the two services. Where an entry differs from the single process of ADR 0004 (exits on a failed channel or an unusable `agent.conf`, the location of `host-id`), the tests of the program on `main` still check the single process until issue #29 is implemented. The tests of the helper's loop and of the Network Agent's client already check that a lost connection does not end them.
+These entries describe the two services. Where an entry differs from the single process of ADR 0004 (exits on a failed channel or an unusable `agent.conf`, the location of `host-id`), the tests of `surma-agent` on `main` still check the single process until issue #29 is implemented. The tests of `surma-helper`, of the helper's loop and of the Network Agent's client already check that a lost connection does not end them.
 
 ```
 surma.conf, agent.conf, helper.conf, failsafe.conf, key files and host-id →
@@ -3250,8 +3259,9 @@ The controller-side test entries (recompile, alert, attribution, resend limits, 
 
 ### Test harness
 
-* The nftables backend is tested in three tiers (ADR 0002). Tier 1 runs everywhere with `cargo test`, without privileges: the translation (§25) checked against expected plans written from this spec for the shared ruleset vectors, the marker grammar, the classification of batch replies and events on hand-built netlink messages, and the backend's state (target, failsafe marker, status, readiness, drift, rate limit, fatal outcomes) against a fake kernel. Tier 2 needs Linux and runs the real sockets and kernel; its tests are marked ignored so that a plain `cargo test` skips them. Tier 3 (packet paths across two namespaces, and the boot tests below on the baseline kernels) belongs to later units.
+* The nftables backend is tested in three tiers (ADR 0002). Tier 1 runs everywhere with `cargo test`, without privileges: the translation (§25) checked against expected plans written from this spec for the shared ruleset vectors, the marker grammar, the classification of batch replies and events on hand-built netlink messages, and the backend's state (target, failsafe marker, status, readiness, drift, rate limit, fatal outcomes) against a fake kernel. Tier 2 needs Linux and runs the real sockets and kernel; its tests that need a capability, a network namespace or root are marked ignored so that a plain `cargo test` skips them. A test that needs only Linux is an ordinary test (ADR 0005, Test plan; some older ones are still marked). Tier 3 (packet paths across two namespaces, and the boot tests below on the baseline kernels) belongs to later units.
 * Tier 2 runs in a private network namespace with its own nf_tables state. `sudo unshare -n` creates the namespace, and the tests run in it as a non-root user whose only capability is an ambient `CAP_NET_ADMIN` in the initial user namespace, given by `setpriv` (ADR 0002 N1, option b, chosen by the user on 2026-12-13; it replaces `unshare -Urn`). This is the helper's own privilege state (§13) as far as these tests need it, so `SO_SNDBUFFORCE` works as in production. The command and its preconditions are in `docs/development.md` (Tier 2 tests). The same command runs in CI and in a virtual machine on a developer's machine. Every Tier 2 test first checks that `lo` is the only network interface it sees and otherwise refuses to run, because the tests flush the nftables ruleset.
+* The whole-program tests start a built program with its own user and exactly the capability sets of §10 and §13, and also with wrong ones, which it must refuse. They are the only tests that run as root, because only root can change to those users and create `/etc/surma`, `/run/surma` and the socket. They run in a private network namespace, in a virtual machine and in CI. That CI runs them, in a step of their own as root, is the user's decision of 2026-12-24 (ADR 0005, U14; ADR 0002, D2); the rest is not.
 * Golden tests compare `nft list table inet surma`, printed by the `nft` of the Ubuntu `nftables` package that CI installs at an exact version for tests only, with the expected listing in `testdata/nftables/` for each reference ruleset (ADR 0002 D3, accepted by the user on 2026-12-13). The user approved these versions on 2026-12-13: `nftables` and `libnftables1` 1.0.9-1ubuntu0.2, `libnftnl11` 1.2.6-2build1. The expected listing is written from this spec. If it and the helper's output disagree, the disagreement is resolved in the spec; neither side is edited to match the other. The first run (2026-12-13) found one such disagreement, the burst of a `limit`, and §25 (Translation) now settles it: the rules were right and the expected listing was wrong (ADR 0002, T1).
 * libFuzzer targets in `agent/fuzz/` (ADR 0003) cover the IPC parser and state machine; the ruleset decoder, record validator and signature verification; the nftables backend's decoders of kernel replies: batch acknowledgements, change notifications, the table marker and the reads of §25; and the parsers of the agent's bootstrap inputs and saved ruleset (ADR 0004). CI runs each for a fixed time on every change and replays every committed regression input. The Network Agent's handling of controller messages gets targets of its own when it is implemented.
 * The Go controller and the Rust agent share test vectors for the canonical encoding and signatures (§19, §20).
@@ -3287,6 +3297,8 @@ CapBnd = CAP_NET_ADMIN
 CapInh = 0
 CapAmb = 0
 ```
+
+For both services all four values of `Uid` are the service's UID and all four of `Gid` its GID, and `Groups` holds nothing but that GID and the group `surma` (§3).
 
 The expected Network Agent state is:
 
@@ -3700,7 +3712,7 @@ The implementation SHOULD proceed in this order:
 1. IPC and ruleset record formats (§17, §19, §20), with test vectors shared with the Go controller, including signatures.
 2. IPC parser and state machine, with fuzz targets.
 3. nftables backend (typed operations to netlink batches), tested in the namespace harness (§25, §44; ADR 0002).
-4. Single-process agent: bootstrap inputs, helper loop, restore, readiness notification (ADR 0004). Its binary runs the Network Agent's code in the helper's process with `CAP_NET_ADMIN`, and SHALL NOT be shipped or run on a production host. This is the state of `main` until step 5 replaces it.
+4. Single-process agent: bootstrap inputs, helper loop, restore, readiness notification (ADR 0004). Its binary runs the Network Agent's code in the helper's process with `CAP_NET_ADMIN`, and SHALL NOT be shipped or run on a production host. This is the state of `main` until step 5 replaces it. Of step 5, `surma-helper` exists beside it and is not used by it. It SHALL NOT be shipped either before the steps below are done.
 5. Separation into two services (ADR 0005, issue #29): the executables `surma-helper` and `surma-agent`, the listening socket, connections that end and begin again, and capability verification. This step ends the shared fate and removes the combined loop. `surma-host-id` and the new place of `host-id` belong to it.
 6. The systemd units, users and groups (§3, §4), file ownership (§9), FD hygiene and resource limits. The code of step 5 can be tested without them, by passing it a socket the test created, but is not separated in production until they are in place.
 7. Landlock for both processes.

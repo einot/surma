@@ -93,8 +93,9 @@ impl NetlinkSocket {
 }
 
 /// The socket's own descriptor, borrowed, for rustix's `poll` (ADR 0004 D2).
-/// This is rustix's `AsFd`, not `std::os::fd::AsFd`, which needs rustix's
-/// `std` feature (ADR 0002 N3).
+/// `rustix::fd::AsFd` is `std::os::fd::AsFd` in a build that has rustix's
+/// `std` feature, as the Firewall Helper's does (ADR 0005 D11), and rustix's
+/// own trait otherwise (ADR 0002 N3).
 impl AsFd for NetlinkSocket {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()

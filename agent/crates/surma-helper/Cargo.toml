@@ -1,0 +1,21 @@
+[package]
+name = "surma-helper"
+version = "0.1.0"
+description = "The Firewall Helper (ADR 0005)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+surma-agent-core = { path = "../surma-agent-core", version = "=0.1.0" }
+surma-agent-io = { path = "../surma-agent-io", version = "=0.1.0" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+surma-ipc = { path = "../surma-ipc", version = "=0.1.0" }
+surma-nft = { path = "../surma-nft", version = "=0.1.0" }
+surma-nlsock = { path = "../surma-nlsock", version = "=0.1.0" }
+rustix = { workspace = true, features = ["event", "std"] }
+
+[lints]
+workspace = true
