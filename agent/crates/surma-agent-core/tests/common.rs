@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use surma_agent_core::{
     Answer, ChannelIo, HelperBackend, HelperIo, Notice, Phase, Received, Saved, SavedRuleset,
+    ServiceStatus,
 };
 use surma_ipc::ruleset::{DEFAULT_LIMITS, Family, Prefix, PublicKey};
 use surma_ipc::{
@@ -430,7 +431,7 @@ impl Backend for Mock {
 // ---------------------------------------------------------------------------
 
 /// Events of one test in the order they happened: `recv`, `send`,
-/// `notify:Ready`, `notify:Watchdog`, `service` and `backend:<method>`.
+/// `notify:<Notice>` (its `Debug` form), `service` and `backend:<method>`.
 pub type Log = Rc<RefCell<Vec<String>>>;
 
 pub fn new_log() -> Log {
@@ -591,6 +592,12 @@ pub struct FakeIo {
     pub ready_default: Result<(), u16>,
     pub watchdog_script: VecDeque<Result<(), u16>>,
     pub watchdog_default: Result<(), u16>,
+    /// The results of the next `ExtendStart` attempts; then `extend_default`.
+    pub extend_script: VecDeque<Result<(), u16>>,
+    pub extend_default: Result<(), u16>,
+    /// The results of the next `Status` attempts; then `status_default`.
+    pub status_script: VecDeque<Result<(), u16>>,
+    pub status_default: Result<(), u16>,
     pub link_in: Option<Queue>,
     pub link_out: Option<Queue>,
 }
@@ -610,6 +617,10 @@ impl FakeIo {
             ready_default: Ok(()),
             watchdog_script: VecDeque::new(),
             watchdog_default: Ok(()),
+            extend_script: VecDeque::new(),
+            extend_default: Ok(()),
+            status_script: VecDeque::new(),
+            status_default: Ok(()),
             link_in: None,
             link_out: None,
         }
@@ -636,6 +647,28 @@ impl FakeIo {
     /// How many times `notify` was called with `notice`.
     pub fn tries(&self, notice: Notice) -> usize {
         self.attempts.iter().filter(|(_, n)| *n == notice).count()
+    }
+
+    /// Every ExtendStart attempt: (clock, the notice's milliseconds).
+    pub fn extends(&self) -> Vec<(u64, u64)> {
+        self.attempts
+            .iter()
+            .filter_map(|(t, n)| match n {
+                Notice::ExtendStart(by) => Some((*t, by.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every Status attempt: (clock, status).
+    pub fn statuses(&self) -> Vec<(u64, ServiceStatus)> {
+        self.attempts
+            .iter()
+            .filter_map(|(t, n)| match n {
+                Notice::Status(status) => Some((*t, *status)),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -685,6 +718,14 @@ impl HelperIo for FakeIo {
                 .watchdog_script
                 .pop_front()
                 .unwrap_or(self.watchdog_default),
+            Notice::ExtendStart(_) => self
+                .extend_script
+                .pop_front()
+                .unwrap_or(self.extend_default),
+            Notice::Status(_) => self
+                .status_script
+                .pop_front()
+                .unwrap_or(self.status_default),
         };
         if result.is_ok() {
             self.notices.push(notice);

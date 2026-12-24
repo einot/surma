@@ -1,6 +1,7 @@
 //! The combined loop's decisions about time and logging, kept here so tests
 //! reach them: the poll timeout, the level and text of an answer's line, and
-//! the level of a failed notice (ADR 0004 D6, D7 Answers, D8, D10, A46).
+//! the level of a failed notice (ADR 0004 D6, D7 Answers, D8, D10, A46;
+//! ADR 0005 D6).
 
 use core::fmt;
 
@@ -70,12 +71,20 @@ impl fmt::Display for Answer {
     }
 }
 
-/// The levels of failed notices; a `READY=1` refused with `EAGAIN` is
-/// reported the first time only (ADR 0004 D8, D10, A46).
+/// The levels of failed notices. A `READY=1` refused with `EAGAIN` is
+/// reported the first time only; of the other kinds, the first failure since
+/// one was last sent, so that a flood of the notify socket does not also
+/// flood the journal (ADR 0004 D8, D10, A46; ADR 0005 D6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoticeLog {
     /// Whether a `READY=1` refused with `EAGAIN` was reported.
     ready_eagain_reported: bool,
+    /// Whether a failed `ExtendStart` was reported since one was last sent.
+    extend_start_reported: bool,
+    /// Whether a failed `Watchdog` was reported since one was last sent.
+    watchdog_reported: bool,
+    /// Whether a failed `Status` was reported since one was last sent.
+    status_reported: bool,
 }
 
 impl NoticeLog {
@@ -83,24 +92,44 @@ impl NoticeLog {
     pub const fn new() -> NoticeLog {
         NoticeLog {
             ready_eagain_reported: false,
+            extend_start_reported: false,
+            watchdog_reported: false,
+            status_reported: false,
         }
     }
 
     /// The priority of the `notify_failed` line, or `None` for no line:
-    /// `WATCHDOG=1` at 4 every time; `READY=1` with `EAGAIN` at 4 the first
-    /// time and never again; `READY=1` with any other errno at 3 every time
-    /// (ADR 0004 D10, A46).
+    /// `READY=1` with `EAGAIN` at 4 the first time and never again; `READY=1`
+    /// with any other errno at 3 every time (ADR 0004 D10, A46). Each other
+    /// kind at 4 for the first failure since the last [`NoticeLog::sent`] of
+    /// that kind, whatever the errno, the value or the text (ADR 0005 D6).
     pub fn priority(&mut self, notice: Notice, errno: u16) -> Option<u8> {
         match notice {
-            Notice::Watchdog => Some(WARNING),
-            Notice::Ready if errno == EAGAIN => {
-                let first = !self.ready_eagain_reported;
-                self.ready_eagain_reported = true;
-                first.then_some(WARNING)
-            }
+            Notice::Ready if errno == EAGAIN => first_warning(&mut self.ready_eagain_reported),
             Notice::Ready => Some(ERROR),
+            Notice::ExtendStart(_) => first_warning(&mut self.extend_start_reported),
+            Notice::Watchdog => first_warning(&mut self.watchdog_reported),
+            Notice::Status(_) => first_warning(&mut self.status_reported),
         }
     }
+
+    /// The notice was sent: the next failure of its kind is reported again.
+    /// `Ready` changes nothing (ADR 0005 D6).
+    pub fn sent(&mut self, notice: Notice) {
+        match notice {
+            Notice::Ready => {}
+            Notice::ExtendStart(_) => self.extend_start_reported = false,
+            Notice::Watchdog => self.watchdog_reported = false,
+            Notice::Status(_) => self.status_reported = false,
+        }
+    }
+}
+
+/// `WARNING` if nothing was reported yet, and marks it as reported.
+fn first_warning(reported: &mut bool) -> Option<u8> {
+    let first = !*reported;
+    *reported = true;
+    first.then_some(WARNING)
 }
 
 impl Default for NoticeLog {

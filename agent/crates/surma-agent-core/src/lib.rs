@@ -3,12 +3,19 @@
 //! notify target and the exit codes (docs/linux-agent-security-spec.md §9,
 //! §20, §25; ADR 0004 D2, D4, D8, D9; ADR 0005 D2, D6, U13).
 //!
-//! It also holds the helper loop, the client and the combined loop's order
-//! of calls (spec §16, §17, §19, §21-§24, §41, §42, §53; ADR 0004 D5, D6,
-//! D7). They reach the clock, the channel and the notify socket only through
+//! It also holds the helper loop and the client (spec §16, §17, §19,
+//! §21-§24, §41, §42, §53; ADR 0004 D5, D7), the Network Agent's loop, whose
+//! life does not depend on the helper's (ADR 0005 D5), and the notices and
+//! the status text for the service manager (spec §4; ADR 0005 D6). They
+//! reach the clock, the channel and the notify socket only through
 //! [`ChannelIo`] and [`HelperIo`]. The loop's decisions about the poll
 //! timeout and the levels and text of its log lines are here too, so tests
 //! reach them (ADR 0004 A46).
+//!
+//! Until step 4 of ADR 0005 one process runs both sides: [`combined_step`]
+//! gives the order of calls (ADR 0004 D6) and turns the end of the
+//! connection into the end of the process. [`AgentLoop`] is not used by that
+//! process.
 //!
 //! The crate performs no I/O, keeps no clock and logs nothing. Its errors are
 //! fixed kinds and line numbers, never text from a file (spec §36).
@@ -18,6 +25,7 @@
 
 extern crate alloc;
 
+mod agent_loop;
 mod client;
 mod conf;
 mod helper;
@@ -26,6 +34,7 @@ mod keys;
 mod notify;
 mod report;
 mod saved;
+mod status;
 
 use alloc::vec::Vec;
 
@@ -34,23 +43,44 @@ use surma_ipc::ruleset;
 use surma_nft as nft;
 use surma_nft::Millis;
 
-pub use client::{Answer, Client, Phase};
+pub use agent_loop::AgentLoop;
+pub use client::{Answer, Client, Held, Lost, Phase};
 pub use conf::{parse_agent_conf, parse_failsafe_conf, parse_helper_conf, parse_surma_conf};
-pub use helper::{HelperBackend, HelperLoop};
+pub use helper::{Disconnect, HelperBackend, HelperLoop};
 pub use io::{ChannelIo, HelperIo, Received};
 pub use keys::{parse_host_id, parse_key_file, parse_key_name};
 pub use notify::{Notice, NotifyTarget, notify_target};
 pub use report::{NoticeLog, answer_priority, poll_timeout};
 pub use saved::{Saved, SavedRuleset};
+pub use status::{Peer, ServiceStatus, helper_status};
 
 /// How often the client sends a request when it has nothing else to send
 /// (spec §41; ADR 0004 A4).
 pub const HEARTBEAT_INTERVAL: Millis = Millis(1_000);
-/// How long the helper waits for a message before it exits, and the client
-/// for a response (spec §41; ADR 0004 A4).
+/// How long the helper waits for a valid message, and the client for a
+/// response, before the connection ends (spec §41; ADR 0004 A4; ADR 0005 D5).
 pub const HEARTBEAT_TIMEOUT: Millis = Millis(5_000);
 /// How often `WATCHDOG=1` is sent (ADR 0004 D8).
 pub const WATCHDOG_INTERVAL: Millis = Millis(10_000);
+/// How soon a `WATCHDOG=1` refused with `EAGAIN` is tried again (ADR 0005
+/// D6).
+pub const WATCHDOG_RETRY_INTERVAL: Millis = Millis(100);
+/// The least time between two status texts, and between a failed one and the
+/// next attempt (ADR 0005 D6).
+pub const STATUS_INTERVAL: Millis = Millis(1_000);
+/// The least time between two accepts (ADR 0005 D4, D5).
+pub const ACCEPT_INTERVAL: Millis = Millis(100);
+/// How long the helper waits after an accept that failed (ADR 0005 D4).
+pub const ACCEPT_RETRY: Millis = Millis(1_000);
+/// How long the Network Agent waits after a failed connect or a lost
+/// connection before it connects again (ADR 0005 D4, D5).
+pub const RECONNECT_INTERVAL: Millis = Millis(1_000);
+/// How long the Network Agent waits before it connects again to a helper with
+/// another protocol version (ADR 0005 D5).
+pub const VERSION_RETRY_INTERVAL: Millis = Millis(60_000);
+/// The longest time between two turns of the Network Agent's loop (ADR 0005
+/// D6).
+pub const BEAT_INTERVAL: Millis = Millis(10_000);
 /// The largest `surma.conf`, `agent.conf`, `helper.conf` or `failsafe.conf`
 /// (ADR 0004 D4; ADR 0005 D2).
 pub const MAX_CONFIG_FILE: usize = 65_536;
@@ -101,6 +131,12 @@ pub const BOOT_WAIT_DEFAULT: Millis = Millis(30_000);
 pub const BOOT_WAIT_MIN_SECONDS: u32 = 10;
 /// The greatest `boot_wait_limit`, in seconds (ADR 0005 D6, U13).
 pub const BOOT_WAIT_MAX_SECONDS: u32 = 300;
+/// The time between the boot wait limit and systemd's start timeout: the
+/// unit's `TimeoutStartSec=` (45 s) less [`BOOT_WAIT_DEFAULT`] (ADR 0005 D6).
+pub const START_MARGIN: Millis = Millis(15_000);
+/// How soon an `EXTEND_TIMEOUT_USEC=` that failed is tried again (ADR 0005
+/// D6).
+pub const EXTEND_RETRY_INTERVAL: Millis = Millis(100);
 
 /// The exit code of a fatal error (ADR 0004 D9). Code 0 is never used, and
 /// code 1 is left to the Rust runtime.
@@ -234,8 +270,8 @@ pub struct HelperInputs {
 /// ipc::Config { host_id: host_id or all zero, keys, limits,
 /// failsafe_configured: host.has_failsafe() }.
 ///
-/// `inputs.helper` is not used here: the loop takes it from step 2b of #29
-/// on (ADR 0005 D6, U13).
+/// `inputs.helper` is not used here: the program takes `boot_wait_limit` from
+/// it before this call (ADR 0005 D6, U13).
 pub fn helper_config(
     inputs: HelperInputs,
     agent_uid: u32,
@@ -259,7 +295,13 @@ pub fn helper_config(
 
 /// One iteration's calls of the combined loop, in this order: the helper's
 /// pass, the client's turn, the helper's message and the client's turn
-/// again. The first `Err` ends the step (ADR 0004 D6; spec §53).
+/// again. The first error, or end of the connection, ends the step (ADR 0004
+/// D6; spec §53).
+///
+/// The two ends are connected from the start, so a helper that is not yet
+/// connected is told so first; its heartbeat timer starts then (spec §41).
+/// Temporary, until step 4 of ADR 0005: the end of the connection still ends
+/// the process.
 pub fn combined_step<B: HelperBackend>(
     helper: &mut HelperLoop<B>,
     client: &mut Client,
@@ -267,10 +309,33 @@ pub fn combined_step<B: HelperBackend>(
     client_io: &mut dyn ChannelIo,
     events_ready: bool,
 ) -> Result<(), Exit> {
+    if !helper.is_connected() {
+        helper.accepted(helper_io.now());
+    }
     helper.pass(helper_io, events_ready)?;
-    client.turn(client_io)?;
-    helper.message(helper_io)?;
-    client.turn(client_io)
+    client.turn(client_io).map_err(lost_exit)?;
+    if let Some(end) = helper.message(helper_io)? {
+        return Err(disconnect_exit(end));
+    }
+    client.turn(client_io).map_err(lost_exit)
+}
+
+/// The exit for a connection that ended at the helper (ADR 0004 D9).
+fn disconnect_exit(end: Disconnect) -> Exit {
+    match end {
+        Disconnect::Closed => Exit::ChannelClosed,
+        Disconnect::RecvFailed(_) | Disconnect::SendFailed(_) => Exit::ChannelFailed,
+        Disconnect::Silent => Exit::HelperHeartbeat,
+    }
+}
+
+/// The exit for a connection that ended at the client (ADR 0004 D9).
+fn lost_exit(lost: Lost) -> Exit {
+    match lost {
+        Lost::Closed => Exit::ChannelClosed,
+        Lost::RecvFailed(_) | Lost::SendFailed(_) => Exit::ChannelFailed,
+        Lost::NoAnswer | Lost::BadResponse | Lost::Version => Exit::ClientResponse,
+    }
 }
 
 /// `at` plus `delay`, saturating.

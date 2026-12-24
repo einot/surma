@@ -1,6 +1,6 @@
 //! `Client`, the minimal Network Agent (ADR 0004 D7; spec §17 Responses and
-//! Response checks in the Network Agent, §19, §41), against a fake channel
-//! that answers with scripted responses.
+//! Response checks in the Network Agent, §19, §41; ADR 0005 "Behaviour per
+//! call"), against a fake channel that answers with scripted responses.
 
 #![allow(
     dead_code,
@@ -18,8 +18,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use common::*;
-use surma_agent_core::{Answer, Client, Exit, HEARTBEAT_INTERVAL, Phase, Saved};
-use surma_ipc::{Operation, StartupReason, Transport};
+use surma_agent_core::{
+    Answer, ChannelIo, Client, HEARTBEAT_INTERVAL, Held, Lost, Phase, Received, Saved,
+};
+use surma_ipc::{MAX_IPC_MESSAGE, Operation, StartupReason, Transport};
 use surma_nft::Millis;
 
 const START: u64 = 1_000;
@@ -47,7 +49,7 @@ fn rig(saved: Saved) -> Rig {
 
 impl Rig {
     /// Exactly one `Client::turn`.
-    fn turn(&mut self) -> Result<(), Exit> {
+    fn turn(&mut self) -> Result<(), Lost> {
         let before = self.sent();
         let result = self.client.turn(&mut self.io);
         self.delta = self.sent() - before;
@@ -88,18 +90,18 @@ impl Rig {
     }
 
     /// Delivers the response to the last request and makes one turn.
-    fn answer3(&mut self, triple: (u8, u8, u16), body: &[u8]) -> Result<(), Exit> {
+    fn answer3(&mut self, triple: (u8, u8, u16), body: &[u8]) -> Result<(), Lost> {
         let response = self.reply(triple, body);
         self.io.push(response);
         self.turn()
     }
 
-    fn answer(&mut self, status: u8, body: &[u8]) -> Result<(), Exit> {
+    fn answer(&mut self, status: u8, body: &[u8]) -> Result<(), Lost> {
         self.answer3((status, 0, 0), body)
     }
 
     /// Delivers `message` and makes one turn.
-    fn deliver(&mut self, message: Vec<u8>) -> Result<(), Exit> {
+    fn deliver(&mut self, message: Vec<u8>) -> Result<(), Lost> {
         self.io.push(message);
         self.turn()
     }
@@ -172,7 +174,7 @@ fn commit_rig(table_state: u8) -> Rig {
     r
 }
 
-fn commit_ok(generation: u64, digest: &[u8; 32]) -> Result<(), Exit> {
+fn commit_ok(generation: u64, digest: &[u8; 32]) -> Result<(), Lost> {
     let mut r = at_commit();
     r.answer(ST_OK, &commit_body(generation, digest))
 }
@@ -271,9 +273,9 @@ fn restore_sends_the_file_in_order_and_checks_the_commit_result() {
 
     let digest = vector_digest("minimal");
     assert_eq!(commit_ok(42, &digest), Ok(()));
-    assert_eq!(commit_ok(43, &digest), Err(Exit::ClientResponse));
-    assert_eq!(commit_ok(41, &digest), Err(Exit::ClientResponse));
-    assert_eq!(commit_ok(42, &[0x11; 32]), Err(Exit::ClientResponse));
+    assert_eq!(commit_ok(43, &digest), Err(Lost::BadResponse));
+    assert_eq!(commit_ok(41, &digest), Err(Lost::BadResponse));
+    assert_eq!(commit_ok(42, &[0x11; 32]), Err(Lost::BadResponse));
 }
 
 #[test]
@@ -333,13 +335,13 @@ fn reload_rejected_goes_steady_without_startup_complete() {
 }
 
 #[test]
-fn reload_other_status_exits_23() {
+fn reload_other_status_ends_the_connection() {
     let mut r = after_status(saved_of(Kind::Present), 1);
     for _ in 0..3 {
         r.ok();
     }
     assert_eq!(r.last_op(), OP_SYNC_RULE);
-    assert_eq!(r.answer(ST_BAD_STATE, &[]), Err(Exit::ClientResponse));
+    assert_eq!(r.answer(ST_BAD_STATE, &[]), Err(Lost::BadResponse));
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +376,13 @@ fn startup_complete_answers() {
     for triple in others {
         let mut r = after_status(Saved::Missing, 2);
         let result = r.answer3(triple, &[]);
-        assert_eq!(result, Err(Exit::ClientResponse), "status {}", triple.0);
+        // ADR 0005 "Behaviour per call": status 2, BAD_VERSION, is its own loss.
+        let want = if triple.0 == 2 {
+            Lost::Version
+        } else {
+            Lost::BadResponse
+        };
+        assert_eq!(result, Err(want), "status {}", triple.0);
     }
 }
 
@@ -442,7 +450,7 @@ fn response_timeout() {
     r.at(START + 4_999);
     assert_eq!(r.turn(), Ok(()));
     r.at(START + 5_000);
-    assert_eq!(r.turn(), Err(Exit::ClientResponse));
+    assert_eq!(r.turn(), Err(Lost::NoAnswer));
 
     // A response that arrives in the turn at the deadline is accepted.
     let mut r = rig(Saved::Missing);
@@ -514,7 +522,12 @@ fn response_checks() {
     ];
     for (name, message) in cases {
         let mut r = status_outstanding();
-        assert_eq!(r.deliver(message), Err(Exit::ClientResponse), "{name}");
+        let want = if name == "version" {
+            Lost::Version
+        } else {
+            Lost::BadResponse
+        };
+        assert_eq!(r.deliver(message), Err(want), "{name}");
     }
 
     // The minimum length of 34, isolated: the answer to a STARTUP_COMPLETE,
@@ -525,7 +538,7 @@ fn response_checks() {
     assert_eq!(r.last_op(), OP_STARTUP_COMPLETE);
     let short = msg(OP_STARTUP_COMPLETE | 0x80, SESSION, r.last_id(), &[0, 0, 0]);
     assert_eq!(short.len(), 33);
-    assert_eq!(r.deliver(short), Err(Exit::ClientResponse), "length < 34");
+    assert_eq!(r.deliver(short), Err(Lost::BadResponse), "length < 34");
 
     // The good response is accepted.
     let mut r = status_outstanding();
@@ -539,7 +552,7 @@ fn response_checks() {
     for (name, t) in transports {
         let mut r = status_outstanding();
         r.io.inbox.push_back(Scripted::Message(good_status(), t));
-        assert_eq!(r.turn(), Err(Exit::ClientResponse), "{name}");
+        assert_eq!(r.turn(), Err(Lost::BadResponse), "{name}");
     }
 }
 
@@ -549,7 +562,7 @@ fn response_checks_on_the_session_of_a_non_ok_response() {
     let cases = [
         (SESSION, Ok(())),
         (ZERO16, Ok(())),
-        ([0x55; 16], Err(Exit::ClientResponse)),
+        ([0x55; 16], Err(Lost::BadResponse)),
     ];
     for (session, want) in cases {
         let mut r = after_status(Saved::Missing, 2);
@@ -564,7 +577,7 @@ fn a_message_when_nothing_is_outstanding_fails() {
     let mut r = after_status(Saved::Missing, 1);
     assert_eq!(r.client.phase(), Phase::Steady);
     let m = resp(0x82, SESSION, 3, (0, 0, 0), &[]);
-    assert_eq!(r.deliver(m), Err(Exit::ClientResponse));
+    assert_eq!(r.deliver(m), Err(Lost::BadResponse));
 }
 
 #[test]
@@ -581,7 +594,7 @@ fn operation_0xff_only_marks_an_error() {
     assert_eq!(r.turn(), Ok(()));
     assert_eq!(r.last_op(), OP_HELLO);
     let m = resp(0xff, SESSION, 1, (ST_OK, 0, 0), &[]);
-    assert_eq!(r.deliver(m), Err(Exit::ClientResponse));
+    assert_eq!(r.deliver(m), Err(Lost::BadResponse));
 }
 
 #[test]
@@ -591,14 +604,14 @@ fn a_reason_out_of_range_for_its_status_fails() {
         let mut r = after_status(saved_of(Kind::Present), 2);
         assert_eq!(r.last_op(), OP_SYNC_BEGIN);
         let result = r.answer3((ST_REJECTED, reason, 0), &[]);
-        assert_eq!(result, Err(Exit::ClientResponse), "reason {reason}");
+        assert_eq!(result, Err(Lost::BadResponse), "reason {reason}");
     }
 
     // OK has reason 0.
     let mut r = after_status(Saved::Missing, 2);
     assert_eq!(r.last_op(), OP_STARTUP_COMPLETE);
     let result = r.answer3((ST_OK, 1, 0), &[]);
-    assert_eq!(result, Err(Exit::ClientResponse));
+    assert_eq!(result, Err(Lost::BadResponse));
 }
 
 #[test]
@@ -607,7 +620,7 @@ fn a_detail_that_is_not_allowed_fails() {
     let mut r = after_status(saved_of(Kind::Present), 2);
     assert_eq!(r.last_op(), OP_SYNC_BEGIN);
     let result = r.answer3((ST_REJECTED, 5, 1), &[]);
-    assert_eq!(result, Err(Exit::ClientResponse));
+    assert_eq!(result, Err(Lost::BadResponse));
 }
 
 #[test]
@@ -620,7 +633,7 @@ fn status_fields_out_of_range_fail() {
         body[offset] = value;
         let mut r = status_outstanding();
         let result = r.deliver(status_resp(&body));
-        assert_eq!(result, Err(Exit::ClientResponse), "{offset} = {value}");
+        assert_eq!(result, Err(Lost::BadResponse), "{offset} = {value}");
     }
 }
 
@@ -632,15 +645,225 @@ fn status_fields_out_of_range_fail() {
 fn channel_errors() {
     let mut r = rig(Saved::Missing);
     r.io.inbox.push_back(Scripted::Closed);
-    assert_eq!(r.turn(), Err(Exit::ChannelClosed));
+    assert_eq!(r.turn(), Err(Lost::Closed));
 
     let mut r = rig(Saved::Missing);
     r.io.inbox.push_back(Scripted::Errno(5));
-    assert_eq!(r.turn(), Err(Exit::ChannelFailed));
+    assert_eq!(r.turn(), Err(Lost::RecvFailed(5)));
 
     let mut r = rig(Saved::Missing);
     r.io.send_script.push_back(Err(5));
-    assert_eq!(r.turn(), Err(Exit::ChannelFailed));
+    assert_eq!(r.turn(), Err(Lost::SendFailed(5)));
+}
+
+/// A channel whose one message is longer than the buffer it was given.
+struct Oversized;
+
+impl ChannelIo for Oversized {
+    fn now(&mut self) -> Millis {
+        Millis(START)
+    }
+
+    fn recv(&mut self, _buf: &mut [u8; MAX_IPC_MESSAGE]) -> Result<Received, u16> {
+        Ok(Received::Message {
+            len: MAX_IPC_MESSAGE + 1,
+            transport: Transport::CLEAN,
+        })
+    }
+
+    fn send(&mut self, _message: &[u8]) -> Result<(), u16> {
+        Ok(())
+    }
+}
+
+/// ADR 0005 "Behaviour per call": errno 90 is `EMSGSIZE`.
+#[test]
+fn a_received_length_beyond_the_buffer_is_a_receive_failure() {
+    let mut client = Client::new(SESSION, Saved::Missing, Millis(START)).unwrap();
+    assert_eq!(client.turn(&mut Oversized), Err(Lost::RecvFailed(90)));
+}
+
+// ---------------------------------------------------------------------------
+// Why the connection was lost (ADR 0005 "Behaviour per call")
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_wrong_version_is_judged_before_every_other_check() {
+    let wrong_byte = |op: u8, id: u64| {
+        let mut m = resp(op, SESSION, id, (ST_OK, 0, 0), &[]);
+        m[0] = 2;
+        m
+    };
+    let bad_version = |op: u8, id: u64| resp(op, SESSION, id, (2, 0, 0), &[]);
+
+    // (a) Nothing is outstanding.
+    for message in [wrong_byte(0x82, 3), bad_version(0x82, 3)] {
+        let mut r = after_status(Saved::Missing, 1);
+        assert_eq!(r.client.phase(), Phase::Steady);
+        assert_eq!(r.deliver(message), Err(Lost::Version));
+        assert_eq!(r.take(), None);
+    }
+
+    // (b) A truncated transport.
+    for message in [wrong_byte(0x83, 2), bad_version(0x83, 2)] {
+        let mut r = status_outstanding();
+        let t = transport(true, false, false);
+        r.io.inbox.push_back(Scripted::Message(message, t));
+        assert_eq!(r.turn(), Err(Lost::Version));
+        assert_eq!(r.take(), None);
+    }
+
+    // (c) A wrong request ID.
+    for message in [wrong_byte(0x83, 3), bad_version(0x83, 3)] {
+        let mut r = status_outstanding();
+        assert_eq!(r.deliver(message), Err(Lost::Version));
+        assert_eq!(r.take(), None);
+    }
+}
+
+#[test]
+fn a_short_message_is_judged_by_the_bytes_it_has() {
+    // 31 bytes: the first is right, byte 30 is BAD_VERSION.
+    let mut up_to_status = vec![1u8; 30];
+    up_to_status.push(2);
+    let cases = [
+        (vec![2], Lost::Version),
+        (up_to_status, Lost::Version),
+        (vec![1], Lost::BadResponse),
+        (Vec::new(), Lost::BadResponse),
+    ];
+    for (message, want) in cases {
+        let mut r = status_outstanding();
+        let len = message.len();
+        assert_eq!(r.deliver(message), Err(want), "length {len}");
+        assert_eq!(r.take(), None, "length {len}");
+    }
+}
+
+#[test]
+fn retry_after_is_longer_for_a_version_mismatch() {
+    assert_eq!(Lost::Version.retry_after(), Millis(60_000));
+    let others = [
+        Lost::Closed,
+        Lost::RecvFailed(5),
+        Lost::SendFailed(5),
+        Lost::NoAnswer,
+        Lost::BadResponse,
+    ];
+    for lost in others {
+        assert_eq!(lost.retry_after(), Millis(1_000), "{lost:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the Helper holds (ADR 0005 "Behaviour per call")
+// ---------------------------------------------------------------------------
+
+/// A Status with these values of what the Helper holds.
+fn held_body(table_state: u8, held: Held) -> Vec<u8> {
+    let mut b = status_body(table_state);
+    b[0..8].copy_from_slice(&held.generation.to_le_bytes());
+    b[11] = u8::from(held.failsafe_active);
+    b[23..55].copy_from_slice(&held.digest);
+    b
+}
+
+/// A generation and 32 digest bytes that all differ.
+fn some_held(failsafe_active: bool) -> Held {
+    Held {
+        generation: 0x0102_0304_0506_0708,
+        digest: std::array::from_fn(|i| 0x40 + u8::try_from(i).unwrap()),
+        failsafe_active,
+    }
+}
+
+#[test]
+fn held_is_what_the_status_reported() {
+    for failsafe_active in [false, true] {
+        let want = some_held(failsafe_active);
+        let mut r = rig(Saved::Missing);
+        assert_eq!(r.client.held(), None);
+        assert_eq!(r.turn(), Ok(()));
+        assert_eq!(r.client.held(), None);
+        r.ok();
+        assert_eq!(r.client.held(), None, "GET_STATUS is outstanding");
+        assert_eq!(r.answer(ST_OK, &held_body(1, want)), Ok(()));
+        assert_eq!(r.client.held(), Some(want));
+    }
+
+    // Generation 0 is reported too.
+    let r = after_status(Saved::Missing, 1);
+    let nothing = Held {
+        generation: 0,
+        digest: [0; 32],
+        failsafe_active: false,
+    };
+    assert_eq!(r.client.held(), Some(nothing));
+}
+
+#[test]
+fn a_status_that_fails_a_check_sets_nothing_held() {
+    let mut bad_bool = held_body(1, some_held(false));
+    bad_bool[10] = 2;
+    for body in [held_body(4, some_held(true)), bad_bool] {
+        let mut r = status_outstanding();
+        assert_eq!(r.deliver(status_resp(&body)), Err(Lost::BadResponse));
+        assert_eq!(r.client.held(), None);
+    }
+}
+
+#[test]
+fn a_later_commit_does_not_change_held() {
+    let want = Held {
+        generation: 0,
+        digest: [0; 32],
+        failsafe_active: true,
+    };
+    let mut r = rig(saved_of(Kind::Present));
+    assert_eq!(r.turn(), Ok(()));
+    r.ok();
+    assert_eq!(r.answer(ST_OK, &held_body(2, want)), Ok(()));
+    for _ in 0..4 {
+        r.ok();
+    }
+    assert_eq!(r.last_op(), OP_SYNC_COMMIT);
+    assert_eq!(r.answer(ST_OK, &minimal_commit()), Ok(()));
+    assert_eq!(r.client.phase(), Phase::Steady);
+    assert_eq!(r.client.held(), Some(want));
+}
+
+#[test]
+fn a_helper_that_holds_a_ruleset_is_only_pinged() {
+    for table_state in 1..=3 {
+        for kind in [Kind::Present, Kind::Missing, Kind::Invalid] {
+            let case = format!("{table_state} {kind:?}");
+            let mut r = rig(saved_of(kind));
+            assert_eq!(r.turn(), Ok(()));
+            r.ok();
+            let body = held_body(table_state, some_held(false));
+            assert_eq!(r.answer(ST_OK, &body), Ok(()), "{case}");
+            assert_eq!(r.delta, 0, "{case}");
+            assert_eq!(r.client.phase(), Phase::Steady, "{case}");
+            assert_eq!(r.take(), None, "{case}");
+
+            for n in 1..=2 {
+                r.at(START + HEARTBEAT_INTERVAL.0 * n);
+                assert_eq!(r.turn(), Ok(()), "{case}");
+                assert_eq!(r.delta, 1, "{case}");
+                assert_eq!(r.last_op(), OP_PING, "{case}");
+                assert_eq!(r.answer(ST_OK, &[]), Ok(()), "{case}");
+                assert_eq!(r.delta, 0, "{case}");
+                assert_eq!(r.take(), None, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_held_ruleset_does_not_excuse_a_bad_table_state() {
+    let mut r = status_outstanding();
+    let body = held_body(4, some_held(false));
+    assert_eq!(r.deliver(status_resp(&body)), Err(Lost::BadResponse));
 }
 
 #[test]
@@ -776,13 +999,13 @@ fn reload_commit_ok_is_recorded() {
 }
 
 #[test]
-fn an_answer_that_ends_the_process_is_recorded() {
+fn an_answer_that_ends_the_connection_is_recorded() {
     let mut r = rig(Saved::Missing);
     assert_eq!(r.turn(), Ok(()));
-    // BAD_VERSION as an error response, with an all-zero session ID.
-    let m = resp(0xff, ZERO16, 1, (2, 0, 0), &[]);
-    assert_eq!(r.deliver(m), Err(Exit::ClientResponse));
-    let want = ans(Phase::Hello, Operation::Hello, 2, 0, 0);
+    // BAD_OPERATION as an error response, with an all-zero session ID.
+    let m = resp(0xff, ZERO16, 1, (3, 0, 0), &[]);
+    assert_eq!(r.deliver(m), Err(Lost::BadResponse));
+    let want = ans(Phase::Hello, Operation::Hello, 3, 0, 0);
     assert_eq!(r.take(), Some(want));
     assert_eq!(r.take(), None);
 }
@@ -792,13 +1015,13 @@ fn a_response_failing_the_checks_records_nothing() {
     // (a) status 13.
     let mut r = after_status(Saved::Missing, 2);
     let result = r.answer3((13, 0, 0), &[]);
-    assert_eq!(result, Err(Exit::ClientResponse));
+    assert_eq!(result, Err(Lost::BadResponse));
     assert_eq!(r.take(), None);
 
     // (b) REJECTED with reason 0.
     let mut r = after_status(saved_of(Kind::Present), 2);
     let result = r.answer3((ST_REJECTED, 0, 0), &[]);
-    assert_eq!(result, Err(Exit::ClientResponse));
+    assert_eq!(result, Err(Lost::BadResponse));
     assert_eq!(r.take(), None);
 
     // (c) a valid OK response delivered with the truncated flag.
@@ -806,7 +1029,7 @@ fn a_response_failing_the_checks_records_nothing() {
     let m = r.reply((ST_OK, 0, 0), &[]);
     let t = transport(true, false, false);
     r.io.inbox.push_back(Scripted::Message(m, t));
-    assert_eq!(r.turn(), Err(Exit::ClientResponse));
+    assert_eq!(r.turn(), Err(Lost::BadResponse));
     assert_eq!(r.take(), None);
 }
 
@@ -820,11 +1043,11 @@ fn at_most_two_answers_are_held_oldest_first() {
     r.expect_sent(0);
     assert_eq!(r.client.phase(), Phase::Steady);
     // (3) A PING after the heartbeat interval answers BAD_STATE, which ends
-    // the process. Nothing was taken in between.
+    // the connection. Nothing was taken in between.
     r.at(START + HEARTBEAT_INTERVAL.0);
     assert_eq!(r.turn(), Ok(()));
     assert_eq!(r.last_op(), OP_PING);
-    assert_eq!(r.answer(ST_BAD_STATE, &[]), Err(Exit::ClientResponse));
+    assert_eq!(r.answer(ST_BAD_STATE, &[]), Err(Lost::BadResponse));
 
     let phase = Phase::StartupComplete(StartupReason::RulesetInvalid);
     let second = ans(phase, Operation::StartupComplete, 7, 0, 0);

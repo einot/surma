@@ -1,4 +1,5 @@
-//! `NOTIFY_SOCKET` targets and notices (ADR 0004 D8).
+//! `NOTIFY_SOCKET` targets and notices (ADR 0004 D8; ADR 0005 "Behaviour per
+//! call").
 
 #![allow(
     dead_code,
@@ -10,7 +11,10 @@
     clippy::arithmetic_side_effects
 )]
 
-use surma_agent_core::{Notice, NotifyTarget, notify_target};
+use std::borrow::Cow;
+
+use surma_agent_core::{Notice, NotifyTarget, ServiceStatus, notify_target};
+use surma_nft::Millis;
 
 fn target(value: &[u8]) -> Option<NotifyTarget> {
     notify_target(Some(value))
@@ -54,8 +58,69 @@ fn notify_targets() {
     }
 }
 
+/// The datagram of `notice`, which must be `want` and must not be allocated.
+fn assert_borrowed(notice: Notice, want: &[u8]) {
+    let got = notice.datagram();
+    assert_eq!(&*got, want, "{notice:?}");
+    assert!(matches!(got, Cow::Borrowed(_)), "{notice:?}");
+}
+
 #[test]
 fn notices() {
-    assert_eq!(Notice::Ready.datagram(), &b"READY=1"[..]);
-    assert_eq!(Notice::Watchdog.datagram(), &b"WATCHDOG=1"[..]);
+    assert_borrowed(Notice::Ready, b"READY=1");
+    assert_borrowed(Notice::Watchdog, b"WATCHDOG=1");
+}
+
+#[test]
+fn status_notices_carry_the_fixed_texts() {
+    let rows: [(ServiceStatus, &[u8]); 8] = [
+        (
+            ServiceStatus::UnprotectedNoHostId,
+            b"STATUS=UNPROTECTED, and no usable host-id: every ruleset is refused",
+        ),
+        (
+            ServiceStatus::Unprotected,
+            b"STATUS=UNPROTECTED, the rules are missing or cannot be confirmed",
+        ),
+        (
+            ServiceStatus::NoHostId,
+            b"STATUS=rules in place, but no usable host-id: every ruleset is refused",
+        ),
+        (ServiceStatus::Failsafe, b"STATUS=failsafe active"),
+        (
+            ServiceStatus::NotHeld,
+            b"STATUS=rules in place, but no ruleset held: changes are not repaired",
+        ),
+        (
+            ServiceStatus::AgentVersion,
+            b"STATUS=protected, surma-agent has another protocol version",
+        ),
+        (
+            ServiceStatus::WaitingForAgent,
+            b"STATUS=protected, waiting for surma-agent",
+        ),
+        (
+            ServiceStatus::AgentConnected,
+            b"STATUS=protected, surma-agent connected",
+        ),
+    ];
+    for (status, want) in rows {
+        assert_borrowed(Notice::Status(status), want);
+    }
+}
+
+#[test]
+fn extend_start_gives_the_time_in_microseconds() {
+    let rows: [(u64, &[u8]); 4] = [
+        (1, b"EXTEND_TIMEOUT_USEC=1000"),
+        (45_000, b"EXTEND_TIMEOUT_USEC=45000000"),
+        (315_000, b"EXTEND_TIMEOUT_USEC=315000000"),
+        // The multiplication saturates.
+        (u64::MAX, b"EXTEND_TIMEOUT_USEC=18446744073709551615"),
+    ];
+    for (millis, want) in rows {
+        let got = Notice::ExtendStart(Millis(millis)).datagram();
+        assert_eq!(&*got, want, "{millis}");
+        assert!(matches!(got, Cow::Owned(_)), "{millis}");
+    }
 }

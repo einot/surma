@@ -1,6 +1,6 @@
 //! The binary's pure decisions (ADR 0004 D6 steps 1-2, D10 Logging and Lines,
-//! A46): `poll_timeout`, `answer_priority`, `Answer`'s `Display` and
-//! `NoticeLog`.
+//! A46; ADR 0005 "Behaviour per call"): `poll_timeout`, `answer_priority`,
+//! `Answer`'s `Display` and `NoticeLog`.
 
 #![allow(
     dead_code,
@@ -15,7 +15,9 @@
 mod common;
 
 use common::*;
-use surma_agent_core::{Answer, Notice, NoticeLog, Phase, answer_priority, poll_timeout};
+use surma_agent_core::{
+    Answer, Notice, NoticeLog, Phase, ServiceStatus, answer_priority, poll_timeout,
+};
 use surma_ipc::{Operation, StartupReason};
 use surma_nft::Millis;
 
@@ -152,15 +154,70 @@ fn notice_log_reports_ready_eagain_once() {
     }
 }
 
+/// One kind of notice that is logged once per run of failures, as two notices
+/// of that kind that differ in their value or text where the kind has one.
+fn repeating_kinds() -> [(Notice, Notice); 3] {
+    [
+        (
+            Notice::ExtendStart(Millis(75_000)),
+            Notice::ExtendStart(Millis(74_900)),
+        ),
+        (Notice::Watchdog, Notice::Watchdog),
+        (
+            Notice::Status(ServiceStatus::Unprotected),
+            Notice::Status(ServiceStatus::AgentConnected),
+        ),
+    ]
+}
+
 #[test]
-fn notice_log_reports_every_watchdog_failure() {
-    let mut log = NoticeLog::new();
-    for _ in 0..3 {
-        assert_eq!(log.priority(Notice::Watchdog, 11), Some(4));
+fn notice_log_reports_the_first_failure_of_a_kind_until_it_is_sent() {
+    for (first, other) in repeating_kinds() {
+        let mut log = NoticeLog::new();
+        assert_eq!(log.priority(first, 11), Some(4), "{first:?}");
+        assert_eq!(log.priority(first, 11), None, "{first:?}");
+        assert_eq!(log.priority(first, 111), None, "{first:?}");
+        assert_eq!(log.priority(other, 11), None, "{other:?}");
+        assert_eq!(log.priority(other, 111), None, "{other:?}");
+
+        log.sent(other);
+        assert_eq!(log.priority(first, 111), Some(4), "{first:?}");
+        assert_eq!(log.priority(first, 11), None, "{first:?}");
+
+        // A failure of this kind does not use up the once-only READY line.
+        assert_eq!(log.priority(Notice::Ready, 11), Some(4), "{first:?}");
     }
-    assert_eq!(log.priority(Notice::Watchdog, 111), Some(4));
-    // A Watchdog failure does not use up the once-only READY line.
+}
+
+#[test]
+fn notice_log_counts_the_kinds_apart() {
+    let kinds = repeating_kinds();
+    for (i, (kind, _)) in kinds.iter().enumerate() {
+        let mut log = NoticeLog::new();
+        for (each, _) in kinds {
+            assert_eq!(log.priority(each, 11), Some(4), "{each:?}");
+        }
+        // `sent` of one kind brings back the line of that kind only.
+        log.sent(*kind);
+        for (j, (each, _)) in kinds.iter().enumerate() {
+            let want = if i == j { Some(4) } else { None };
+            assert_eq!(log.priority(*each, 11), want, "{kind:?} then {each:?}");
+        }
+        // `sent(Ready)` changes nothing.
+        log.sent(Notice::Ready);
+        for (each, _) in kinds {
+            assert_eq!(log.priority(each, 11), None, "{each:?}");
+        }
+    }
+}
+
+#[test]
+fn notice_log_keeps_the_ready_line_once_after_ready_is_sent() {
+    let mut log = NoticeLog::new();
     assert_eq!(log.priority(Notice::Ready, 11), Some(4));
+    log.sent(Notice::Ready);
+    assert_eq!(log.priority(Notice::Ready, 11), None);
+    assert_eq!(log.priority(Notice::Ready, 111), Some(3));
 }
 
 #[test]

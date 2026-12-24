@@ -1,13 +1,17 @@
 //! The minimal Network Agent: HELLO, GET_STATUS, then the restore, the
-//! reload or STARTUP_COMPLETE, then the heartbeat (ADR 0004 D7;
+//! reload or STARTUP_COMPLETE, then the heartbeat (ADR 0004 D7; ADR 0005 D5;
 //! docs/linux-agent-security-spec.md §16, §17, §19, §21, §22, §41, §42).
 
 use surma_ipc as ipc;
 use surma_nft::Millis;
 
-use crate::{ChannelIo, Exit, Received, Saved, after};
+use crate::{ChannelIo, Received, Saved, after};
+
+/// Linux `EMSGSIZE`: the errno of a received length beyond the buffer.
+const EMSGSIZE: u16 = 90;
 
 const OK: u8 = ipc::StatusCode::Ok.code();
+const BAD_VERSION: u8 = ipc::StatusCode::BadVersion.code();
 const BAD_MESSAGE: u8 = ipc::StatusCode::BadMessage.code();
 const BAD_STATE: u8 = ipc::StatusCode::BadState.code();
 const BAD_PAYLOAD: u8 = ipc::StatusCode::BadPayload.code();
@@ -25,11 +29,13 @@ const ABSENT: u8 = ipc::TableState::Absent as u8;
 const OUTDATED: u8 = ipc::TableState::SchemaOutdated as u8;
 
 /// Offsets in the §19 `Status` body.
+const STATUS_GENERATION: usize = 0;
 const STATUS_ENFORCEMENT_MODE: usize = 8;
 const STATUS_TABLE_STATE: usize = 9;
 const STATUS_PROTECTED: usize = 10;
 const STATUS_FAILSAFE_ACTIVE: usize = 11;
 const STATUS_DRIFT_DETECTED: usize = 16;
+const STATUS_DIGEST: usize = 23;
 
 /// The size of the `Hello` payload (§19).
 const HELLO_SIZE: usize = ipc::Operation::Hello.payload_size();
@@ -77,6 +83,51 @@ pub struct Answer {
     pub detail: u16,
 }
 
+/// Why the connection to the helper ended (ADR 0005 D5; spec §16, §17, §41).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// End of file: the helper closed the connection.
+    Closed,
+    /// A receive failed with this errno; `EMSGSIZE` also for a message longer
+    /// than the buffer.
+    RecvFailed(u16),
+    /// A send failed with this errno.
+    SendFailed(u16),
+    /// No response within `HEARTBEAT_TIMEOUT` of the request.
+    NoAnswer,
+    /// A response failed a check, or its status is not one the phase allows.
+    BadResponse,
+    /// The helper speaks another protocol version (ADR 0005 D5, Version
+    /// mismatch).
+    Version,
+}
+
+impl Lost {
+    /// How long after the end of the connection the next connect is made:
+    /// `VERSION_RETRY_INTERVAL` after [`Lost::Version`], otherwise
+    /// `RECONNECT_INTERVAL` (ADR 0005 D5).
+    pub const fn retry_after(self) -> Millis {
+        match self {
+            Lost::Version => crate::VERSION_RETRY_INTERVAL,
+            Lost::Closed
+            | Lost::RecvFailed(_)
+            | Lost::SendFailed(_)
+            | Lost::NoAnswer
+            | Lost::BadResponse => crate::RECONNECT_INTERVAL,
+        }
+    }
+}
+
+/// What the helper reported in the last `GET_STATUS` (ADR 0005 D5; spec §19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// `active_generation`; 0 if the helper holds no ruleset.
+    pub generation: u64,
+    /// The digest reported with it.
+    pub digest: [u8; 32],
+    pub failsafe_active: bool,
+}
+
 /// A response that passed the checks (§17).
 struct Checked<'m> {
     status: u8,
@@ -85,7 +136,8 @@ struct Checked<'m> {
     body: &'m [u8],
 }
 
-/// The minimal Network Agent (ADR 0004 D7).
+/// The minimal Network Agent (ADR 0004 D7). One `Client` is one connection
+/// and is never reused (ADR 0005 D5).
 pub struct Client {
     session_id: [u8; 16],
     saved: Saved,
@@ -93,6 +145,8 @@ pub struct Client {
     digest: Option<[u8; 32]>,
     /// Answers not yet taken, oldest first (ADR 0004 D7 Answers).
     answers: [Option<Answer>; 2],
+    /// From the last checked `GET_STATUS` response (ADR 0005 D5).
+    held: Option<Held>,
     phase: Phase,
     /// The index of the saved ruleset's next message (Restore, Reload).
     next_message: usize,
@@ -118,6 +172,7 @@ impl Client {
             saved,
             digest,
             answers: [None; 2],
+            held: None,
             phase: Phase::Hello,
             next_message: 0,
             next_request_id: 1,
@@ -131,21 +186,25 @@ impl Client {
     /// (ADR 0004 D7, "Behaviour per call"). A checked response whose status
     /// is not OK, or that answers `SYNC_COMMIT` or `STARTUP_COMPLETE`, is
     /// recorded for [`Client::take_answer`] (ADR 0004 D7 Answers).
-    pub fn turn(&mut self, io: &mut dyn ChannelIo) -> Result<(), Exit> {
+    ///
+    /// `Err` means that the connection has ended, and why (ADR 0005 D5). The
+    /// caller then takes the answers still recorded, drops the `Client` and
+    /// closes the descriptor; it does not call `turn` again.
+    pub fn turn(&mut self, io: &mut dyn ChannelIo) -> Result<(), Lost> {
         let mut buf = [0u8; ipc::MAX_IPC_MESSAGE];
         match io.recv(&mut buf) {
             Ok(Received::Message { len, transport }) => {
-                let message = buf.get(..len).ok_or(Exit::ChannelFailed)?;
+                let message = buf.get(..len).ok_or(Lost::RecvFailed(EMSGSIZE))?;
                 self.receive(message, transport)?;
             }
             Ok(Received::Nothing) => {}
-            Ok(Received::Closed) => return Err(Exit::ChannelClosed),
-            Err(_) => return Err(Exit::ChannelFailed),
+            Ok(Received::Closed) => return Err(Lost::Closed),
+            Err(errno) => return Err(Lost::RecvFailed(errno)),
         }
         if let Some(request) = self.outstanding {
             let deadline = after(request.sent, crate::HEARTBEAT_TIMEOUT);
             if io.now() >= deadline {
-                return Err(Exit::ClientResponse);
+                return Err(Lost::NoAnswer);
             }
             return Ok(());
         }
@@ -167,6 +226,13 @@ impl Client {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// What the helper reported in the last `GET_STATUS` response that passed
+    /// the checks, and `None` before the first. A later commit does not change
+    /// it (ADR 0005 D5).
+    pub fn held(&self) -> Option<Held> {
+        self.held
     }
 
     /// Removes and returns the oldest recorded answer (ADR 0004 D7 Answers).
@@ -192,14 +258,18 @@ impl Client {
     }
 
     /// A received message: it must answer the outstanding request and pass
-    /// the checks; then the phase moves on (ADR 0004 D7).
-    fn receive(&mut self, message: &[u8], transport: ipc::Transport) -> Result<(), Exit> {
-        let request = self.outstanding.take().ok_or(Exit::ClientResponse)?;
+    /// the checks; then the phase moves on (ADR 0004 D7). Another protocol
+    /// version is judged before everything else (ADR 0005 D5).
+    fn receive(&mut self, message: &[u8], transport: ipc::Transport) -> Result<(), Lost> {
+        if other_version(message) {
+            return Err(Lost::Version);
+        }
+        let request = self.outstanding.take().ok_or(Lost::BadResponse)?;
         if transport != ipc::Transport::CLEAN {
-            return Err(Exit::ClientResponse);
+            return Err(Lost::BadResponse);
         }
         let checked = self.check(&request, message);
-        let checked = checked.ok_or(Exit::ClientResponse)?;
+        let checked = checked.ok_or(Lost::BadResponse)?;
         let logged = matches!(
             request.operation,
             ipc::Operation::SyncCommit | ipc::Operation::StartupComplete
@@ -220,13 +290,13 @@ impl Client {
 
     /// The branch table and the Restore, Reload and STARTUP_COMPLETE rules
     /// (ADR 0004 D7 Sequence). A status not named for the phase is
-    /// `ClientResponse`.
+    /// `BadResponse`.
     fn next_phase(
         &mut self,
         operation: ipc::Operation,
         status: u8,
         body: &[u8],
-    ) -> Result<Phase, Exit> {
+    ) -> Result<Phase, Lost> {
         let commit = operation == ipc::Operation::SyncCommit;
         let phase = match (self.phase, status) {
             (Phase::Hello, OK) => Phase::Status,
@@ -234,7 +304,7 @@ impl Client {
             (Phase::Restore | Phase::Reload, OK) if commit => Phase::Steady,
             (phase @ (Phase::Restore | Phase::Reload), OK) => {
                 let next = self.next_message.checked_add(1);
-                self.next_message = next.ok_or(Exit::ClientResponse)?;
+                self.next_message = next.ok_or(Lost::BadResponse)?;
                 phase
             }
             // The helper has already discarded the staging (spec §23).
@@ -243,17 +313,24 @@ impl Client {
             // BAD_STATE can occur (spec §42 Failsafe at startup).
             (Phase::StartupComplete(_), OK | BAD_STATE) => Phase::Steady,
             (Phase::Steady, OK) => Phase::Steady,
-            _ => return Err(Exit::ClientResponse),
+            _ => return Err(Lost::BadResponse),
         };
         Ok(phase)
     }
 
-    /// Step 2 of the sequence: branch on `table_state` and the saved file.
-    fn branch(&mut self, status: &[u8]) -> Result<Phase, Exit> {
+    /// Step 2 of the sequence: records what the helper holds. If it holds a
+    /// ruleset, nothing is left to offer (ADR 0005 D5); otherwise branch on
+    /// `table_state` and the saved file (ADR 0004 D7).
+    fn branch(&mut self, status: &[u8]) -> Result<Phase, Lost> {
+        let held = held_from(status).ok_or(Lost::BadResponse)?;
+        self.held = Some(held);
+        if held.generation != 0 {
+            return Ok(Phase::Steady);
+        }
         let restore = match status.get(STATUS_TABLE_STATE).copied() {
             Some(PRESENT) => false,
             Some(ABSENT | OUTDATED) => true,
-            _ => return Err(Exit::ClientResponse),
+            _ => return Err(Lost::BadResponse),
         };
         self.next_message = 0;
         let phase = match (&self.saved, restore) {
@@ -336,7 +413,7 @@ impl Client {
 
     /// Sends the phase's next request if one is due (ADR 0004 D7). In
     /// Steady, a PING is due at `last_send + HEARTBEAT_INTERVAL`.
-    fn send_next(&mut self, io: &mut dyn ChannelIo) -> Result<(), Exit> {
+    fn send_next(&mut self, io: &mut dyn ChannelIo) -> Result<(), Lost> {
         if self.phase == Phase::Steady {
             let due = after(self.last_send, crate::HEARTBEAT_INTERVAL);
             if io.now() < due {
@@ -346,9 +423,9 @@ impl Client {
         let request_id = self.next_request_id;
         let mut buf = [0u8; ipc::MAX_IPC_MESSAGE];
         let encoded = self.encode_next(request_id, &mut buf);
-        let (operation, len) = encoded.ok_or(Exit::ClientResponse)?;
-        let message = buf.get(..len).ok_or(Exit::ClientResponse)?;
-        io.send(message).map_err(|_| Exit::ChannelFailed)?;
+        let (operation, len) = encoded.ok_or(Lost::BadResponse)?;
+        let message = buf.get(..len).ok_or(Lost::BadResponse)?;
+        io.send(message).map_err(Lost::SendFailed)?;
         let sent = io.now();
         self.outstanding = Some(Outstanding {
             operation,
@@ -357,7 +434,7 @@ impl Client {
         });
         self.last_send = sent;
         let next = request_id.checked_add(1);
-        self.next_request_id = next.ok_or(Exit::ClientResponse)?;
+        self.next_request_id = next.ok_or(Lost::BadResponse)?;
         Ok(())
     }
 
@@ -438,6 +515,25 @@ fn encode(
 fn field<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
     let end = offset.checked_add(N)?;
     bytes.get(offset..end)?.try_into().ok()
+}
+
+/// Whether a response shows that the helper speaks another protocol version:
+/// its first byte is not `PROTOCOL_VERSION`, or its status, the first byte
+/// after the header, is `BAD_VERSION` (ADR 0005 D5). A byte the message is
+/// too short for shows nothing.
+fn other_version(message: &[u8]) -> bool {
+    let version = message.first().copied();
+    let status = message.get(ipc::HEADER_SIZE).copied();
+    version.is_some_and(|version| version != ipc::PROTOCOL_VERSION) || status == Some(BAD_VERSION)
+}
+
+/// What a checked §19 `Status` body says the helper holds.
+fn held_from(status: &[u8]) -> Option<Held> {
+    Some(Held {
+        generation: u64::from_le_bytes(field(status, STATUS_GENERATION)?),
+        digest: field(status, STATUS_DIGEST)?,
+        failsafe_active: *status.get(STATUS_FAILSAFE_ACTIVE)? == 1,
+    })
 }
 
 /// The size of the `OK` body of the operation's response (§19).

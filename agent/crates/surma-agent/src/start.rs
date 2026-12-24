@@ -1,6 +1,7 @@
 //! `run()` on Linux: the start order and the combined loop (ADR 0004 D3, D4
-//! Reasons, D6, D7 Answers, D8, D9, D10, A45, A46, A47; ADR 0005 D2, D7, U13;
-//! docs/linux-agent-security-spec.md §4, §9, §37, §41, §44, §53, §54).
+//! Reasons, D6, D7 Answers, D8, D9, D10, A45, A46, A47; ADR 0005 D2, D5, D6,
+//! D7, U13; docs/linux-agent-security-spec.md §4, §9, §37, §41, §44, §53,
+//! §54).
 
 use std::os::unix::ffi::OsStrExt;
 
@@ -23,6 +24,11 @@ type Backend = nft::NftBackend<Kernel>;
 
 /// D3 in order; returns the exit that ended the process.
 pub(crate) fn start() -> Exit {
+    // Before everything else: the boot wait limit counts from the start of
+    // the process (ADR 0005 D6).
+    let clock = Clock::new();
+    let started = clock.now();
+
     // Step 1.
     if std::env::args_os().nth(1).is_some() {
         return Exit::Usage;
@@ -63,7 +69,6 @@ pub(crate) fn start() -> Exit {
             return Exit::Configuration;
         }
     };
-    // boot_wait_limit has been checked; it is used from step 2b of #29 on.
     if inputs.helper.is_none() {
         log::config_defaults(crate::InputFile::HelperConf);
     }
@@ -77,6 +82,9 @@ pub(crate) fn start() -> Exit {
         log::input_error(&error);
         return Exit::Configuration;
     }
+    // For the helper loop; `helper_config` consumes the inputs (ADR 0005 D6).
+    let host_id = inputs.host_id.is_some();
+    let boot_wait_limit = inputs.helper.unwrap_or_default().boot_wait_limit;
     let (host, config) = match agent::helper_config(inputs, agent_uid, DEFAULT_LIMITS) {
         Ok(pair) => pair,
         Err(error) => {
@@ -151,15 +159,15 @@ pub(crate) fn start() -> Exit {
             return Exit::IpcSetup;
         }
     };
-    let clock = Clock::new();
     let client = match agent::Client::new(session_id, saved, clock.now()) {
         Some(client) => client,
         // `session_id` is never all zero.
         None => return Exit::IpcSetup,
     };
 
-    // Step 8: the helper's heartbeat timer starts here (spec §41).
-    let helper = agent::HelperLoop::new(machine, backend, clock.now());
+    // Step 8: the helper's heartbeat timer starts in the first
+    // `combined_step`, which connects the helper (spec §41; ADR 0005 D5).
+    let helper = agent::HelperLoop::new(machine, backend, host_id, started, boot_wait_limit);
     let helper_io = HelperSide {
         channel: helper_end,
         notifier,
@@ -174,8 +182,8 @@ pub(crate) fn start() -> Exit {
 }
 
 /// D6: poll the three descriptors, then `combined_step`, then log the
-/// client's answers (D7 Answers), then a fatal backend's kind (A47).
-/// Returns the first `Err`.
+/// client's answers (D7 Answers), then that the boot wait limit was reached
+/// (ADR 0005 D6), then a fatal backend's kind (A47). Returns the first `Err`.
 fn combined_loop(
     mut helper: agent::HelperLoop<Backend>,
     mut client: agent::Client,
@@ -184,7 +192,7 @@ fn combined_loop(
 ) -> Exit {
     loop {
         let now = helper_io.clock.now();
-        let millis = agent::poll_timeout(helper.wake_at(), client.wake_at(), now);
+        let millis = agent::poll_timeout(helper.wake_at(now), client.wake_at(), now);
         let timeout = timespec(millis);
         let events_ready = {
             let events = helper.backend().kernel().event_socket();
@@ -218,6 +226,14 @@ fn combined_loop(
         while let Some(answer) = client.take_answer() {
             let priority = agent::answer_priority(&answer);
             log::line(priority, format_args!("answer {answer}"));
+        }
+        // Also after a step that failed (ADR 0005 D6, D7).
+        if let Some(protected) = helper.take_limit_reached() {
+            let protected = u8::from(protected);
+            log::line(
+                log::ERROR,
+                format_args!("boot_wait_limit_reached protected={protected}"),
+            );
         }
         if let Err(exit) = result {
             let fatal = helper.backend().fatal();
@@ -272,7 +288,7 @@ struct HelperSide<'c> {
     channel: Channel,
     notifier: Option<Notifier>,
     clock: &'c Clock,
-    /// Which failed notices are logged (ADR 0004 D10, A46).
+    /// Which failed notices are logged (ADR 0004 D10, A46; ADR 0005 D6).
     notices: agent::NoticeLog,
 }
 
@@ -299,15 +315,18 @@ impl agent::ChannelIo for HelperSide<'_> {
 }
 
 impl agent::HelperIo for HelperSide<'_> {
-    /// Sends the notice, logging a failure before returning it. With no
-    /// notify socket nothing is sent and nothing fails (ADR 0004 D8, D10).
+    /// Sends the notice, logging a failure before returning it. After a
+    /// success the next failure of that kind is logged again (ADR 0005 D6).
+    /// With no notify socket nothing is sent and nothing fails (ADR 0004 D8,
+    /// D10).
     fn notify(&mut self, notice: Notice) -> Result<(), u16> {
         let result = match self.notifier.as_mut() {
             Some(notifier) => notifier.send(notice),
             None => return Ok(()),
         };
-        if let Err(errno) = result {
-            self.log_failure(notice, errno);
+        match result {
+            Ok(()) => self.notices.sent(notice),
+            Err(errno) => self.log_failure(notice, errno),
         }
         result
     }
@@ -315,11 +334,14 @@ impl agent::HelperIo for HelperSide<'_> {
 
 impl HelperSide<'_> {
     /// The `notify_failed` line at the level [`agent::NoticeLog::priority`]
-    /// gives, or no line (ADR 0004 D10, A46).
+    /// gives, or no line. It names the kind only, not the value or the text
+    /// (ADR 0004 D10, A46; ADR 0005 D7).
     fn log_failure(&mut self, notice: Notice, errno: u16) {
         let name = match notice {
             Notice::Ready => "READY",
+            Notice::ExtendStart(_) => "EXTEND_TIMEOUT",
             Notice::Watchdog => "WATCHDOG",
+            Notice::Status(_) => "STATUS",
         };
         if let Some(priority) = self.notices.priority(notice, errno) {
             log::line(
