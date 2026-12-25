@@ -1081,9 +1081,9 @@ netlink, never executes programs, and touches no nftables table
 other than inet surma. The spec defines the capability, seccomp,
 Landlock and systemd requirements.
 
-This describes the target. The code on main has the two services as
-programs, without their systemd units, Landlock or seccomp. They must
-not be shipped before those are done (spec §57).
+This describes the target. The code on main has the two services and
+surma-host-id as programs, without their systemd units, Landlock or
+seccomp. They must not be shipped before those are done (spec §57).
 
 ### 8.2 Responsibilities
 
@@ -4653,14 +4653,23 @@ extra group.
 No status files are written: systemctl status surma-helper shows the
 host's state, and so does the controller.
 
-This describes the target. The code on main has the programs
-surma-agent and surma-helper. The helper reads surma.conf,
+A configuration management tool may put /etc/surma and everything in
+it in place before the first start; surma-host-id then only adds
+identity/host-id. identity/ must exist with the owner, group and
+mode above: the program does not create it, and creates no ID if it
+is missing or fails the check. Whether the package or the tool
+creates it is still open (issue #30). A host-id supplied in advance
+is kept and must be a different one on every host (spec §9).
+
+This describes the target. The code on main has all three programs.
+surma-host-id creates identity/host-id, through a temporary file
+beside it, and writes nothing else. The helper reads surma.conf,
 helper.conf, failsafe.conf, ruleset-keys/ and identity/host-id. The
 Network Agent reads only surma.conf, agent.conf and ruleset.bin so
 far, and writes none of the files above; it will read host-id with
-issue #37. Still missing are surma-host-id (issue #29), so nothing
-creates host-id yet, and the systemd units with the users, groups
-and directories (issue #30).
+issue #37. Still missing are the systemd units with the users,
+groups and directories (issue #30). Until then nothing starts
+surma-host-id on a host, so no host gets a host-id.
 
 There are no nftables ruleset files: the helper builds rules
 through netlink from memory, and restores come from ruleset.bin.

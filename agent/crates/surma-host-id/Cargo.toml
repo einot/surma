@@ -1,0 +1,15 @@
+[package]
+name = "surma-host-id"
+version = "0.1.0"
+description = "Creates the host ID once (ADR 0005 D8)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+surma-agent-core = { path = "../surma-agent-core", version = "=0.1.0" }
+surma-agent-io = { path = "../surma-agent-io", version = "=0.1.0" }
+
+[lints]
+workspace = true

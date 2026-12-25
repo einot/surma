@@ -251,20 +251,21 @@ jobs:
             env "PATH=$PATH" "HOME=$HOME" \
             cargo test --locked --offline --workspace -- --include-ignored --skip whole_program_
 
-      # The built surma-helper and surma-agent, each started with its own user
-      # and privileges (ADR 0005, Test plan). Root is needed to become those
-      # users, to own /etc/surma, /run/surma and /var/lib/surma, and to make
-      # the listening socket. cargo
-      # does not run as root: only the built test programs that contain such
-      # tests do, with setpriv, unshare and nft, in a private network
-      # namespace. The step above skips these tests by name in the whole
-      # workspace, so this one looks for them in every test program and fails
-      # unless it finds exactly WHOLE_PROGRAM_TESTS. Change the number with the
-      # tests, here and in docs/development.md.
+      # The built surma-helper, surma-agent and surma-host-id, each started with
+      # its own user and privileges (ADR 0005, Test plan). Root is needed to
+      # become those users, to own /etc/surma, /run/surma and /var/lib/surma, to
+      # make the listening socket, and to start surma-host-id, which runs as
+      # root without any capability. cargo does not run as root: only the built
+      # test programs that contain such tests do, with setpriv, unshare, nft,
+      # and for surma-host-id sh and cat, in a private network namespace. The
+      # step above skips these tests by name in the whole workspace, so this one
+      # looks for them in every test program and fails unless it finds exactly
+      # WHOLE_PROGRAM_TESTS. Change the number with the tests, here and in
+      # docs/development.md.
       - name: Whole-program tests (root)
         env:
           CARGO_TERM_COLOR: never
-          WHOLE_PROGRAM_TESTS: 13
+          WHOLE_PROGRAM_TESTS: 15
         run: |
           out="$(cargo test --locked --offline --no-run --workspace 2>&1)" || {
             printf '%s\n' "$out"
