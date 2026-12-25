@@ -246,6 +246,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "surma-host-id"
+version = "0.1.0"
+dependencies = [
+ "surma-agent-core",
+ "surma-agent-io",
+]
+
+[[package]]
 name = "surma-ipc"
 version = "0.1.0"
 dependencies = [

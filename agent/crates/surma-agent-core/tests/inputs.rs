@@ -1052,6 +1052,7 @@ fn exit_codes() {
         (Exit::Configuration, 11),
         (Exit::KernelInit, 12),
         (Exit::IpcSetup, 13),
+        (Exit::HostIdFailed, 14),
         (Exit::ListenerFailed, 24),
         (Exit::BackendFatal, 30),
         (Exit::ReadyFailed, 31),
