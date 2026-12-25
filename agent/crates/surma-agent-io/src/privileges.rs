@@ -1,6 +1,7 @@
-//! Reading and reducing the privileges of the calling thread, and disabling
-//! core dumps (ADR 0005 D7, D11; docs/linux-agent-security-spec.md §10, §13).
-//! `surma-agent-core` judges what is read here.
+//! Reading, checking and reducing the privileges of the calling thread, and
+//! disabling core dumps (ADR 0005 D7, D11;
+//! docs/linux-agent-security-spec.md §10, §12, §13). `surma-agent-core` judges
+//! what is read here.
 
 use rustix::io::Errno;
 use rustix::process::{
@@ -11,8 +12,9 @@ use rustix::thread::{
     CapabilitySet, capabilities, capability_is_in_ambient_set, capability_is_in_bounding_set,
     clear_ambient_capability_set, no_new_privs, set_capabilities,
 };
-use surma_agent_core::Privileges;
+use surma_agent_core::{Exit, Privileges};
 
+use crate::log;
 use crate::sys::errno;
 
 /// `EPERM`, for a process that is still dumpable (ADR 0005 D7).
@@ -41,6 +43,58 @@ pub fn privileges() -> Result<Privileges, u16> {
         ambient: query_set(capability_is_in_ambient_set)?,
         bounding: query_set(capability_is_in_bounding_set)?,
     })
+}
+
+/// Reads the privileges and judges them with `ok`, which is one of the methods
+/// of [`Privileges`]; returns the UID. A failure is logged and is
+/// [`Exit::Environment`] (ADR 0005 D7 step 2; spec §10, §12, §13).
+pub fn check_privileges(ok: fn(&Privileges) -> bool) -> Result<u32, Exit> {
+    let found = match privileges() {
+        Ok(found) => found,
+        Err(errno) => {
+            log::failure("privileges_unreadable", errno);
+            return Err(Exit::Environment);
+        }
+    };
+    if !ok(&found) {
+        log_unexpected(&found);
+        return Err(Exit::Environment);
+    }
+    Ok(found.uid)
+}
+
+/// The `privileges_unexpected` line: the groups as [`group_list`] gives them,
+/// each capability set as 16 hexadecimal digits (ADR 0005 D7, Log lines).
+fn log_unexpected(found: &Privileges) {
+    log::line(
+        log::ERROR,
+        format_args!(
+            "privileges_unexpected uid={} euid={} gid={} egid={} groups={} no_new_privs={} \
+             effective={:016x} permitted={:016x} inheritable={:016x} ambient={:016x} \
+             bounding={:016x}",
+            found.uid,
+            found.euid,
+            found.gid,
+            found.egid,
+            group_list(&found.groups),
+            u8::from(found.no_new_privs),
+            found.effective,
+            found.permitted,
+            found.inheritable,
+            found.ambient,
+            found.bounding,
+        ),
+    );
+}
+
+/// Every group in decimal, in the order given, separated by commas, or `-` if
+/// there is none (ADR 0005 D7, Log lines).
+fn group_list(groups: &[u32]) -> String {
+    if groups.is_empty() {
+        return String::from("-");
+    }
+    let groups: Vec<String> = groups.iter().map(u32::to_string).collect();
+    groups.join(",")
 }
 
 /// Whether the parent process has a PID in this process's PID namespace. In a

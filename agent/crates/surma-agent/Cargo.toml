@@ -1,7 +1,7 @@
 [package]
 name = "surma-agent"
 version = "0.1.0"
-description = "Surma host agent, single-process build (ADR 0004)"
+description = "The Network Agent (ADR 0005)"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,8 +14,7 @@ surma-ipc = { path = "../surma-ipc", version = "=0.1.0" }
 surma-nft = { path = "../surma-nft", version = "=0.1.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-surma-nlsock = { path = "../surma-nlsock", version = "=0.1.0" }
-rustix = { workspace = true, features = ["event", "process"] }
+rustix = { workspace = true, features = ["event", "std"] }
 
 [lints]
 workspace = true

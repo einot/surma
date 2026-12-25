@@ -28,14 +28,14 @@ pub(crate) fn start() -> Exit {
 
     // Step 2: the state systemd gave, then the state without the inheritable
     // and ambient sets (spec §10, §13).
-    if let Err(exit) = check_privileges(Privileges::helper_start_ok) {
+    if let Err(exit) = surma_agent_io::check_privileges(Privileges::helper_start_ok) {
         return exit;
     }
     if let Err(errno) = surma_agent_io::clear_inheritable_and_ambient() {
         log::failure("privileges_not_cleared", errno);
         return Exit::Environment;
     }
-    let own_uid = match check_privileges(Privileges::helper_ok) {
+    let own_uid = match surma_agent_io::check_privileges(Privileges::helper_ok) {
         Ok(uid) => uid,
         Err(exit) => return exit,
     };
@@ -100,55 +100,4 @@ pub(crate) fn start() -> Exit {
     // first accept: into `serve`, after it has opened its sockets and before
     // its loop.
     crate::serve(listener, agent_uid, inputs, &target, clock)
-}
-
-/// Reads the privileges and judges them with `ok`; returns the UID. A failure
-/// is logged (ADR 0005 D7 step 2; spec §10, §13).
-fn check_privileges(ok: fn(&Privileges) -> bool) -> Result<u32, Exit> {
-    let found = match surma_agent_io::privileges() {
-        Ok(found) => found,
-        Err(errno) => {
-            log::failure("privileges_unreadable", errno);
-            return Err(Exit::Environment);
-        }
-    };
-    if !ok(&found) {
-        log_unexpected(&found);
-        return Err(Exit::Environment);
-    }
-    Ok(found.uid)
-}
-
-/// The `privileges_unexpected` line: the groups as [`group_list`] gives them,
-/// each capability set as 16 hexadecimal digits (ADR 0005 D7, Log lines).
-fn log_unexpected(found: &Privileges) {
-    log::line(
-        log::ERROR,
-        format_args!(
-            "privileges_unexpected uid={} euid={} gid={} egid={} groups={} no_new_privs={} \
-             effective={:016x} permitted={:016x} inheritable={:016x} ambient={:016x} \
-             bounding={:016x}",
-            found.uid,
-            found.euid,
-            found.gid,
-            found.egid,
-            group_list(&found.groups),
-            u8::from(found.no_new_privs),
-            found.effective,
-            found.permitted,
-            found.inheritable,
-            found.ambient,
-            found.bounding,
-        ),
-    );
-}
-
-/// Every group in decimal, in the order given, separated by commas, or `-` if
-/// there is none (ADR 0005 D7, Log lines).
-fn group_list(groups: &[u32]) -> String {
-    if groups.is_empty() {
-        return String::from("-");
-    }
-    let groups: Vec<String> = groups.iter().map(u32::to_string).collect();
-    groups.join(",")
 }

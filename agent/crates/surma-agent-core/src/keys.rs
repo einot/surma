@@ -1,5 +1,6 @@
-//! The entries of `/etc/surma/ruleset-keys/` and `/var/lib/surma/host-id`
-//! (docs/linux-agent-security-spec.md §9; ADR 0004 D4).
+//! The entries of `/etc/surma/ruleset-keys/` and
+//! `/etc/surma/identity/host-id` (docs/linux-agent-security-spec.md §9;
+//! ADR 0004 D4; ADR 0005 D2, D8).
 
 use surma_ipc::ruleset::PublicKey;
 

@@ -213,7 +213,6 @@ dependencies = [
  "surma-agent-io",
  "surma-ipc",
  "surma-nft",
- "surma-nlsock",
 ]
 
 [[package]]

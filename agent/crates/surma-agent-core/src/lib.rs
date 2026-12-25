@@ -11,12 +11,13 @@
 //! reach the clock, the channel and the notify socket only through
 //! [`ChannelIo`] and [`HelperIo`]. The loop's decisions about the poll
 //! timeout and the levels and text of its log lines are here too, so tests
-//! reach them (ADR 0004 A46).
+//! reach them (ADR 0004 A46). So are two judgements of the Network Agent:
+//! when its loop counts as hung ([`HangCheck`], ADR 0005 D6) and which failed
+//! connects are logged ([`ConnectLog`], ADR 0005 D4).
 //!
-//! Until step 4 of ADR 0005 one process runs both sides: [`combined_step`]
-//! gives the order of calls (ADR 0004 D6) and turns the end of the
-//! connection into the end of the process. [`AgentLoop`] is not used by that
-//! process.
+//! `surma-helper` runs [`HelperLoop`] and `surma-agent` runs [`AgentLoop`]; no
+//! program runs both sides (ADR 0005 D1, D5). [`combined_step`], which does
+//! (ADR 0004 D6), is used only by tests and goes in step 4b of ADR 0005.
 //!
 //! The crate performs no I/O, keeps no clock and logs nothing. Its errors are
 //! fixed kinds and line numbers, never text from a file (spec §36).
@@ -29,6 +30,8 @@ extern crate alloc;
 mod agent_loop;
 mod client;
 mod conf;
+mod connect_log;
+mod hang;
 mod helper;
 mod io;
 mod keys;
@@ -48,6 +51,8 @@ use surma_nft::Millis;
 pub use agent_loop::AgentLoop;
 pub use client::{Answer, Client, Held, Lost, Phase};
 pub use conf::{parse_agent_conf, parse_failsafe_conf, parse_helper_conf, parse_surma_conf};
+pub use connect_log::{ConnectFailure, ConnectLog};
+pub use hang::HangCheck;
 pub use helper::{Disconnect, HelperBackend, HelperLoop};
 pub use io::{ChannelIo, HelperIo, Received};
 pub use keys::{parse_host_id, parse_key_file, parse_key_name};
@@ -84,6 +89,13 @@ pub const VERSION_RETRY_INTERVAL: Millis = Millis(60_000);
 /// The longest time between two turns of the Network Agent's loop (ADR 0005
 /// D6).
 pub const BEAT_INTERVAL: Millis = Millis(10_000);
+/// How many looks in a row, one per second, must find the Network Agent's
+/// loop counter unchanged before the loop counts as hung (spec §4; ADR 0005
+/// D6).
+pub const HUNG_TICKS: u32 = 30;
+/// How often a failed connect is logged again while the same failure lasts
+/// (ADR 0005 D4).
+pub const CONNECT_LOG_INTERVAL: Millis = Millis(60_000);
 /// The largest `surma.conf`, `agent.conf`, `helper.conf` or `failsafe.conf`
 /// (ADR 0004 D4; ADR 0005 D2).
 pub const MAX_CONFIG_FILE: usize = 65_536;
@@ -154,21 +166,24 @@ pub enum Exit {
     /// service's privileges, its PID namespace, or disabling core dumps
     /// (ADR 0005 D7).
     Environment = 10,
-    /// The helper inputs, or `Host::new`; until step 4 of #29 also
-    /// `agent.conf`, the Network Agent's file (ADR 0005 D7).
+    /// The Helper: its inputs, except for the host ID, or `Host::new`. The
+    /// Network Agent: `/etc/surma` or `surma.conf`; an unusable `agent.conf`
+    /// does not end it (ADR 0005 D7).
     Configuration = 11,
     /// The netlink sockets, or `NftBackend::new` (the startup probe).
     KernelInit = 12,
-    /// The socketpair, or the session ID; also the Helper's listening socket
-    /// and its file (ADR 0005 D4).
+    /// The Helper: its listening socket or the socket's file (ADR 0005 D4). The
+    /// Network Agent: its watchdog thread cannot be started, or no session ID
+    /// can be drawn, also at a later connection (ADR 0005 D6, D7).
     IpcSetup = 13,
-    /// End of file on an IPC end (spec §16, §41).
+    /// End of file on an IPC end. No program returns 20 to 23 any more, only
+    /// [`combined_step`] does; they go in step 4b of ADR 0005 (D7).
     ChannelClosed = 20,
-    /// A receive or send error on an IPC end (spec §16).
+    /// A receive or send error on an IPC end. Goes in step 4b.
     ChannelFailed = 21,
-    /// The helper's heartbeat timer expired (spec §41).
+    /// The helper's heartbeat timer expired. Goes in step 4b.
     HelperHeartbeat = 22,
-    /// A client check failed, or a response timed out (spec §17, §41).
+    /// A client check failed, or a response timed out. Goes in step 4b.
     ClientResponse = 23,
     /// The Helper's listening socket is unusable (ADR 0005 D4).
     ListenerFailed = 24,
@@ -308,8 +323,8 @@ pub fn helper_config(
 ///
 /// The two ends are connected from the start, so a helper that is not yet
 /// connected is told so first; its heartbeat timer starts then (spec §41).
-/// Temporary, until step 4 of ADR 0005: the end of the connection still ends
-/// the process.
+/// Used only by tests, until step 4b of ADR 0005 removes it: in the programs
+/// the end of the connection ends neither process (ADR 0005 D5).
 pub fn combined_step<B: HelperBackend>(
     helper: &mut HelperLoop<B>,
     client: &mut Client,

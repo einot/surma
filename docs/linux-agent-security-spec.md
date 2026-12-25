@@ -27,9 +27,9 @@ The implementation language is Rust.
 
 ### Implementation status
 
-This specification describes the target. Until issue #29 is implemented, the code on `main` is the single process of ADR 0004: it runs both parts in one process, with one user, a socketpair and no separation, and exits when its channel fails. It reads `surma.conf`, `helper.conf` and `agent.conf` (§9) and `/var/lib/surma/host-id`. It exits also when `agent.conf` is missing or faulty. Readiness with the boot wait limit, the helper's status text and its watchdog messages already work as §4 describes.
+This specification describes the target. The code on `main` has the two services as separate programs, `surma-helper` and `surma-agent`. Each checks its user and capabilities (§10, §13), prevents core dumps, checks its peer on the socket (§16), and outlives the other (§41). Readiness with the boot wait limit, the helper's status text and its watchdog messages work as §4 describes, and the Network Agent watches itself.
 
-The Firewall Helper also exists as a program of its own, `surma-helper`, with the listening socket and the peer check (§16), the check of its user and capabilities (§10, §13), no core dumps, and connections that end and begin again (§41). It has no unit, Landlock or seccomp yet, and the single process does not use it. Neither program SHALL be shipped (§57). ADR 0005 lists what changes.
+Still missing are the program `surma-host-id` (issue #29), the systemd units with their users, file owners and sandboxing (§3, §4, §39), Landlock (§31) and seccomp (§28-§30). The Network Agent restores `ruleset.bin` but does not write it, and has no code that contacts the controller. Neither program SHALL be shipped (§57). ADR 0005, Implementation steps, lists what follows.
 
 ### Terms
 
@@ -3068,7 +3068,7 @@ every packet above a LOG_DROP rule's log rate is dropped (Tier 3)
 
 ### Agent process tests (ADR 0004, ADR 0005)
 
-These entries describe the two services. Where an entry differs from the single process of ADR 0004 (exits on a failed channel or an unusable `agent.conf`, the location of `host-id`), the tests of `surma-agent` on `main` still check the single process until issue #29 is implemented. The tests of `surma-helper`, of the helper's loop and of the Network Agent's client already check that a lost connection does not end them.
+These entries describe the two services. ADR 0005, Test plan, says in which crate and with which privileges each is tested. Entries about code that does not exist yet (Implementation status, above) apply from the issue that adds it.
 
 ```
 surma.conf, agent.conf, helper.conf, failsafe.conf, key files and host-id →
@@ -3712,8 +3712,8 @@ The implementation SHOULD proceed in this order:
 1. IPC and ruleset record formats (§17, §19, §20), with test vectors shared with the Go controller, including signatures.
 2. IPC parser and state machine, with fuzz targets.
 3. nftables backend (typed operations to netlink batches), tested in the namespace harness (§25, §44; ADR 0002).
-4. Single-process agent: bootstrap inputs, helper loop, restore, readiness notification (ADR 0004). Its binary runs the Network Agent's code in the helper's process with `CAP_NET_ADMIN`, and SHALL NOT be shipped or run on a production host. This is the state of `main` until step 5 replaces it. Of step 5, `surma-helper` exists beside it and is not used by it. It SHALL NOT be shipped either before the steps below are done.
-5. Separation into two services (ADR 0005, issue #29): the executables `surma-helper` and `surma-agent`, the listening socket, connections that end and begin again, and capability verification. This step ends the shared fate and removes the combined loop. `surma-host-id` and the new place of `host-id` belong to it.
+4. Single-process agent: bootstrap inputs, helper loop, restore, readiness notification (ADR 0004). Its binary ran the Network Agent's code in the helper's process with `CAP_NET_ADMIN`. Step 5 has replaced it.
+5. Separation into two services (ADR 0005, issue #29): the executables `surma-helper` and `surma-agent`, the listening socket, connections that end and begin again, and capability verification. This step ends the shared fate and removes the combined loop. `surma-host-id` belongs to it and is still missing. Neither executable SHALL be shipped or run on a production host before the steps below are done.
 6. The systemd units, users and groups (§3, §4), file ownership (§9), FD hygiene and resource limits. The code of step 5 can be tested without them, by passing it a socket the test created, but is not separated in production until they are in place.
 7. Landlock for both processes.
 8. seccomp in logging mode; allowlists derived from real workloads (§29).

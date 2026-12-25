@@ -1081,9 +1081,9 @@ netlink, never executes programs, and touches no nftables table
 other than inet surma. The spec defines the capability, seccomp,
 Landlock and systemd requirements.
 
-This describes the target. Until issue #29 is implemented, the
-code on main is one process with one user (ADR 0004), and must not
-be shipped (spec §57).
+This describes the target. The code on main has the two services as
+programs, without their systemd units, Landlock or seccomp. They must
+not be shipped before those are done (spec §57).
 
 ### 8.2 Responsibilities
 
@@ -4653,9 +4653,14 @@ extra group.
 No status files are written: systemctl status surma-helper shows the
 host's state, and so does the controller.
 
-The code on main still has one program and one user until issue
-#29 is implemented. It reads all three configuration files, and
-/var/lib/surma/host-id instead of the one in identity/.
+This describes the target. The code on main has the programs
+surma-agent and surma-helper. The helper reads surma.conf,
+helper.conf, failsafe.conf, ruleset-keys/ and identity/host-id. The
+Network Agent reads only surma.conf, agent.conf and ruleset.bin so
+far, and writes none of the files above; it will read host-id with
+issue #37. Still missing are surma-host-id (issue #29), so nothing
+creates host-id yet, and the systemd units with the users, groups
+and directories (issue #30).
 
 There are no nftables ruleset files: the helper builds rules
 through netlink from memory, and restores come from ruleset.bin.
@@ -4771,8 +4776,11 @@ What a mistake does (spec §9):
                   mistake too. Without Landlock in the kernel, the
                   agent does not start and restores nothing.
 
-The code on main, still one program, exits on any of these
-mistakes (ADR 0005, Implementation steps).
+The code on main does this too, except for what needs code that is
+still missing. There is no Landlock yet (issue #31), so
+landlock_required has no effect and is accepted with any value.
+Nothing contacts the controller or enters the failsafe yet, with
+or without a usable agent.conf (issue #41).
 
 After a change, restart the services that read the file: a mistake
 then shows at once. Otherwise it shows at the next boot, where a

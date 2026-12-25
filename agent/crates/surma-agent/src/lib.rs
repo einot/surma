@@ -1,15 +1,18 @@
-//! The Surma host agent, single-process build (ADR 0004 D2, D3, D9;
-//! docs/linux-agent-security-spec.md §4, §9, §41, §53, §54).
+//! The Network Agent (ADR 0005 D4, D5, D6, D7, D11;
+//! docs/linux-agent-security-spec.md §4, §9, §12, §16, §33, §41, §54).
 //!
-//! This crate holds the start order, the bootstrap inputs, the session ID,
-//! the notify socket and `poll`. The other Linux I/O, which the agent's
-//! programs share, is in `surma-agent-io` (ADR 0005 D11). Everything that can
-//! be computed without the operating system is in `surma-agent-core`. On any
-//! operating system other than Linux, [`run`] only logs the exit line and
-//! returns exit code 3 (A44).
+//! This crate holds the Network Agent's start order, its inputs, the session
+//! ID, the connection to the Firewall Helper, the loop and its watchdog. The
+//! Linux I/O that the agent's programs share is in `surma-agent-io`.
+//! Everything that can be computed without the operating system is in
+//! `surma-agent-core`. On any operating system other than Linux, [`run`] only
+//! logs the exit line and returns exit code 3 (ADR 0004 A44).
 //!
-//! The process installs no signal handler and starts no thread (ADR 0004 D9;
-//! spec §54).
+//! The process has no capability. It offers the saved ruleset to the helper
+//! and keeps the connection; it does not contact the controller yet (#41). It
+//! installs no signal handler (spec §54) and starts one thread besides its
+//! loop: the watchdog, which ends the process when the loop hangs (ADR 0005
+//! D6; spec §33). It tells systemd nothing.
 
 #![forbid(unsafe_code)]
 
@@ -18,33 +21,38 @@
 compile_error!("surma-agent supports Linux on x86_64 and aarch64 only (ADR 0004 A37)");
 
 #[cfg(target_os = "linux")]
+mod connect;
+#[cfg(target_os = "linux")]
 mod inputs;
 #[cfg(target_os = "linux")]
-mod notify;
+mod serve;
 #[cfg(target_os = "linux")]
 mod start;
 #[cfg(target_os = "linux")]
 mod sys;
+#[cfg(target_os = "linux")]
+mod watchdog;
 
 #[cfg(target_os = "linux")]
-pub use inputs::{read_agent_conf, read_helper_inputs, read_saved_ruleset};
+pub use connect::{ConnectError, connect_helper};
 #[cfg(target_os = "linux")]
-pub use notify::Notifier;
+pub use inputs::{AgentInputs, read_agent_conf, read_agent_inputs, read_saved_ruleset};
 #[cfg(target_os = "linux")]
-pub use surma_agent_io::{
-    Channel, Clock, InputError, InputErrorKind, InputFile, OPEN_FLAGS, Owners, Paths, channel_pair,
-    open_for_reading,
-};
+pub use serve::serve;
+#[cfg(target_os = "linux")]
+pub use surma_agent_io::{Channel, Clock, InputError, InputErrorKind, InputFile, Owners, Paths};
 #[cfg(target_os = "linux")]
 pub use sys::session_id;
+#[cfg(target_os = "linux")]
+pub use watchdog::start_watchdog;
 
 use surma_agent_core::Exit;
 use surma_agent_io::log;
 
 /// The binary: `std::process::exit(i32::from(run()))`. Runs the start order
-/// and the combined loop (ADR 0004 D3, D6) and returns the exit code of the
-/// fatal error that ended them (D9), after logging it (D10). Off Linux it
-/// logs the exit line and returns 3 (D2, D10, A44).
+/// and the loop (ADR 0005 D7) and returns the exit code of the fatal error
+/// that ended them, after logging it (ADR 0004 D9, D10). Off Linux it logs
+/// the exit line and returns 3, whatever the arguments (ADR 0004 A44).
 pub fn run() -> u8 {
     let exit = outcome();
     log::exit(exit);
@@ -56,7 +64,7 @@ fn outcome() -> Exit {
     start::start()
 }
 
-/// Built for another operating system (ADR 0004 D2).
+/// Built for another operating system (ADR 0005 D7).
 #[cfg(not(target_os = "linux"))]
 fn outcome() -> Exit {
     Exit::NotLinux

@@ -38,10 +38,12 @@ use common::{
     table_exists, wait_for_end,
 };
 use rustix::net::{Shutdown, shutdown};
-use surma_agent_core::{Answer, Exit, HelperConfig, HelperInputs, NotifyTarget, Phase, Received};
+use surma_agent_core::{
+    Answer, Exit, HelperConfig, HelperInputs, NotifyTarget, Phase, Received, Saved,
+};
 use surma_agent_io::{Channel, Clock};
 use surma_helper::{Listener, serve};
-use surma_ipc::{MAX_IPC_MESSAGE, Operation};
+use surma_ipc::{MAX_IPC_MESSAGE, Operation, StartupReason};
 use surma_nft::Millis;
 
 /// The generation of vector `minimal`: the eight bytes after its host ID in
@@ -285,6 +287,20 @@ fn commit_disconnect_repair_reconnect() {
     assert!(table_exists(), "the commit created the table");
     helper.notices.wait_for(READY, 0, Duration::from_secs(3));
     assert_eq!(helper.notices.count(READY), 1, "one READY=1");
+    // D6: with the ruleset held and the client still connected. READY=1 came
+    // with the commit, so a text after it is one of a held ruleset. The 4 s are
+    // less than HEARTBEAT_TIMEOUT, so the silent client is not dropped.
+    let ready = helper
+        .notices
+        .all()
+        .iter()
+        .position(|(_, d)| d == READY)
+        .expect("READY=1 was received");
+    helper.notices.wait_for(
+        b"STATUS=protected, surma-agent connected",
+        ready,
+        Duration::from_secs(4),
+    );
 
     let mark = helper.notices.all().len();
     drop(first);
@@ -462,6 +478,104 @@ fn ready_at_the_boot_wait_limit() {
         String::from_utf8_lossy(status)
     );
     helper.assert_still_running();
+}
+
+/// D6 case 1 (spec §4): a Helper that finds the table present is ready at once,
+/// before any client. It holds nothing, so the client reloads the saved ruleset
+/// (D5, ADR 0004 D7), and `READY=1` is not sent again.
+#[test]
+#[ignore = "Tier 2: Linux, CAP_NET_ADMIN in a private network namespace"]
+fn restart_with_the_table_present() {
+    let _guard = setup();
+    assert!(!table_exists(), "the namespace starts empty");
+    let clock = Clock::new();
+
+    {
+        let first = Helper::running("serve-restore", 0);
+        let mut client = Agent::connect(&first.path, &clock, saved_minimal());
+        client.run_to_steady();
+        assert!(table_exists(), "the commit created the table");
+        drop(client);
+        assert_eq!(first.stop(Shutdown::Both), Exit::ListenerFailed);
+    }
+    assert!(table_exists(), "the table outlives the Helper");
+
+    let second = Helper::spawn("serve-restart", 0, helper_inputs(None), true);
+    // No client yet, and far less than the boot wait limit of 30 s.
+    second.notices.wait_for(READY, 0, Duration::from_secs(3));
+
+    // Taken before the connect: the text may arrive before the client has read
+    // the answer to its commit. This Helper holds nothing until that commit, so
+    // it has no such text of an earlier time (D6, the order of the texts).
+    let connecting = second.notices.all().len();
+    let mut client = Agent::connect(&second.path, &clock, saved_minimal());
+    client.run_to_steady();
+    let reload = Answer {
+        phase: Phase::Reload,
+        operation: Operation::SyncCommit,
+        status: 0,
+        reason: 0,
+        detail: 0,
+    };
+    assert_eq!(client.answers, [reload]);
+    // The 4 s are less than HEARTBEAT_TIMEOUT: the client stays connected.
+    second.notices.wait_for(
+        b"STATUS=protected, surma-agent connected",
+        connecting,
+        Duration::from_secs(4),
+    );
+
+    let mark = second.notices.all().len();
+    drop(client);
+    // This text follows the commit and the end of the connection, so a second
+    // READY=1 for the commit would be here before it.
+    second.notices.wait_for(
+        b"STATUS=protected, waiting for surma-agent",
+        mark,
+        Duration::from_secs(4),
+    );
+    assert_eq!(second.notices.count(READY), 1, "READY=1 once");
+}
+
+/// D6 case 1: with nothing saved, `STARTUP_COMPLETE` makes the Helper ready,
+/// and the host is shown as unprotected all the same.
+#[test]
+#[ignore = "Tier 2: Linux, CAP_NET_ADMIN in a private network namespace"]
+fn nothing_saved() {
+    let _guard = setup();
+    assert!(!table_exists(), "the namespace starts empty");
+    let helper = Helper::running("serve-nothing", 0);
+    // READY=1 is decided before WATCHDOG=1 is sent ("Behaviour per call").
+    assert_eq!(helper.notices.count(READY), 0, "READY=1 before any client");
+
+    let clock = Clock::new();
+    let mut client = Agent::connect(&helper.path, &clock, Saved::Missing);
+    client.run_to_steady();
+    let complete = Answer {
+        phase: Phase::StartupComplete(StartupReason::NoRuleset),
+        operation: Operation::StartupComplete,
+        status: 0,
+        reason: 0,
+        detail: 0,
+    };
+    assert_eq!(client.answers, [complete]);
+    helper.notices.wait_for(READY, 0, Duration::from_secs(3));
+
+    // Longer than STATUS_INTERVAL, so that a changed status text is sent.
+    client.run_for(Duration::from_millis(1_500));
+    let statuses: Vec<String> = helper
+        .notices
+        .all()
+        .iter()
+        .filter(|(_, d)| d.starts_with(b"STATUS="))
+        .map(|(_, d)| String::from_utf8_lossy(d).into_owned())
+        .collect();
+    assert!(!statuses.is_empty(), "no status text");
+    assert!(
+        statuses.iter().all(|s| s.starts_with("STATUS=UNPROTECTED")),
+        "{statuses:?}"
+    );
+    assert!(!table_exists(), "nothing was restored");
 }
 
 // ---------------------------------------------------------------------------

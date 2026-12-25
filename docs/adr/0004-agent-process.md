@@ -12,8 +12,9 @@
 - Amended 2026-12-23: D15 *Fuzzing*, A29 and U5 point to the design of the
   two fuzz targets in ADR 0003, D4. No decision changes.
 - **Partly superseded on 2026-12-23 by ADR 0005** (two services). The text
-  below is unchanged, except for a note in D14, and describes the code on
-  `main` until issue #29 is implemented. ADR 0005, "What this ADR
+  below is unchanged, except for a note in D14. It described the code on
+  `main` until step 4 of ADR 0005 ("Implementation steps") replaced the single
+  process with two services. ADR 0005, "What this ADR
   supersedes", has the exact list. In short: D2, D3 and D14 (one program, the
   start order, the fork split), D6 (the combined loop), the exits of D5, D7
   and D9 for a lost connection, the notices of D8 (only the helper sends
@@ -21,9 +22,10 @@
   three files (ADR 0005, D2 and U13; in the code on `main` too), and the
   place and owner of `host-id`. The line grammar and file checks of D4, the
   order of work in D5, D11-D13, D15 and U3-U7 stay.
-  Since step 2b of ADR 0005 ("Implementation steps"), the code on `main` also
-  differs from the text below. The main points are these; ADR 0005, D5, D6
-  and "Behaviour per call", has the rest:
+  From step 2b to step 4 of ADR 0005, the single process on `main` also
+  differed from the text below. The main points are these; ADR 0005, D5, D6
+  and "Behaviour per call", has the rest. What they say of `combined_step`
+  ended with step 4; the others hold for the two services too:
   - D3 step 8 and D5: the heartbeat timer starts at `accepted`, which the
     first `combined_step` calls, and not when the loop is created;
   - D5: readiness is also reported at the boot wait limit, and a

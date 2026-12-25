@@ -28,11 +28,13 @@ mod start;
 #[cfg(target_os = "linux")]
 pub use inputs::read_helper_inputs;
 #[cfg(target_os = "linux")]
-pub use listener::{Accepted, Listener, ListenerError, SOCKET_PATH, SocketFileError, socket_owner};
+pub use listener::{Accepted, Listener, ListenerError, SocketFileError, socket_owner};
 #[cfg(target_os = "linux")]
 pub use notify::Notifier;
 #[cfg(target_os = "linux")]
 pub use serve::serve;
+#[cfg(target_os = "linux")]
+pub use surma_agent_io::SOCKET_PATH;
 
 use surma_agent_core::Exit;
 use surma_agent_io::log;
