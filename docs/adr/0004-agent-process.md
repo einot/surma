@@ -25,7 +25,8 @@
   From step 2b to step 4 of ADR 0005, the single process on `main` also
   differed from the text below. The main points are these; ADR 0005, D5, D6
   and "Behaviour per call", has the rest. What they say of `combined_step`
-  ended with step 4; the others hold for the two services too:
+  and the exits 20 to 23 ended with step 4, which removed both; the others
+  hold for the two services too:
   - D3 step 8 and D5: the heartbeat timer starts at `accepted`, which the
     first `combined_step` calls, and not when the loop is created;
   - D5: readiness is also reported at the boot wait limit, and a

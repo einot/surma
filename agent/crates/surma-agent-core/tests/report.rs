@@ -1,6 +1,6 @@
-//! The binary's pure decisions (ADR 0004 D6 steps 1-2, D10 Logging and Lines,
-//! A46; ADR 0005 "Behaviour per call"): `poll_timeout`, `answer_priority`,
-//! `Answer`'s `Display` and `NoticeLog`.
+//! The programs' pure decisions (ADR 0004 D10 Logging and Lines, A46; ADR 0005
+//! "Public interfaces", `surma-agent-core`, and "Behaviour per call"):
+//! `poll_timeout`, `answer_priority`, `Answer`'s `Display` and `NoticeLog`.
 
 #![allow(
     dead_code,
@@ -22,31 +22,29 @@ use surma_ipc::{Operation, StartupReason};
 use surma_nft::Millis;
 
 // ---------------------------------------------------------------------------
-// poll_timeout (D6 steps 1-2)
+// poll_timeout (ADR 0005 "Public interfaces")
 // ---------------------------------------------------------------------------
 
-fn timeout(helper: u64, client: Option<u64>, now: u64) -> Millis {
-    poll_timeout(Millis(helper), client.map(Millis), Millis(now))
+fn timeout(wake: u64, now: u64) -> Millis {
+    poll_timeout(Millis(wake), Millis(now))
 }
 
 #[test]
-fn poll_timeout_is_the_time_to_the_earlier_wake() {
-    assert_eq!(timeout(1_500, Some(1_200), 1_000), Millis(200));
-    assert_eq!(timeout(1_200, Some(1_500), 1_000), Millis(200));
-    assert_eq!(timeout(1_300, None, 1_000), Millis(300));
+fn poll_timeout_is_the_time_to_the_wake() {
+    assert_eq!(timeout(1_500, 1_000), Millis(500));
+    assert_eq!(timeout(u64::MAX, 0), Millis(u64::MAX));
 }
 
 #[test]
-fn poll_timeout_is_zero_when_a_wake_has_passed() {
-    assert_eq!(timeout(900, Some(5_000), 1_000), Millis(0));
-    assert_eq!(timeout(5_000, Some(0), 1_000), Millis(0));
-    assert_eq!(timeout(1_000, None, 1_000), Millis(0));
+fn poll_timeout_is_zero_when_the_wake_is_not_later_than_now() {
+    assert_eq!(timeout(1_000, 1_000), Millis(0));
+    assert_eq!(timeout(900, 1_000), Millis(0));
+    assert_eq!(timeout(0, 1_000), Millis(0));
 }
 
 #[test]
-fn poll_timeout_is_not_zero_while_both_wakes_are_ahead() {
-    assert_eq!(timeout(u64::MAX, Some(u64::MAX), 0), Millis(u64::MAX));
-    assert_eq!(timeout(1_001, Some(1_001), 1_000), Millis(1));
+fn poll_timeout_is_not_zero_one_millisecond_before_the_wake() {
+    assert_eq!(timeout(1_001, 1_000), Millis(1));
 }
 
 // ---------------------------------------------------------------------------

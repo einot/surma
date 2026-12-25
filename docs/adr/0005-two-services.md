@@ -1710,8 +1710,8 @@ pub const PENDING_ATTEMPTS: u8 = 2;                                    // #42
 pub enum Exit { Usage = 2, NotLinux = 3, Environment = 10, Configuration = 11,
     KernelInit = 12, IpcSetup = 13, HostIdFailed = 14, ListenerFailed = 24,
     BackendFatal = 30, ReadyFailed = 31, PollInvariant = 32 }
-// The end state. 20-23 go in step 4b of "Implementation steps", ListenerFailed
-// comes in step 3 and HostIdFailed in step 5.
+// The end state. ListenerFailed came in step 3 of "Implementation steps", 20-23
+// went in step 4b, and HostIdFailed comes in step 5.
 
 // ---- D2, D7: the three configuration files ------------------------------
 pub const SURMA_CONF_KEYS: &[(&str, &[&str])] = &[
@@ -1879,8 +1879,6 @@ impl Default for ConnectLog {}                         // the same as new()
 
 /// How long a loop's poll may wait: `wake` - `now`, or Millis(0) if `wake` is
 /// not later than `now`. Both services use it.
-/// Until step 4b it has a third argument, between the two:
-/// `client_wake: Option<Millis>`. Both services pass None.
 pub fn poll_timeout(wake: Millis, now: Millis) -> Millis;
 
 // ---- D9 (#42) -----------------------------------------------------------
@@ -2043,18 +2041,19 @@ is the errno or the UID, and when.
 - Two errnos in turn are therefore logged every time.
 - A failure of one kind changes nothing for the other.
 
-*Removed later.*
+*Removed.*
 
-- `combined_step`, the exits 20 to 23 and `poll_timeout`'s client argument are
-  removed in step 4b of "Implementation steps". Until then they stay.
+- `combined_step`, the exits 20 to 23 and `poll_timeout`'s client argument, all
+  of ADR 0004, no longer exist (step 4b of "Implementation steps").
 
 ### `surma-agent-io` (Linux only, except part of `log`)
 
 The module `log` with `line`, `exit` and the three constants exists on every
-operating system. Everything else is Linux only. `Channel`, `channel_pair`,
+operating system. Everything else is Linux only. `Channel`,
 `Clock`, `Paths`, `Owners`, `InputFile`, `InputErrorKind`, `InputError`,
 `OPEN_FLAGS` and `open_for_reading` move here from `surma-agent` unchanged.
-`channel_pair` goes in step 4b: a service has only one end of a connection.
+`channel_pair` of ADR 0004 no longer exists (step 4b): a service has only one
+end of a connection.
 `Notifier` moves to `surma-helper`. Changed or new:
 
 ```rust
@@ -2314,8 +2313,7 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     errno or UID, the two kinds alternating, and after `connected`;
   - `HelperLoop` and `AgentLoop` against each other, over a pair of stand-in
     channels: a restore, readiness after the commit, a refused restore, and a
-    reconnect that finds the ruleset held (from step 4b on in place of the
-    tests of `combined_step`);
+    reconnect that finds the ruleset held;
   - (#42) `resolve_pending` and `repair`: every row of D9, equal and smaller
     generations included; `repair` never chooses a ruleset with another
     digest than the reported one, in particular not the one being sent;
@@ -2674,7 +2672,8 @@ is read-only as a whole.
      and seccomp (#31, #32).
 5. `surma-host-id`. This completes #29.
 
-The units follow in #30 (spec §57 step 6).
+Steps 1 to 4 are done. Step 5 is still to come, and after it the units in #30
+(spec §57 step 6).
 
 On 2026-12-23 the user approved five points with "yes to all five". (The
 first speaks of five pull requests. Splitting step 2 makes them six, which the

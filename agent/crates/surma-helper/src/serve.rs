@@ -110,7 +110,7 @@ fn helper_loop(
 ) -> Exit {
     loop {
         let now = io.clock.now();
-        let timeout = agent::poll_timeout(helper.wake_at(now), None, now);
+        let timeout = agent::poll_timeout(helper.wake_at(now), now);
         // Polled at any other time, a waiting connection would end every poll
         // at once (ADR 0005 D4).
         let listening = helper.may_accept(now);

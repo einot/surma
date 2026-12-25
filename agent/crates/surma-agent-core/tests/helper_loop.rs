@@ -740,6 +740,45 @@ fn heartbeat_judged_after_the_waiting_message() {
     assert_eq!(r.turn_at(10_000), Ok(Some(Disconnect::Silent)));
 }
 
+/// A connection whose last message was at 0, with a pass due at 500 that takes
+/// 4_600 ms: the clock reads 5_100 when the pass has returned.
+fn long_pass_due() -> Rig {
+    let mut r = rig(0);
+    assert_eq!(r.turn_with(0, hello_msg(1)), Ok(None));
+    let backend = r.backend();
+    backend.deadline = Some(Millis(500));
+    backend.advance_on_service = 4_600;
+    r
+}
+
+/// The heartbeat is judged with the clock as it stands after the pass (ADR 0004
+/// D5; ADR 0005 "Behaviour per call"; spec §41, §53).
+#[test]
+fn a_long_pass_counts_against_a_silent_agent() {
+    let mut r = long_pass_due();
+    assert_eq!(r.turn_at(500), Ok(Some(Disconnect::Silent)));
+    assert_eq!(r.lp.backend().service_calls, [500]);
+    assert_eq!(r.clock.get(), 5_100);
+}
+
+/// The waiting message is handled before the heartbeat is judged, and restarts
+/// the timer at the time after the pass (ADR 0004 D5; ADR 0005 "Behaviour per
+/// call"; spec §41, §53).
+#[test]
+fn a_message_waiting_after_a_long_pass_keeps_the_connection() {
+    let mut r = long_pass_due();
+    assert_eq!(r.turn_with(500, ping(2)), Ok(None));
+    assert_eq!(r.lp.backend().service_calls, [500]);
+    assert_eq!(r.clock.get(), 5_100);
+    assert_eq!(r.io.sent.len(), 2, "the message was answered");
+    assert_eq!(r.io.sent[1][1], OP_PING | 0x80);
+    assert_eq!(r.io.sent[1][30], ST_OK);
+    assert_eq!(r.io.sent_at[1], 5_100);
+
+    assert_eq!(r.turn_at(10_099), Ok(None));
+    assert_eq!(r.turn_at(10_100), Ok(Some(Disconnect::Silent)));
+}
+
 // ---------------------------------------------------------------------------
 // Watchdog
 // ---------------------------------------------------------------------------

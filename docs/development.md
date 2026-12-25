@@ -20,7 +20,7 @@ toolchains and dependencies, below).
 
 This guide describes the code on `main` as it is today. Issue #29 splits the
 agent into two services (ADR 0005), in several pull requests that update this
-guide. The two services exist as programs (steps 1 to 4a of ADR 0005,
+guide. The two services exist as programs (steps 1 to 4 of ADR 0005,
 Implementation steps), and neither may be shipped yet:
 
 - `surma-helper` is the Firewall Helper. It takes its listening socket as
@@ -37,7 +37,6 @@ Both read their files in `/etc/surma` (ARCHITECTURE.md §25.1) and use the
 libraries `surma-agent-core` and `surma-agent-io`. No unit starts them yet:
 only the tests do. Still to come:
 
-- step 4b removes code that no program uses any more;
 - the workspace gains the crate `surma-host-id`;
 - each shipped program is built by itself (`cargo build -p <crate>`), so that
   a feature one of them needs is not switched on in another.

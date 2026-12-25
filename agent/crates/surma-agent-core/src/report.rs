@@ -24,14 +24,10 @@ const ERROR: u8 = 3;
 const WARNING: u8 = 4;
 const INFO: u8 = 6;
 
-/// D6 steps 1-2: min(helper_wake, client_wake) - now, or Millis(0) if that is not later than now.
-///
-/// (ADR 0004 D6, A46.)
-pub fn poll_timeout(helper_wake: Millis, client_wake: Option<Millis>, now: Millis) -> Millis {
-    let wake = match client_wake {
-        Some(at) => helper_wake.min(at),
-        None => helper_wake,
-    };
+/// How long a loop's poll may wait: `wake` - `now`, or `Millis(0)` if `wake`
+/// is not later than `now`. Both services use it (ADR 0004 D6, A46; ADR 0005
+/// D5).
+pub fn poll_timeout(wake: Millis, now: Millis) -> Millis {
     Millis(wake.0.saturating_sub(now.0))
 }
 
