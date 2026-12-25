@@ -25,7 +25,7 @@ use rustix::net::{
     send, sendmsg, socketpair,
 };
 use surma_agent_core::Received;
-use surma_agent_io::{Channel, channel_pair};
+use surma_agent_io::Channel;
 use surma_ipc::{MAX_IPC_MESSAGE, Transport};
 
 /// Every test opens descriptors and two compare the process-wide count, so
@@ -40,7 +40,9 @@ fn fd_count() -> usize {
 }
 
 fn pair() -> (Channel, Channel) {
-    channel_pair().unwrap()
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let (x, y) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None).unwrap();
+    (Channel::new(x), Channel::new(y))
 }
 
 fn recv(channel: &mut Channel) -> (Result<Received, u16>, [u8; MAX_IPC_MESSAGE]) {

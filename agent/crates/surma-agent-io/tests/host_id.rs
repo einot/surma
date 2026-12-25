@@ -207,7 +207,7 @@ fn host_id_file_failures() {
     assert_eq!(l.read(), host_id_error(Malformed));
 }
 
-/// The file of the single process, `<state_dir>/host-id`, is not read.
+/// The file of the former single process, `<state_dir>/host-id`, is not read.
 #[test]
 fn a_host_id_in_the_state_directory_is_not_used() {
     let l = Layout::new("state-only");

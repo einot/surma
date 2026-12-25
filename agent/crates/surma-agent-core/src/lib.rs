@@ -9,15 +9,14 @@
 //! life does not depend on the helper's (ADR 0005 D5), and the notices and
 //! the status text for the service manager (spec §4; ADR 0005 D6). They
 //! reach the clock, the channel and the notify socket only through
-//! [`ChannelIo`] and [`HelperIo`]. The loop's decisions about the poll
-//! timeout and the levels and text of its log lines are here too, so tests
+//! [`ChannelIo`] and [`HelperIo`]. The loops' decisions about the poll
+//! timeout and the levels and text of their log lines are here too, so tests
 //! reach them (ADR 0004 A46). So are two judgements of the Network Agent:
 //! when its loop counts as hung ([`HangCheck`], ADR 0005 D6) and which failed
 //! connects are logged ([`ConnectLog`], ADR 0005 D4).
 //!
 //! `surma-helper` runs [`HelperLoop`] and `surma-agent` runs [`AgentLoop`]; no
-//! program runs both sides (ADR 0005 D1, D5). [`combined_step`], which does
-//! (ADR 0004 D6), is used only by tests and goes in step 4b of ADR 0005.
+//! program runs both sides (ADR 0005 D1, D5).
 //!
 //! The crate performs no I/O, keeps no clock and logs nothing. Its errors are
 //! fixed kinds and line numbers, never text from a file (spec §36).
@@ -154,7 +153,9 @@ pub const START_MARGIN: Millis = Millis(15_000);
 pub const EXTEND_RETRY_INTERVAL: Millis = Millis(100);
 
 /// The exit code of a fatal error (ADR 0004 D9). Code 0 is never used, and
-/// code 1 is left to the Rust runtime.
+/// code 1 is left to the Rust runtime. Codes 20 to 23 are retired and not used
+/// again: they meant the end of the connection, which no longer ends a program
+/// (ADR 0005 D5, D7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Exit {
@@ -176,15 +177,6 @@ pub enum Exit {
     /// Network Agent: its watchdog thread cannot be started, or no session ID
     /// can be drawn, also at a later connection (ADR 0005 D6, D7).
     IpcSetup = 13,
-    /// End of file on an IPC end. No program returns 20 to 23 any more, only
-    /// [`combined_step`] does; they go in step 4b of ADR 0005 (D7).
-    ChannelClosed = 20,
-    /// A receive or send error on an IPC end. Goes in step 4b.
-    ChannelFailed = 21,
-    /// The helper's heartbeat timer expired. Goes in step 4b.
-    HelperHeartbeat = 22,
-    /// A client check failed, or a response timed out. Goes in step 4b.
-    ClientResponse = 23,
     /// The Helper's listening socket is unusable (ADR 0005 D4).
     ListenerFailed = 24,
     /// A broken invariant in the backend (spec §35).
@@ -314,51 +306,6 @@ pub fn helper_config(
         failsafe_configured: host.has_failsafe(),
     };
     Ok((host, config))
-}
-
-/// One iteration's calls of the combined loop, in this order: the helper's
-/// pass, the client's turn, the helper's message and the client's turn
-/// again. The first error, or end of the connection, ends the step (ADR 0004
-/// D6; spec §53).
-///
-/// The two ends are connected from the start, so a helper that is not yet
-/// connected is told so first; its heartbeat timer starts then (spec §41).
-/// Used only by tests, until step 4b of ADR 0005 removes it: in the programs
-/// the end of the connection ends neither process (ADR 0005 D5).
-pub fn combined_step<B: HelperBackend>(
-    helper: &mut HelperLoop<B>,
-    client: &mut Client,
-    helper_io: &mut dyn HelperIo,
-    client_io: &mut dyn ChannelIo,
-    events_ready: bool,
-) -> Result<(), Exit> {
-    if !helper.is_connected() {
-        helper.accepted(helper_io.now());
-    }
-    helper.pass(helper_io, events_ready)?;
-    client.turn(client_io).map_err(lost_exit)?;
-    if let Some(end) = helper.message(helper_io)? {
-        return Err(disconnect_exit(end));
-    }
-    client.turn(client_io).map_err(lost_exit)
-}
-
-/// The exit for a connection that ended at the helper (ADR 0004 D9).
-fn disconnect_exit(end: Disconnect) -> Exit {
-    match end {
-        Disconnect::Closed => Exit::ChannelClosed,
-        Disconnect::RecvFailed(_) | Disconnect::SendFailed(_) => Exit::ChannelFailed,
-        Disconnect::Silent => Exit::HelperHeartbeat,
-    }
-}
-
-/// The exit for a connection that ended at the client (ADR 0004 D9).
-fn lost_exit(lost: Lost) -> Exit {
-    match lost {
-        Lost::Closed => Exit::ChannelClosed,
-        Lost::RecvFailed(_) | Lost::SendFailed(_) => Exit::ChannelFailed,
-        Lost::NoAnswer | Lost::BadResponse | Lost::Version => Exit::ClientResponse,
-    }
 }
 
 /// `at` plus `delay`, saturating.

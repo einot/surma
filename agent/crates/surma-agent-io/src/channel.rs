@@ -1,15 +1,11 @@
-//! The IPC channel, an accepted connection or one end of a socketpair, and
-//! its transport (ADR 0004 D3 step 5, D5; ADR 0005 D4;
-//! docs/linux-agent-security-spec.md §15, §16).
+//! The IPC channel, one service's end of the connection, and its transport
+//! (ADR 0004 D5; ADR 0005 D4; docs/linux-agent-security-spec.md §15, §16).
 
 use std::mem::MaybeUninit;
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::io::{Errno, IoSliceMut};
-use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, SocketFlags, SocketType,
-    recvmsg, send, socketpair,
-};
+use rustix::net::{RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, recvmsg, send};
 use surma_agent_core::Received;
 use surma_ipc::{MAX_IPC_MESSAGE, Transport};
 
@@ -18,19 +14,10 @@ use crate::sys::{EIO, errno};
 /// The control buffer: room for at least 8 descriptors (ADR 0004 D5, A30).
 const CONTROL_SPACE: usize = rustix::cmsg_space!(ScmRights(8));
 
-/// One end of the IPC connection: an accepted connection or one end of the
-/// socketpair. It is closed on drop (spec §16; ADR 0005 D4).
+/// One end of the IPC connection: the one the Helper accepted, or the one the
+/// Network Agent made. It is closed on drop (spec §16; ADR 0005 D4).
 pub struct Channel {
     fd: OwnedFd,
-}
-
-/// The socketpair: `AF_UNIX`, `SOCK_SEQPACKET`, close-on-exec and
-/// non-blocking (ADR 0004 D3 step 5; spec §16). The error is the errno.
-pub fn channel_pair() -> Result<(Channel, Channel), u16> {
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    let pair = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None);
-    let (first, second) = pair.map_err(errno)?;
-    Ok((Channel { fd: first }, Channel { fd: second }))
 }
 
 impl Channel {

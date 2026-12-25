@@ -29,7 +29,7 @@ mod privileges;
 mod sys;
 
 #[cfg(target_os = "linux")]
-pub use channel::{Channel, channel_pair};
+pub use channel::Channel;
 #[cfg(target_os = "linux")]
 pub use files::{
     InputError, InputErrorKind, InputFile, OPEN_FLAGS, Owners, Paths, check_directory,

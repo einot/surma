@@ -61,7 +61,7 @@ pub fn serve(
         }
 
         let now = io.clock.now();
-        let timeout = agent::poll_timeout(agent.wake_at(now), None, now);
+        let timeout = agent::poll_timeout(agent.wake_at(now), now);
         match wait_for(io.channel.as_ref(), timeout) {
             Ok(true) => {}
             // Interrupted.

@@ -24,8 +24,7 @@
   2026-12-23, notes for the two services of ADR 0005 (next item)
 - **Partly superseded on 2026-12-23 by ADR 0005** (two services). The text
   below is unchanged apart from notes with that date. The wire format, the
-  generation rule and all codes stay. What differs once ADR 0005 is
-  implemented (issue #29):
+  generation rule and all codes stay. What differs since step 4 of ADR 0005:
   - HELLO is sent once per connection, not once per process, and request
     IDs start again with each connection (decision 5; assumption 18);
   - a failed channel, a missed heartbeat or a bad response ends the
