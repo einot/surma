@@ -1,7 +1,8 @@
 //! `Privileges`: what a service may hold at its start (ADR 0005 D7 step 2 of
 //! the Helper and of the Network Agent, "Public interfaces",
-//! `surma-agent-core`, "The user and the groups", and Test plan). The sets are
-//! bit masks by capability number; `CAP_NET_ADMIN` is 12. Runs on any system.
+//! `surma-agent-core`, "The user and the groups", A27, and Test plan; spec
+//! §9). The sets are bit masks by capability number; `CAP_NET_ADMIN` is 12.
+//! Runs on any system.
 
 #![allow(
     dead_code,
@@ -98,14 +99,14 @@ fn assert_all_three(change: impl Fn(&mut Privileges), accepted: bool, what: &str
 }
 
 /// D7, "The user and the groups": the GID is not 0 and equals the effective
-/// GID. The groups are empty here, so that only the GID is wrong.
+/// GID. There is one other group here, so that only the GID is wrong.
 #[test]
 fn a_wrong_group_id_is_refused() {
     assert_all_three(
         |p| {
             p.gid = 0;
             p.egid = 0;
-            p.groups = vec![];
+            p.groups = vec![64997];
         },
         false,
         "GID 0",
@@ -113,7 +114,7 @@ fn a_wrong_group_id_is_refused() {
     assert_all_three(
         |p| {
             p.egid = 64996;
-            p.groups = vec![];
+            p.groups = vec![64997];
         },
         false,
         "another effective GID",
@@ -127,7 +128,7 @@ fn group_0_among_the_groups_is_refused() {
     assert_all_three(|p| p.groups = vec![0], false, "only 0");
 }
 
-/// D7: besides the own GID there is at most one supplementary group.
+/// D7: besides the own GID there is exactly one supplementary group.
 #[test]
 fn two_further_groups_are_refused() {
     assert_all_three(
@@ -142,10 +143,17 @@ fn two_further_groups_are_refused() {
     );
 }
 
+/// D7, "Why not none" (U17): without a second group a service does not know
+/// which group `/etc/surma` must have.
 #[test]
-fn at_most_one_further_group_is_accepted() {
-    assert_all_three(|p| p.groups = vec![], true, "no groups");
-    assert_all_three(|p| p.groups = vec![p.gid], true, "only the own GID");
+fn no_further_group_is_refused() {
+    assert_all_three(|p| p.groups = vec![], false, "no groups");
+    assert_all_three(|p| p.groups = vec![p.gid], false, "only the own GID");
+    assert_all_three(|p| p.groups = vec![p.gid, p.gid], false, "[gid, gid]");
+}
+
+#[test]
+fn exactly_one_further_group_is_accepted() {
     assert_all_three(|p| p.groups = vec![64997], true, "only one other");
     assert_all_three(|p| p.groups = vec![p.gid, 64997], true, "own, other");
     assert_all_three(|p| p.groups = vec![64997, p.gid], true, "other, own");
@@ -170,7 +178,6 @@ fn a_repeated_group_counts_once() {
         "[gid, 64997, 64997]",
     );
     assert_all_three(|p| p.groups = vec![64997, 64997], true, "[64997, 64997]");
-    assert_all_three(|p| p.groups = vec![p.gid, p.gid], true, "[gid, gid]");
     assert_all_three(
         |p| p.groups = vec![p.gid, p.gid, 64997],
         true,
@@ -197,6 +204,29 @@ fn a_repeated_group_counts_once() {
         false,
         "[64997, 64997, 0]",
     );
+}
+
+/// "Public interfaces": the one supplementary group other than the GID,
+/// however often it is listed; `None` if there is none or more than one. The
+/// GID of `agent()` is 64999.
+#[test]
+fn shared_gid_is_the_one_other_group() {
+    let cases: [(&[u32], Option<u32>); 9] = [
+        (&[], None),
+        (&[64999], None),
+        (&[64999, 64999], None),
+        (&[64997], Some(64997)),
+        (&[64999, 64997], Some(64997)),
+        (&[64997, 64999, 64997], Some(64997)),
+        (&[64997, 64997], Some(64997)),
+        (&[64997, 64996], None),
+        (&[64999, 64997, 64996, 64997], None),
+    ];
+    for (groups, expected) in cases {
+        let mut p = agent();
+        p.groups = groups.to_vec();
+        assert_eq!(p.shared_gid(), expected, "{groups:?}");
+    }
 }
 
 #[test]

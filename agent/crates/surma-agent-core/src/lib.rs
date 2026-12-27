@@ -167,12 +167,14 @@ pub enum Exit {
     /// Built for an operating system other than Linux.
     NotLinux = 3,
     /// The uid, `NOTIFY_SOCKET`, or the notify socket's connect; also a
-    /// service's privileges, its PID namespace, or disabling core dumps
-    /// (ADR 0005 D7).
+    /// service's privileges, its PID namespace, or disabling core dumps.
+    /// `surma-host-id`: also a GID of 0 (ADR 0005 D7, D8).
     Environment = 10,
-    /// The Helper: its inputs, except for the host ID, or `Host::new`. The
-    /// Network Agent: `/etc/surma` or `surma.conf`; an unusable `agent.conf`
-    /// does not end it (ADR 0005 D7).
+    /// The Helper: its inputs, or `Host::new`. Of `identity/` and `host-id`,
+    /// only a wrong owner, group or mode or denied access; a host ID that is
+    /// missing or unusable for another reason does not end it. The Network
+    /// Agent: `/etc/surma` or `surma.conf`; an unusable `agent.conf` does not
+    /// end it (ADR 0005 D7, D8).
     Configuration = 11,
     /// The netlink sockets, or `NftBackend::new` (the startup probe).
     KernelInit = 12,

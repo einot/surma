@@ -4653,13 +4653,32 @@ extra group.
 No status files are written: systemctl status surma-helper shows the
 host's state, and so does the controller.
 
-A configuration management tool may put /etc/surma and everything in
-it in place before the first start; surma-host-id then only adds
-identity/host-id. identity/ must exist with the owner, group and
-mode above: the program does not create it, and creates no ID if it
-is missing or fails the check. Whether the package or the tool
-creates it is still open (issue #30). A host-id supplied in advance
-is kept and must be a different one on every host (spec §9).
+In /etc/surma, owner, group and mode must be those above. A stricter
+mode is accepted if the group keeps what it needs: read (r) for a
+file, search (x) for /etc/surma and identity/, and both for
+ruleset-keys/. So 0440 is accepted for a file and 0710 for
+/etc/surma, but not 0740 for /etc/surma; 0644, 0755 or another group
+is never accepted. A program that finds something
+else in a path it reads logs the path, what it found and what it
+expects, and ends. The one exception is agent.conf (Section 25.1).
+No program reads ca.pem and bootstrap-token yet; their check comes
+with issue #37. Spec §9 has the exact rule (ADR 0005, U17).
+
+The package creates /etc/surma, identity/ and ruleset-keys/ when it
+is installed, each only if it is missing, and never changes one that
+exists (issue #55). A configuration management tool may put
+/etc/surma and everything in it in place before the first start:
+
+    - after the package was installed: fill the directories, then
+      start surma.target. Installing does not start Surma;
+    - before it is installed: create the groups surma, surma-agent
+      and surma-helper first, then the directories and files as
+      above.
+
+surma-host-id then only adds identity/host-id. It does not create
+identity/, and creates no ID if that directory is missing or fails
+the check. A host-id supplied in advance is kept and must be a
+different one on every host (spec §9).
 
 This describes the target. The code on main has all three programs.
 surma-host-id creates identity/host-id, through a temporary file
@@ -4667,8 +4686,8 @@ beside it, and writes nothing else. The helper reads surma.conf,
 helper.conf, failsafe.conf, ruleset-keys/ and identity/host-id. The
 Network Agent reads only surma.conf, agent.conf and ruleset.bin so
 far, and writes none of the files above; it will read host-id with
-issue #37. Still missing are the systemd units with the users,
-groups and directories (issue #30). Until then nothing starts
+issue #37. Still missing are the systemd units with the users and
+groups (issue #30), and the package (issue #55). Until then nothing starts
 surma-host-id on a host, so no host gets a host-id.
 
 There are no nftables ruleset files: the helper builds rules
@@ -4770,7 +4789,8 @@ the right file:
                                              helper.conf, each for
                                              its own service
 
-What a mistake does (spec §9):
+What a mistake does (spec §9). A wrong owner, group or mode of the
+file is a mistake too (Section 24.1):
 
     surma.conf    Neither service starts. A missing file is a
                   mistake too.
@@ -4791,10 +4811,13 @@ landlock_required has no effect and is accepted with any value.
 Nothing contacts the controller or enters the failsafe yet, with
 or without a usable agent.conf (issue #41).
 
-After a change, restart the services that read the file: a mistake
-then shows at once. Otherwise it shows at the next boot, where a
-helper that does not start leaves the host without rules, and the
-network does not wait for it (spec §4). A host with another
+After a change, also of an owner, a group or permissions, restart
+the services that read the file: a mistake then shows at once, and
+the rules stay in the kernel, although nobody repairs them until
+the helper runs again. Otherwise it shows at the next boot, where a
+helper that does not start leaves the host without Surma's rules
+until the mistake is corrected, and the network does not wait for it
+(spec §4). systemd repeats the start every 5 seconds. A host with another
 token_file needs a drop-in for surma-host-id.service, whose
 condition names the default path (ADR 0005, A10).
 

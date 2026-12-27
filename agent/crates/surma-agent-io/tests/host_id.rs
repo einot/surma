@@ -1,11 +1,9 @@
 //! `read_host_id`: `identity/` and `host-id` below the configuration
-//! directory (ADR 0005 D2, D8, "Public interfaces", `surma-agent-io`; ADR
-//! 0004 D4 file checks; spec §35), in temporary directories with `Owners` set
-//! to the test user.
+//! directory (ADR 0005 D2, D7, D8, "Public interfaces", `surma-agent-io`; ADR
+//! 0004 D4 file checks; spec §9, §35), in temporary directories with `Owners`
+//! set to the test user and to the directory's group.
 //!
-//! The owner check of a single file cannot be arranged without another user's
-//! file, so it is left to review (ADR 0004 D15). The owner of a directory can:
-//! `Owners` names a uid that is not the test user's.
+//! A wrong owner or group is arranged by naming another ID in `Owners`.
 //!
 //! These tests need only Linux.
 
@@ -22,14 +20,17 @@
 
 mod common;
 
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use common::{TempDir, chmod, make_dir, mkfifo, write_file};
-use surma_agent_io::{InputError, InputErrorKind, InputFile, Owners, Paths, read_host_id};
+use surma_agent_io::{
+    Access, InputError, InputErrorKind, InputFile, Owners, Paths, Required, WrongAccess,
+    read_host_id,
+};
 
 const HOST_ID_TEXT: &str = "00112233-4455-6677-8899-aabbccddeeff\n";
 const HOST_ID: [u8; 16] = [
@@ -40,14 +41,16 @@ const HOST_ID: [u8; 16] = [
 struct Layout {
     dir: TempDir,
     me: u32,
+    gid: u32,
 }
 
 impl Layout {
     fn new(label: &str) -> Layout {
         let dir = TempDir::new(label);
         let me = dir.uid();
-        let layout = Layout { dir, me };
-        make_dir(&layout.config(), 0o755);
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        let layout = Layout { dir, me, gid };
+        make_dir(&layout.config(), 0o750);
         make_dir(&layout.identity(), 0o750);
         make_dir(&layout.state(), 0o700);
         write_file(&layout.host_id(), HOST_ID_TEXT.as_bytes(), 0o640);
@@ -81,6 +84,43 @@ impl Layout {
         Owners {
             config_uid: self.me,
             state_uid: self.me,
+            own_gid: self.gid,
+            shared_gid: self.gid,
+        }
+    }
+
+    /// What was found on a path of this layout of mode `mode`, and what D2
+    /// requires of `identity/` (max 0750, min 0010).
+    fn identity_access(&self, mode: u32) -> WrongAccess {
+        WrongAccess {
+            found: Access {
+                uid: self.me,
+                gid: self.gid,
+                mode,
+            },
+            required: Required {
+                uid: self.me,
+                gid: Some(self.gid),
+                max_mode: 0o750,
+                min_mode: 0o010,
+            },
+        }
+    }
+
+    /// As `identity_access`, for `host-id` (max 0640, min 0040).
+    fn host_id_access(&self, mode: u32) -> WrongAccess {
+        WrongAccess {
+            found: Access {
+                uid: self.me,
+                gid: self.gid,
+                mode,
+            },
+            required: Required {
+                uid: self.me,
+                gid: Some(self.gid),
+                max_mode: 0o640,
+                min_mode: 0o040,
+            },
         }
     }
 
@@ -127,20 +167,63 @@ fn identity_dir_failures() {
     write_file(&l.identity(), HOST_ID_TEXT.as_bytes(), 0o640);
     assert_eq!(l.read(), identity_error(NotDirectory));
 
-    // Group-writable only, then world-writable only.
+    // Group-writable, then world-writable.
     for mode in [0o775, 0o757] {
         let l = Layout::new("dir-mode");
         chmod(&l.identity(), mode);
-        assert_eq!(l.read(), identity_error(Mode), "mode {mode:o}");
+        let wrong = l.identity_access(mode);
+        assert_eq!(l.read(), identity_error(Mode(wrong)), "mode {mode:o}");
     }
 
     let l = Layout::new("dir-owner");
     let owners = Owners {
         config_uid: l.me + 1,
-        state_uid: l.me,
+        ..l.owners()
     };
     let got = read_host_id(&l.paths(), &owners);
-    assert_eq!(got, identity_error(Owner));
+    let mut wrong = l.identity_access(0o750);
+    wrong.required.uid = l.me + 1;
+    assert_eq!(got, identity_error(Owner(wrong)));
+}
+
+/// D2: `identity/` and `host-id` have the group `surma`, which is
+/// `shared_gid`. The service's own group plays no part.
+#[test]
+fn a_wrong_group_of_the_identity_dir() {
+    let l = Layout::new("dir-group");
+    let owners = Owners {
+        shared_gid: l.gid + 1,
+        ..l.owners()
+    };
+    let got = read_host_id(&l.paths(), &owners);
+    let mut wrong = l.identity_access(0o750);
+    wrong.required.gid = Some(l.gid + 1);
+    assert_eq!(got, identity_error(InputErrorKind::Group(wrong)));
+
+    let owners = Owners {
+        own_gid: l.gid + 1,
+        ..l.owners()
+    };
+    assert_eq!(read_host_id(&l.paths(), &owners), Ok(HOST_ID));
+}
+
+/// D7 and the test plan: a mode of 0050 passes the check of the directory, but
+/// shuts out its owner, so the look at `host-id` gives `EACCES` (13).
+#[test]
+fn an_identity_dir_that_its_owner_cannot_enter() {
+    let l = Layout::new("dir-0050");
+    assert_ne!(
+        l.me, 0,
+        "this test proves nothing as root, which may enter a directory of mode 0050; \
+         run it as an ordinary user"
+    );
+    chmod(&l.identity(), 0o050);
+
+    let got = l.read();
+    // So that the directory can be removed.
+    chmod(&l.identity(), 0o750);
+
+    assert_eq!(got, host_id_error(InputErrorKind::Io { errno: 13 }));
 }
 
 #[test]
@@ -183,7 +266,8 @@ fn host_id_file_failures() {
     for mode in [0o664, 0o646] {
         let l = Layout::new("file-mode");
         chmod(&l.host_id(), mode);
-        assert_eq!(l.read(), host_id_error(Mode), "mode {mode:o}");
+        let wrong = l.host_id_access(mode);
+        assert_eq!(l.read(), host_id_error(Mode(wrong)), "mode {mode:o}");
     }
 
     // A good UUID, an LF and one more byte: 38 bytes, over the limit of 37.

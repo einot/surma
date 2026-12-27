@@ -32,15 +32,15 @@ mod sys;
 pub use channel::Channel;
 #[cfg(target_os = "linux")]
 pub use files::{
-    InputError, InputErrorKind, InputFile, OPEN_FLAGS, Owners, Paths, check_directory,
-    open_for_reading, read_checked, read_host_id,
+    Access, InputError, InputErrorKind, InputFile, OPEN_FLAGS, Owners, Paths, Required,
+    WrongAccess, check_directory, open_for_reading, read_checked, read_host_id,
 };
 #[cfg(target_os = "linux")]
 pub use poll::wait;
 #[cfg(target_os = "linux")]
 pub use privileges::{
-    check_privileges, clear_inheritable_and_ambient, disable_core_dumps, parent_is_visible,
-    privileges,
+    ServiceIds, check_privileges, clear_inheritable_and_ambient, disable_core_dumps, own_gid,
+    parent_is_visible, privileges,
 };
 #[cfg(target_os = "linux")]
 pub use sys::{Clock, errno, random_bytes};

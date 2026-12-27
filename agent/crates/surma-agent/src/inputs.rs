@@ -22,10 +22,10 @@ pub struct AgentInputs {
 /// then `agent.conf` with [`read_agent_conf`]. Opens no other file and logs
 /// nothing (ADR 0005 D7 step 3).
 pub fn read_agent_inputs(paths: &Paths, owners: &Owners) -> Result<AgentInputs, InputError> {
-    check_directory(&paths.config_dir, owners.config_uid, InputFile::ConfigDir)?;
+    check_directory(&paths.config_dir, owners, InputFile::ConfigDir)?;
     let path = paths.config_dir.join("surma.conf");
     let input = InputFile::SurmaConf;
-    let text = read_checked(&path, owners.config_uid, agent::MAX_CONFIG_FILE, input)?;
+    let text = read_checked(&path, owners, agent::MAX_CONFIG_FILE, input)?;
     let controller = agent::parse_surma_conf(&text).map_err(at_parse(input))?;
     Ok(AgentInputs {
         controller,
@@ -34,12 +34,13 @@ pub fn read_agent_inputs(paths: &Paths, owners: &Owners) -> Result<AgentInputs, 
 }
 
 /// Reads the Network Agent's `agent.conf` (ADR 0005 D2, U13). The file is
-/// required, so `Missing` is an error like any other. The caller has checked
-/// `/etc/surma`; this function does not.
+/// required, so `Missing` is an error like any other, and so are wrong
+/// permissions (U17). The caller has checked `/etc/surma`; this function does
+/// not.
 pub fn read_agent_conf(paths: &Paths, owners: &Owners) -> Result<agent::AgentConfig, InputError> {
     let path = paths.config_dir.join("agent.conf");
     let input = InputFile::AgentConf;
-    let text = read_checked(&path, owners.config_uid, agent::MAX_CONFIG_FILE, input)?;
+    let text = read_checked(&path, owners, agent::MAX_CONFIG_FILE, input)?;
     agent::parse_agent_conf(&text).map_err(at_parse(input))
 }
 
@@ -54,13 +55,13 @@ pub fn read_agent_conf(paths: &Paths, owners: &Owners) -> Result<agent::AgentCon
 /// kind, `Missing` for a file that does not exist; or `SavedRuleset` and
 /// `Malformed` for content `SavedRuleset::new` refuses.
 pub fn read_saved_ruleset(paths: &Paths, owners: &Owners) -> (agent::Saved, Option<InputError>) {
-    let checked = check_directory(&paths.state_dir, owners.state_uid, InputFile::StateDir);
+    let checked = check_directory(&paths.state_dir, owners, InputFile::StateDir);
     if let Err(error) = checked {
         return (agent::Saved::Invalid, Some(error));
     }
     let path = paths.state_dir.join("ruleset.bin");
     let input = InputFile::SavedRuleset;
-    match read_checked(&path, owners.state_uid, agent::MAX_SAVED_RULESET, input) {
+    match read_checked(&path, owners, agent::MAX_SAVED_RULESET, input) {
         Ok(file) => match agent::SavedRuleset::new(file) {
             Some(saved) => (agent::Saved::Present(saved), None),
             None => {

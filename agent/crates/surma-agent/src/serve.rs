@@ -3,13 +3,16 @@
 //! (ADR 0005 D4 Connecting, D5, D6, D7 step 5 and Log lines; ADR 0004 D7, D10;
 //! docs/linux-agent-security-spec.md §16, §41, §42).
 
+use std::mem::{Discriminant, discriminant};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustix::event::{PollFd, PollFlags};
 use surma_agent_core as agent;
 use surma_agent_core::{AgentLoop, Client, ConnectFailure, ConnectLog, Exit, Lost, Saved};
-use surma_agent_io::{Channel, Clock, InputError, Owners, Paths, log, wait};
+use surma_agent_io::{
+    Channel, Clock, InputError, InputErrorKind, InputFile, Owners, Paths, log, wait,
+};
 use surma_ipc::MAX_IPC_MESSAGE;
 use surma_nft::Millis;
 
@@ -142,7 +145,7 @@ impl Connector<'_> {
     /// from that of the read before: while the helper is stopped, the file is
     /// read once per second (ADR 0005 D7).
     fn log_saved(&mut self, saved: &Saved, reason: Option<InputError>) {
-        if reason == self.saved_reason {
+        if reason.map(outcome) == self.saved_reason.map(outcome) {
             return;
         }
         self.saved_reason = reason;
@@ -173,6 +176,17 @@ impl Connector<'_> {
             }
         }
     }
+}
+
+/// What counts as the outcome of a failed read: the file, the kind and the
+/// errno, 0 where there is none. The owner, group and mode found do not count
+/// (ADR 0005 D7).
+fn outcome(error: InputError) -> (InputFile, Discriminant<InputErrorKind>, u16) {
+    let errno = match error.kind {
+        InputErrorKind::Io { errno } => errno,
+        _ => 0,
+    };
+    (error.file, discriminant(&error.kind), errno)
 }
 
 /// The `connection_ended` line, whose errno is 0 where there is none, or

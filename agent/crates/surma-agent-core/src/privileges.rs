@@ -52,22 +52,29 @@ impl Privileges {
             && self.bounding == 0
     }
 
+    /// The one supplementary group other than the GID, however often it is
+    /// listed; `None` if there is none or more than one. The services take it
+    /// as the group `surma` (ADR 0005 D2, D7).
+    pub fn shared_gid(&self) -> Option<u32> {
+        let mut others = self.groups.iter().filter(|group| **group != self.gid);
+        let shared = *others.next()?;
+        others.all(|group| *group == shared).then_some(shared)
+    }
+
     /// What both services need: a UID and a GID that are not 0 and equal the
-    /// effective ones, supplementary groups without group 0 and with at most
+    /// effective ones, supplementary groups without group 0 and with exactly
     /// one group other than the GID, however often it is listed, and
     /// `no_new_privs` (ADR 0005 D7).
     ///
     /// The saved and filesystem IDs are not read, because `execve()` sets them
     /// to the effective ones (ADR 0005 D7).
     fn user_ok(&self) -> bool {
-        let mut others = self.groups.iter().filter(|group| **group != self.gid);
-        let other = others.next();
         self.uid != 0
             && self.uid == self.euid
             && self.gid != 0
             && self.gid == self.egid
             && !self.groups.contains(&0)
-            && others.all(|group| Some(group) == other)
+            && self.shared_gid().is_some()
             && self.no_new_privs
     }
 }

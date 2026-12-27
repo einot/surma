@@ -43,14 +43,42 @@ pub fn refusal(event: &str, kind: &dyn fmt::Debug) {
 }
 
 /// A failed bootstrap input: the file's label, the kind, the line and the
-/// errno (ADR 0004 D10).
+/// errno (ADR 0004 D10). For a wrong owner, group or mode in `/etc/surma`, the
+/// `wrong_permissions` line comes directly before it (ADR 0005 D7).
 #[cfg(target_os = "linux")]
 pub fn input_error(error: &crate::InputError) {
+    wrong_permissions(error);
     let file = error.file.label();
     let (kind, number, errno) = input_fields(error.kind);
     line(
         ERROR,
         format_args!("input_error file={file} kind={kind} line={number} errno={errno}"),
+    );
+}
+
+/// The production path, what was found and what is required, for a wrong owner,
+/// group or mode; nothing for any other kind, for an input without such a path
+/// or without a required group (ADR 0005 D7, Log lines).
+#[cfg(target_os = "linux")]
+fn wrong_permissions(error: &crate::InputError) {
+    use crate::InputErrorKind as Kind;
+    let (Kind::Owner(wrong) | Kind::Group(wrong) | Kind::Mode(wrong)) = error.kind else {
+        return;
+    };
+    let (Some(path), Some(expected_group)) = (error.file.config_path(), wrong.required.gid) else {
+        return;
+    };
+    line(
+        ERROR,
+        format_args!(
+            "wrong_permissions path={path} owner={} group={} mode={:04o} expected_owner={} \
+             expected_group={expected_group} expected_mode={:04o}",
+            wrong.found.uid,
+            wrong.found.gid,
+            wrong.found.mode,
+            wrong.required.uid,
+            wrong.required.max_mode,
+        ),
     );
 }
 
@@ -66,7 +94,7 @@ pub fn config_defaults(file: crate::InputFile) {
 /// event, the file's label, the kind and the errno (ADR 0004 D4 Reasons,
 /// D10, A45). The program goes on: the Helper calls this at its start, for
 /// `host-id`, and the Network Agent before a connect, for the saved ruleset
-/// (ADR 0005 D7).
+/// (ADR 0005 D7). There is never a `wrong_permissions` line before it.
 #[cfg(target_os = "linux")]
 pub fn unusable(priority: u8, event: &str, error: &crate::InputError) {
     let file = error.file.label();
@@ -87,8 +115,9 @@ fn input_fields(kind: crate::InputErrorKind) -> (&'static str, u32, u16) {
         Kind::Symlink => ("symlink", 0, 0),
         Kind::NotRegular => ("not_regular", 0, 0),
         Kind::NotDirectory => ("not_directory", 0, 0),
-        Kind::Owner => ("owner", 0, 0),
-        Kind::Mode => ("mode", 0, 0),
+        Kind::Owner(_) => ("owner", 0, 0),
+        Kind::Group(_) => ("group", 0, 0),
+        Kind::Mode(_) => ("mode", 0, 0),
         Kind::Changed => ("changed", 0, 0),
         Kind::TooLarge => ("too_large", 0, 0),
         Kind::Io { errno } => ("io", 0, errno),

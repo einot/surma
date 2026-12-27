@@ -20,8 +20,11 @@
   and D9 for a lost connection, the notices of D8 (only the helper sends
   them), some log lines of D10, and in D4 the file `agent.conf`, which is now
   three files (ADR 0005, D2 and U13; in the code on `main` too), and the
-  place and owner of `host-id`. The line grammar and file checks of D4, the
-  order of work in D5, D11-D13, D15 and U3-U7 stay.
+  place and owner of `host-id`. Since 2026-12-27 the file checks of D4 are
+  stricter in `/etc/surma`: the exact owner and group, and a narrower mode; and
+  wrong permissions of `host-id` end the helper (ADR 0005, D2, D8 and U17). The
+  line grammar and the other file checks of D4, the order of work in D5,
+  D11-D13, D15 and U3-U7 stay.
   From step 2b to step 4 of ADR 0005, the single process on `main` also
   differed from the text below. The main points are these; ADR 0005, D5, D6
   and "Behaviour per call", has the rest. What they say of `combined_step`

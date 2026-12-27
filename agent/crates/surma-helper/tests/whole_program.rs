@@ -1,12 +1,16 @@
 //! The built program `surma-helper` with its own user and privileges (ADR
-//! 0005 D2, D4, D6, D7, "Public interfaces" and "Test plan", whole programs,
-//! step 3 of issue #29; ADR 0004 D4, D9, D10; spec §4, §9, §25, §35, §44).
+//! 0005 D2, D4, D6, D7, D8, U17, "Public interfaces" and "Test plan", whole
+//! programs, step 3 of issue #29; ADR 0004 D4, D9, D10; spec §4, §9, §25, §35,
+//! §44).
 //!
 //! Every test runs as root in a private network namespace and starts the
 //! program with `setpriv`: the Helper as UID and GID 64998, with one further
-//! group and exactly `CAP_NET_ADMIN`, and a client, this test executable
-//! again, as UID 64999 with no capability. The tests share `/etc/surma` and
-//! `/run/surma`, so they run one at a time (`--test-threads=1`).
+//! group, 64997, and exactly `CAP_NET_ADMIN`, and a client, this test
+//! executable again, as UID 64999 with no capability. What the tests put in
+//! `/etc/surma` belongs to root, with the groups and modes of D2, where 64997
+//! stands for `surma` and 64998 for `surma-helper`. The tests share
+//! `/etc/surma` and `/run/surma`, so they run one at a time
+//! (`--test-threads=1`).
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -41,6 +45,10 @@ use surma_ipc::Operation;
 
 const HELPER_UID: u32 = 64_998;
 const AGENT_UID: u32 = 64_999;
+/// The group that stands for `surma`.
+const SHARED_GID: u32 = 64_997;
+/// The Helper's own group, `surma-helper`.
+const HELPER_GID: u32 = HELPER_UID;
 
 const CONFIG_DIR: &str = "/etc/surma";
 const RUN_DIR: &str = "/run/surma";
@@ -240,10 +248,17 @@ fn require_root() {
     );
 }
 
-/// A directory of mode 0755 whatever the umask.
-fn new_dir(path: &Path) {
+/// A directory of mode 0750 whatever the umask, of root and the group `gid`.
+fn new_dir(path: &Path, gid: u32) {
     std::fs::create_dir(path).unwrap_or_else(|e| panic!("cannot create {path:?}: {e}"));
-    chmod(path, 0o755);
+    set_group(path, gid);
+    chmod(path, 0o750);
+}
+
+/// A file of mode 0640, of root and the group `gid`.
+fn install(path: &Path, bytes: &[u8], gid: u32) {
+    write_file(path, bytes, 0o640);
+    set_group(path, gid);
 }
 
 fn config_path(name: &str) -> PathBuf {
@@ -252,6 +267,16 @@ fn config_path(name: &str) -> PathBuf {
 
 fn give_to(path: &Path, uid: u32) {
     chown(path, Some(uid), Some(uid)).unwrap_or_else(|e| panic!("cannot chown {path:?}: {e}"));
+}
+
+/// Changes the owner and nothing else.
+fn set_owner(path: &Path, uid: u32) {
+    chown(path, Some(uid), None).unwrap_or_else(|e| panic!("cannot chown {path:?}: {e}"));
+}
+
+/// Changes the group and nothing else.
+fn set_group(path: &Path, gid: u32) {
+    chown(path, None, Some(gid)).unwrap_or_else(|e| panic!("cannot chgrp {path:?}: {e}"));
 }
 
 impl Environment {
@@ -276,15 +301,25 @@ impl Environment {
             chmod(Path::new(dir), 0o755);
         }
 
-        new_dir(&config_path("ruleset-keys"));
-        new_dir(&config_path("identity"));
-        write_file(&config_path("surma.conf"), SURMA_CONF.as_bytes(), 0o644);
+        set_group(Path::new(CONFIG_DIR), SHARED_GID);
+        chmod(Path::new(CONFIG_DIR), 0o750);
+        new_dir(&config_path("ruleset-keys"), HELPER_GID);
+        new_dir(&config_path("identity"), SHARED_GID);
+        install(
+            &config_path("surma.conf"),
+            SURMA_CONF.as_bytes(),
+            SHARED_GID,
+        );
         let key = format!("{}\n", hex_of(&vector_key(1)));
-        write_file(&config_path("ruleset-keys/1.pub"), key.as_bytes(), 0o644);
-        write_file(
+        install(
+            &config_path("ruleset-keys/1.pub"),
+            key.as_bytes(),
+            HELPER_GID,
+        );
+        install(
             &config_path("identity/host-id"),
             HOST_ID_TEXT.as_bytes(),
-            0o644,
+            SHARED_GID,
         );
 
         let temp = TempDir::new("whole");
@@ -413,12 +448,6 @@ fn has_event(log: &str, event: &str) -> bool {
     log.lines()
         .filter_map(|line| line.split_once('>'))
         .any(|(_, text)| text.split(' ').next() == Some(event))
-}
-
-fn field<'a>(line: &'a str, name: &str) -> &'a str {
-    line.split(' ')
-        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
-        .unwrap_or_else(|| panic!("no {name}= in {line:?}"))
 }
 
 /// A connection of the test itself, as root: it is refused (ADR 0005 D4). This
@@ -594,7 +623,9 @@ fn whole_program_starts_and_serves() {
 #[test]
 #[ignore = "root in a private network namespace; see docs/development.md"]
 fn whole_program_wrong_privileges_exit_10() {
-    let cases: [PrivilegeCase; 6] = [
+    let cases: [PrivilegeCase; 7] = [
+        // No group besides the service's own (U17).
+        (|start| start.groups = "--groups=64998", "groups=64998"),
         (
             |start| start.bounding = BOUNDING_ONE_MORE,
             "bounding=0000000000003000",
@@ -656,10 +687,10 @@ fn whole_program_pid_namespace_exit_10() {
 fn whole_program_helper_conf() {
     {
         let env = Environment::new();
-        write_file(
+        install(
             &config_path("helper.conf"),
             SHORT_WAIT_CONF.as_bytes(),
-            0o644,
+            HELPER_GID,
         );
         let before_start = Instant::now();
         let mut helper = env.start(&Start::correct());
@@ -681,10 +712,10 @@ fn whole_program_helper_conf() {
     }
 
     let env = Environment::new();
-    write_file(
+    install(
         &config_path("helper.conf"),
         b"[timers]\nno_such_key = 1\n",
-        0o644,
+        HELPER_GID,
     );
     let log = failed_start(&env, &Start::correct(), "Configuration", 11);
     assert!(
@@ -816,49 +847,290 @@ fn whole_program_start_order() {
     }
 }
 
+/// What is made wrong about one path.
+enum Change {
+    /// Another owner, UID 64998.
+    Owner,
+    Group(u32),
+    Mode(u32),
+}
+
+/// One wrong path, and what the two log lines must say about it (ADR 0005 D7,
+/// "Log lines").
+struct PermissionCase {
+    path: &'static str,
+    label: &'static str,
+    change: Change,
+    /// The owner, group and mode of the `wrong_permissions` line.
+    found: &'static str,
+    /// Its expected owner, group and mode.
+    expected: &'static str,
+}
+
+const SHARED_DIR: &str = "expected_owner=0 expected_group=64997 expected_mode=0750";
+const SHARED_FILE: &str = "expected_owner=0 expected_group=64997 expected_mode=0640";
+const OWN_DIR: &str = "expected_owner=0 expected_group=64998 expected_mode=0750";
+const OWN_FILE: &str = "expected_owner=0 expected_group=64998 expected_mode=0640";
+
+/// The start fails with 11. There is one `input_error` line, and directly
+/// before it the complete `wrong_permissions` line.
+fn refused_permissions(case: &PermissionCase) {
+    let env = Environment::new();
+    let path = Path::new(case.path);
+    // The two optional files and a second key are not in the environment's
+    // layout.
+    if case.path.ends_with("7.pub") {
+        let key = format!("{}\n", hex_of(&vector_key(1)));
+        install(path, key.as_bytes(), HELPER_GID);
+    }
+    if case.path.ends_with("helper.conf") {
+        install(path, HELPER_CONF.as_bytes(), HELPER_GID);
+    }
+    if case.path.ends_with("failsafe.conf") {
+        install(path, FAILSAFE_CONF.as_bytes(), HELPER_GID);
+    }
+    let kind = match case.change {
+        Change::Owner => {
+            set_owner(path, HELPER_UID);
+            "owner"
+        }
+        Change::Group(gid) => {
+            set_group(path, gid);
+            "group"
+        }
+        Change::Mode(mode) => {
+            chmod(path, mode);
+            "mode"
+        }
+    };
+    let log = failed_start(&env, &Start::correct(), "Configuration", 11);
+
+    let lines: Vec<&str> = log.lines().collect();
+    let errors: Vec<usize> = (0..lines.len())
+        .filter(|i| lines[*i].starts_with("<3>input_error "))
+        .collect();
+    assert_eq!(
+        errors.len(),
+        1,
+        "{}: one input_error line; the log:\n{log}",
+        case.path
+    );
+    let at = errors[0];
+    let want = format!(
+        "<3>input_error file={} kind={kind} line=0 errno=0",
+        case.label
+    );
+    assert_eq!(lines[at], want, "{}; the log:\n{log}", case.path);
+
+    let want = format!(
+        "<3>wrong_permissions path={} {} {}",
+        case.path, case.found, case.expected
+    );
+    assert!(at > 0, "{}: no line before; the log:\n{log}", case.path);
+    assert_eq!(lines[at - 1], want, "{}; the log:\n{log}", case.path);
+}
+
 #[test]
 #[ignore = "root in a private network namespace; see docs/development.md"]
 fn whole_program_input_owner_exit_11() {
-    // The path given to UID 64998, and its file label (ADR 0005 D7, "Log
-    // lines").
-    let cases: [(&str, &str); 6] = [
-        ("/etc/surma/surma.conf", "surma.conf"),
-        ("/etc/surma/helper.conf", "helper.conf"),
-        ("/etc/surma/failsafe.conf", "failsafe.conf"),
-        ("/etc/surma/ruleset-keys/1.pub", "ruleset-keys/entry"),
-        ("/etc/surma/ruleset-keys", "ruleset-keys"),
-        ("/etc/surma", "config_dir"),
+    let cases = [
+        // A wrong owner.
+        PermissionCase {
+            path: "/etc/surma",
+            label: "config_dir",
+            change: Change::Owner,
+            found: "owner=64998 group=64997 mode=0750",
+            expected: SHARED_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma/surma.conf",
+            label: "surma.conf",
+            change: Change::Owner,
+            found: "owner=64998 group=64997 mode=0640",
+            expected: SHARED_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/helper.conf",
+            label: "helper.conf",
+            change: Change::Owner,
+            found: "owner=64998 group=64998 mode=0640",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/failsafe.conf",
+            label: "failsafe.conf",
+            change: Change::Owner,
+            found: "owner=64998 group=64998 mode=0640",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/ruleset-keys",
+            label: "ruleset-keys",
+            change: Change::Owner,
+            found: "owner=64998 group=64998 mode=0750",
+            expected: OWN_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma/ruleset-keys/1.pub",
+            label: "ruleset-keys/entry",
+            change: Change::Owner,
+            found: "owner=64998 group=64998 mode=0640",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/identity",
+            label: "identity",
+            change: Change::Owner,
+            found: "owner=64998 group=64997 mode=0750",
+            expected: SHARED_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma/identity/host-id",
+            label: "host-id",
+            change: Change::Owner,
+            found: "owner=64998 group=64997 mode=0640",
+            expected: SHARED_FILE,
+        },
+        // A wrong group.
+        PermissionCase {
+            path: "/etc/surma/surma.conf",
+            label: "surma.conf",
+            change: Change::Group(0),
+            found: "owner=0 group=0 mode=0640",
+            expected: SHARED_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/helper.conf",
+            label: "helper.conf",
+            change: Change::Group(SHARED_GID),
+            found: "owner=0 group=64997 mode=0640",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/ruleset-keys",
+            label: "ruleset-keys",
+            change: Change::Group(SHARED_GID),
+            found: "owner=0 group=64997 mode=0750",
+            expected: OWN_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma/identity",
+            label: "identity",
+            change: Change::Group(HELPER_GID),
+            found: "owner=0 group=64998 mode=0750",
+            expected: SHARED_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma",
+            label: "config_dir",
+            change: Change::Group(0),
+            found: "owner=0 group=0 mode=0750",
+            expected: SHARED_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma/failsafe.conf",
+            label: "failsafe.conf",
+            change: Change::Group(SHARED_GID),
+            found: "owner=0 group=64997 mode=0640",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/ruleset-keys/1.pub",
+            label: "ruleset-keys/entry",
+            change: Change::Group(SHARED_GID),
+            found: "owner=0 group=64997 mode=0640",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/identity/host-id",
+            label: "host-id",
+            change: Change::Group(HELPER_GID),
+            found: "owner=0 group=64998 mode=0640",
+            expected: SHARED_FILE,
+        },
+        // A wrong mode.
+        PermissionCase {
+            path: "/etc/surma",
+            label: "config_dir",
+            change: Change::Mode(0o755),
+            found: "owner=0 group=64997 mode=0755",
+            expected: SHARED_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma/surma.conf",
+            label: "surma.conf",
+            change: Change::Mode(0o644),
+            found: "owner=0 group=64997 mode=0644",
+            expected: SHARED_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/ruleset-keys/1.pub",
+            label: "ruleset-keys/entry",
+            change: Change::Mode(0o644),
+            found: "owner=0 group=64998 mode=0644",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/helper.conf",
+            label: "helper.conf",
+            change: Change::Mode(0o600),
+            found: "owner=0 group=64998 mode=0600",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/identity",
+            label: "identity",
+            change: Change::Mode(0o2750),
+            found: "owner=0 group=64997 mode=2750",
+            expected: SHARED_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma/failsafe.conf",
+            label: "failsafe.conf",
+            change: Change::Mode(0o644),
+            found: "owner=0 group=64998 mode=0644",
+            expected: OWN_FILE,
+        },
+        PermissionCase {
+            path: "/etc/surma/ruleset-keys",
+            label: "ruleset-keys",
+            change: Change::Mode(0o755),
+            found: "owner=0 group=64998 mode=0755",
+            expected: OWN_DIR,
+        },
+        PermissionCase {
+            path: "/etc/surma/identity/host-id",
+            label: "host-id",
+            change: Change::Mode(0o644),
+            found: "owner=0 group=64997 mode=0644",
+            expected: SHARED_FILE,
+        },
+        // The line names the key that is wrong.
+        PermissionCase {
+            path: "/etc/surma/ruleset-keys/7.pub",
+            label: "ruleset-keys/entry",
+            change: Change::Mode(0o644),
+            found: "owner=0 group=64998 mode=0644",
+            expected: OWN_FILE,
+        },
     ];
-    for (path, label) in cases {
-        let env = Environment::new();
-        // The two optional files are not in the environment's layout.
-        if path.ends_with("helper.conf") {
-            write_file(Path::new(path), HELPER_CONF.as_bytes(), 0o644);
-        }
-        if path.ends_with("failsafe.conf") {
-            write_file(Path::new(path), FAILSAFE_CONF.as_bytes(), 0o644);
-        }
-        give_to(Path::new(path), HELPER_UID);
-        let log = failed_start(&env, &Start::correct(), "Configuration", 11);
-
-        let lines: Vec<&str> = log
-            .lines()
-            .filter(|l| l.starts_with("<3>input_error "))
-            .collect();
-        assert_eq!(
-            lines.len(),
-            1,
-            "{path}: one input_error line; the log:\n{log}"
-        );
-        assert_eq!(field(lines[0], "file"), label, "{path}: {}", lines[0]);
-        assert_eq!(field(lines[0], "kind"), "owner", "{path}: {}", lines[0]);
+    for case in &cases {
+        refused_permissions(case);
     }
 
-    // The host ID never stops the start (ADR 0005 D8).
+    // A malformed host ID with the right owner, group and mode does not stop
+    // the Helper (ADR 0005 D8).
     let env = Environment::new();
-    give_to(&config_path("identity/host-id"), HELPER_UID);
+    install(
+        &config_path("identity/host-id"),
+        b"not-a-uuid\n",
+        SHARED_GID,
+    );
     let mut helper = env.start(&Start::correct());
-    helper.wait_for_prefix("<3>host_id_unusable file=host-id kind=owner ");
+    helper.wait_for_line("<3>host_id_unusable file=host-id kind=malformed errno=0");
     refused_as_root(&mut helper);
     helper.assert_running();
+    let log = helper.log();
+    assert!(!has_event(&log, "wrong_permissions"), "the log:\n{log}");
+    assert!(!has_event(&log, "input_error"), "the log:\n{log}");
 }

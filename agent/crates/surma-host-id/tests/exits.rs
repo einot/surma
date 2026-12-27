@@ -3,7 +3,9 @@
 //! tests").
 //!
 //! An argument gives 2. Without one, on a host without `/etc/surma`, the ID
-//! cannot be created: 14. Any other OS gives 3.
+//! cannot be created: 14, after the reason (spec §9). With GID 0 the program
+//! ends with 10 before it looks, so that test needs another GID. Any other OS
+//! gives 3.
 //!
 //! As root the program could create a real host ID, so the Linux tests refuse
 //! to start it where `/etc/surma` exists.
@@ -78,6 +80,22 @@ fn require_no_config_dir() {
     }
 }
 
+/// Fails if the program would start with GID 0.
+#[cfg(target_os = "linux")]
+fn require_another_gid_than_0() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let gid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Gid:"))
+        .and_then(|ids| ids.split_whitespace().next())
+        .expect("no Gid in /proc/self/status");
+    assert_ne!(
+        gid, "0",
+        "this test cannot run with GID 0, with which surma-host-id ends with 10 before it \
+         looks for /etc/surma; run it as an ordinary user"
+    );
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn an_argument_exits_2() {
@@ -91,11 +109,16 @@ fn an_argument_exits_2() {
 #[cfg(target_os = "linux")]
 fn without_a_configuration_directory_it_exits_14() {
     require_no_config_dir();
+    require_another_gid_than_0();
     let (code, stderr) = run(&mut host_id());
     assert_eq!(code, Some(14), "{stderr}");
     assert_eq!(
         stderr,
-        "<3>host_id_not_created errno=2\n<2>exit name=HostIdFailed code=14\n"
+        concat!(
+            "<3>input_error file=config_dir kind=missing line=0 errno=0\n",
+            "<3>host_id_not_created errno=2\n",
+            "<2>exit name=HostIdFailed code=14\n"
+        )
     );
 }
 

@@ -25,8 +25,8 @@ pub(crate) fn start() -> Exit {
 
     // Step 2. No `SO_PEERCRED` may be read before the check of the PID
     // namespace (ADR 0005 D3).
-    let own_uid = match surma_agent_io::check_privileges(Privileges::agent_ok) {
-        Ok(uid) => uid,
+    let own = match surma_agent_io::check_privileges(Privileges::agent_ok) {
+        Ok(own) => own,
         Err(exit) => return exit,
     };
     if !surma_agent_io::parent_is_visible() {
@@ -38,7 +38,9 @@ pub(crate) fn start() -> Exit {
     let paths = Paths::production();
     let owners = Owners {
         config_uid: 0,
-        state_uid: own_uid,
+        state_uid: own.uid,
+        own_gid: own.gid,
+        shared_gid: own.shared_gid,
     };
     let inputs = match crate::read_agent_inputs(&paths, &owners) {
         Ok(inputs) => inputs,
@@ -48,8 +50,9 @@ pub(crate) fn start() -> Exit {
         }
     };
     if let Err(error) = &inputs.settings {
-        // The rules are restored all the same: at a boot nobody else offers
-        // the saved ruleset (ADR 0005 D7, U13).
+        // The rules are restored all the same, also after wrong permissions:
+        // at a boot nobody else offers the saved ruleset (ADR 0005 D7, U13,
+        // U17).
         log::input_error(error);
         log::line(log::ERROR, format_args!("no_controller_contact"));
     }

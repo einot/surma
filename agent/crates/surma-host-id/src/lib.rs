@@ -4,7 +4,9 @@
 //! It is the only one of Surma's programs that runs as root. It therefore does
 //! nothing else, ends at once, reads the content of no file and no environment
 //! variable, and never replaces an ID that exists. It does not check its user
-//! or its privileges: its unit confines it (ADR 0005 D7, D8).
+//! or its privileges: its unit confines it. It does refuse to run with GID 0,
+//! because its GID is the group it judges the directories against (ADR 0005
+//! D7, D8).
 //!
 //! The Linux I/O that the agent's programs share is in `surma-agent-io`, and
 //! the form of the ID in `surma-agent-core`. On any operating system other

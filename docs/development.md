@@ -32,7 +32,8 @@ them may be shipped yet:
   connection ends. It does not contact a controller, and nothing writes that
   file yet. It tells systemd nothing.
 - `surma-host-id` creates `/etc/surma/identity/host-id` once and ends. It never
-  replaces an existing one. It runs as root and does not check its privileges.
+  replaces an existing one. It runs as root and checks of its privileges only
+  that its GID is not 0.
 
 The two services read their files in `/etc/surma` (ARCHITECTURE.md §25.1). All
 three programs use the libraries `surma-agent-core` and `surma-agent-io`. No
@@ -761,7 +762,9 @@ Last, the whole-program tests, as root:
 These tests start the built programs with `setpriv`: `surma-helper` as UID
 64998 with only `CAP_NET_ADMIN`; `surma-agent`, or a client in its place, as
 UID 64999 without any capability; and `surma-host-id` as UID 0 with GID 64997
-and without any capability. Keep `--workspace`: the test of both programs
+and without any capability. Three cases start `surma-host-id` with GID 0
+instead, also without any capability; it then refuses the GID, or an argument,
+before it looks at any file. Keep `--workspace`: the test of both programs
 together takes `surma-helper` from the build output beside `surma-agent`.
 
 - cargo does not run as root. Only the built test programs that contain such
@@ -808,7 +811,8 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
 - **No `/etc/surma`, and no root,** for ordinary tests of `surma-host-id`. Two
   of them start the built program and refuse to if `/etc/surma` exists, because
   as root it would create a real host ID. One needs a directory that it cannot
-  write to, and fails as root, by design.
+  write to, and fails as root, by design. So does one in `surma-agent-io`,
+  which needs an `identity/` that it cannot enter (mode 0050).
 - **No root, no `CAP_SYS_PTRACE`, and Yama's `kernel.yama.ptrace_scope` at 0
   or 1** for `core_dumps_are_disabled` in `surma-agent-io`. This is an ordinary
   test, so a plain `cargo test` as root fails on it, by design. The test shows

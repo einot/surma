@@ -1,6 +1,8 @@
 //! The built program `surma-host-id`, run as its unit runs it: UID 0, GID
 //! 64997 and no capability (ADR 0005 D2, D7, D8 and "Test plan", whole
-//! programs; step 5 of issue #29).
+//! programs; step 5 of issue #29; spec §9, owner, group and mode). Some cases
+//! instead start it with GID 0, still without a capability, to show that it
+//! refuses that GID and that the arguments are judged first.
 //!
 //! The tests run as root. They create `/etc/surma` and remove it again, so
 //! they run one at a time, and they fail without touching anything if it
@@ -179,7 +181,7 @@ struct Environment {
 
 impl Drop for Environment {
     fn drop(&mut self) {
-        // Every process has ended or been killed inside `run_command`.
+        // Every process has ended or been killed inside `run_command_with_gid`.
         if self.made {
             let _ = std::fs::remove_dir_all(CONFIG_DIR);
         }
@@ -227,13 +229,23 @@ impl Environment {
     /// umask of 077, so that the program has to set its modes itself. Gives
     /// the exit code and everything written to standard output and error.
     fn run_command(&self, program: &Path, args: &[&str]) -> (Option<i32>, String) {
+        self.run_command_with_gid(SURMA_GID, program, args)
+    }
+
+    /// As `run_command`, with the GID `gid`.
+    fn run_command_with_gid(
+        &self,
+        gid: u32,
+        program: &Path,
+        args: &[&str],
+    ) -> (Option<i32>, String) {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let output = self.temp().join(format!("output-{n}.log"));
         let file = File::create(&output).unwrap();
         let mut child = Command::new("setpriv")
             .env_clear()
             .env("PATH", PATH_VARIABLE)
-            .arg(format!("--regid={SURMA_GID}"))
+            .arg(format!("--regid={gid}"))
             .args([
                 "--clear-groups",
                 "--no-new-privs",
@@ -273,6 +285,11 @@ impl Environment {
 
     fn run(&self, args: &[&str]) -> (Option<i32>, String) {
         self.run_command(&self.temp().join("surma-host-id"), args)
+    }
+
+    /// As `run`, with the GID `gid`.
+    fn run_with_gid(&self, gid: u32, args: &[&str]) -> (Option<i32>, String) {
+        self.run_command_with_gid(gid, &self.temp().join("surma-host-id"), args)
     }
 }
 
@@ -354,8 +371,11 @@ fn whole_program_host_id_is_created_once() {
 struct Case {
     what: &'static str,
     prepare: fn(&Environment),
+    /// The GID the program is started with.
+    gid: u32,
     args: &'static [&'static str],
     code: i32,
+    /// Everything the program writes.
     output: &'static str,
 }
 
@@ -373,6 +393,7 @@ fn whole_program_host_id_refuses_or_leaves() {
                 set_owner(Path::new(HOST_ID), OTHER_UID, SURMA_GID);
                 chmod(Path::new(HOST_ID), 0o666);
             },
+            gid: SURMA_GID,
             args: &[],
             code: 0,
             output: "<5>host_id_exists\n",
@@ -380,6 +401,7 @@ fn whole_program_host_id_refuses_or_leaves() {
         Case {
             what: "host-id a dangling symlink",
             prepare: |env| symlink(env.temp().join(TARGET), HOST_ID).unwrap(),
+            gid: SURMA_GID,
             args: &[],
             code: 0,
             output: "<5>host_id_exists\n",
@@ -387,9 +409,14 @@ fn whole_program_host_id_refuses_or_leaves() {
         Case {
             what: "identity missing",
             prepare: |_| std::fs::remove_dir(IDENTITY_DIR).unwrap(),
+            gid: SURMA_GID,
             args: &[],
             code: 14,
-            output: "<3>host_id_not_created errno=2\n<2>exit name=HostIdFailed code=14\n",
+            output: concat!(
+                "<3>input_error file=identity kind=missing line=0 errno=0\n",
+                "<3>host_id_not_created errno=2\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
         },
         Case {
             what: "identity a symlink to a good directory",
@@ -400,28 +427,78 @@ fn whole_program_host_id_refuses_or_leaves() {
                 std::fs::remove_dir(IDENTITY_DIR).unwrap();
                 symlink(&target, IDENTITY_DIR).unwrap();
             },
+            gid: SURMA_GID,
             args: &[],
             code: 14,
-            output: "<3>host_id_not_created errno=0\n<2>exit name=HostIdFailed code=14\n",
+            output: concat!(
+                "<3>input_error file=identity kind=symlink line=0 errno=0\n",
+                "<3>host_id_not_created errno=0\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
         },
         Case {
             what: "identity writable by its group",
             prepare: |_| chmod(Path::new(IDENTITY_DIR), 0o770),
+            gid: SURMA_GID,
             args: &[],
             code: 14,
-            output: "<3>host_id_not_created errno=0\n<2>exit name=HostIdFailed code=14\n",
+            output: concat!(
+                "<3>wrong_permissions path=/etc/surma/identity owner=0 group=64997 mode=0770 ",
+                "expected_owner=0 expected_group=64997 expected_mode=0750\n",
+                "<3>input_error file=identity kind=mode line=0 errno=0\n",
+                "<3>host_id_not_created errno=0\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
+        },
+        Case {
+            what: "identity of the group root",
+            prepare: |_| set_owner(Path::new(IDENTITY_DIR), 0, 0),
+            gid: SURMA_GID,
+            args: &[],
+            code: 14,
+            output: concat!(
+                "<3>wrong_permissions path=/etc/surma/identity owner=0 group=0 mode=0750 ",
+                "expected_owner=0 expected_group=64997 expected_mode=0750\n",
+                "<3>input_error file=identity kind=group line=0 errno=0\n",
+                "<3>host_id_not_created errno=0\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
         },
         Case {
             what: "/etc/surma of another owner",
             // The group stays, so that the program can still enter it.
             prepare: |_| set_owner(Path::new(CONFIG_DIR), OTHER_UID, SURMA_GID),
+            gid: SURMA_GID,
             args: &[],
             code: 14,
-            output: "<3>host_id_not_created errno=0\n<2>exit name=HostIdFailed code=14\n",
+            output: concat!(
+                "<3>wrong_permissions path=/etc/surma owner=64999 group=64997 mode=0750 ",
+                "expected_owner=0 expected_group=64997 expected_mode=0750\n",
+                "<3>input_error file=config_dir kind=owner line=0 errno=0\n",
+                "<3>host_id_not_created errno=0\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
         },
+        Case {
+            what: "/etc/surma of mode 0755",
+            prepare: |_| chmod(Path::new(CONFIG_DIR), 0o755),
+            gid: SURMA_GID,
+            args: &[],
+            code: 14,
+            output: concat!(
+                "<3>wrong_permissions path=/etc/surma owner=0 group=64997 mode=0755 ",
+                "expected_owner=0 expected_group=64997 expected_mode=0750\n",
+                "<3>input_error file=config_dir kind=mode line=0 errno=0\n",
+                "<3>host_id_not_created errno=0\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
+        },
+        // A stricter mode than D2's passes the check, so there is no
+        // `input_error`: only the creation fails.
         Case {
             what: "identity not writable",
             prepare: |_| chmod(Path::new(IDENTITY_DIR), 0o550),
+            gid: SURMA_GID,
             args: &[],
             code: 14,
             output: "<3>host_id_not_created errno=13\n<2>exit name=HostIdFailed code=14\n",
@@ -435,25 +512,102 @@ fn whole_program_host_id_refuses_or_leaves() {
                 chmod(Path::new(HOST_ID), 0o640);
                 chmod(Path::new(IDENTITY_DIR), 0o770);
             },
+            gid: SURMA_GID,
             args: &[],
             code: 0,
             output: "<5>host_id_exists\n",
         },
         // D8 step 1: only "does not exist" counts as missing. Here looking for
-        // the name gives EACCES.
+        // the name gives EACCES. D8 step 2: the directories are checked all the
+        // same, and the errno stays that of the look.
         Case {
             what: "identity that cannot be entered",
             prepare: |_| set_owner(Path::new(IDENTITY_DIR), OTHER_UID, OTHER_GID),
+            gid: SURMA_GID,
             args: &[],
             code: 14,
-            output: "<3>host_id_not_created errno=13\n<2>exit name=HostIdFailed code=14\n",
+            output: concat!(
+                "<3>wrong_permissions path=/etc/surma/identity owner=64999 group=64999 ",
+                "mode=0750 expected_owner=0 expected_group=64997 expected_mode=0750\n",
+                "<3>input_error file=identity kind=owner line=0 errno=0\n",
+                "<3>host_id_not_created errno=13\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
+        },
+        // D7: started by hand as root without the group `surma`.
+        Case {
+            what: "GID 0",
+            prepare: |_| {},
+            gid: 0,
+            args: &[],
+            code: 10,
+            output: "<3>group_unexpected gid=0\n<2>exit name=Environment code=10\n",
+        },
+        // D8: the GID is judged before the name is looked for.
+        Case {
+            what: "GID 0 while host-id exists",
+            prepare: |_| {
+                std::fs::write(HOST_ID, b"00112233-4455-4677-8899-aabbccddeeff\n").unwrap();
+                set_owner(Path::new(HOST_ID), 0, SURMA_GID);
+                chmod(Path::new(HOST_ID), 0o640);
+            },
+            gid: 0,
+            args: &[],
+            code: 10,
+            output: "<3>group_unexpected gid=0\n<2>exit name=Environment code=10\n",
         },
         Case {
             what: "one argument",
             prepare: |_| {},
+            gid: SURMA_GID,
             args: &["x"],
             code: 2,
             output: "<2>exit name=Usage code=2\n",
+        },
+        // "Public interfaces", `surma-host-id`: the arguments come before the
+        // GID.
+        Case {
+            what: "one argument and GID 0",
+            prepare: |_| {},
+            gid: 0,
+            args: &["x"],
+            code: 2,
+            output: "<2>exit name=Usage code=2\n",
+        },
+        // "Public interfaces": only the first fault of the two directories is
+        // logged, and `/etc/surma` comes first (D8 step 2).
+        Case {
+            what: "both directories faulty",
+            prepare: |_| {
+                chmod(Path::new(CONFIG_DIR), 0o755);
+                chmod(Path::new(IDENTITY_DIR), 0o770);
+            },
+            gid: SURMA_GID,
+            args: &[],
+            code: 14,
+            output: concat!(
+                "<3>wrong_permissions path=/etc/surma owner=0 group=64997 mode=0755 ",
+                "expected_owner=0 expected_group=64997 expected_mode=0750\n",
+                "<3>input_error file=config_dir kind=mode line=0 errno=0\n",
+                "<3>host_id_not_created errno=0\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
+        },
+        // D2: the group must have search permission. The program owns the
+        // directory, so it can look for the name; D7 then gives errno 0.
+        Case {
+            what: "identity closed to its group",
+            prepare: |_| chmod(Path::new(IDENTITY_DIR), 0o700),
+            gid: SURMA_GID,
+            args: &[],
+            code: 14,
+            output: concat!(
+                "<3>wrong_permissions path=/etc/surma/identity owner=0 group=64997 mode=0700 ",
+                "expected_owner=0 expected_group=64997 expected_mode=0750\n",
+                "<3>input_error file=identity kind=mode line=0 errno=0\n",
+                "<3>host_id_not_created errno=0\n",
+                "<2>exit name=HostIdFailed code=14\n"
+            ),
         },
     ];
 
@@ -473,7 +627,7 @@ fn whole_program_host_id_refuses_or_leaves() {
         };
         let before = look();
 
-        let (code, log) = env.run(case.args);
+        let (code, log) = env.run_with_gid(case.gid, case.args);
         assert_eq!(code, Some(case.code), "{}; the output:\n{log}", case.what);
         assert_eq!(log, case.output, "{}", case.what);
         assert_eq!(look(), before, "{}: something changed", case.what);

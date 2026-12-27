@@ -25,6 +25,11 @@
 - Amended 2026-12-25 for step 5: `surma-host-id` checks its directories and
   takes a lock (D7, D8, the interfaces, the test plan, A26), configuring a
   host in advance (D8, O9), and the user's decision on its tests as root (U16).
+- Amended 2026-12-27 for U17: a wrong owner, group or mode in `/etc/surma`
+  ends the program, except for `agent.conf`; the rule, its log lines and what
+  it means for the host (D2, D7, D8, the interfaces, the test plan, A27); a
+  service has exactly one group besides its own (D7); and who creates the
+  directories (D2, O9).
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -124,6 +129,59 @@ and the controller's in `/etc/surma-controller` (U9, which also says what the
 answer does not mention). The directory `identity/` within `/etc/surma` is my
 choice (D8).
 
+**Owner, group and mode are checked** (U17; the exact rule is mine, A27). Each
+path in `/etc/surma` that a program reads SHALL have:
+
+| | Rule |
+|---|---|
+| Owner | exactly root |
+| Group | exactly the one in the table above |
+| Mode | no bit that the table does not have, the setuid, setgid and sticky bits included; and at least what the group needs: read for a file, search (`x`) for a directory, and for `ruleset-keys/` read as well |
+
+- *Accepted:* a stricter mode that still lets the group in, such as 0440 or
+  0550.
+- *Refused:* 0644 and 0755; `root:root 0600`, as a wrong group; 0600 with the
+  right group, as a wrong mode; another group, also one chosen on purpose.
+- *ACLs* are not looked at. With an ACL, the group bits of the mode show the
+  ACL's mask (Sources). A further reader within 0640 therefore goes unnoticed,
+  and a mask that allows writing is refused.
+- *How a program knows the group IDs.* It looks up no names (A5). A service's
+  own GID is `surma-helper` or `surma-agent`, and the one other group it has
+  is `surma` (D7). `surma-host-id` uses its own GID, which its unit sets to
+  `surma`.
+- *What a fault does* is in D7. It ends the program, with one exception, which
+  the user approved: `agent.conf`.
+- *Not under this rule:* `/var/lib/surma` and `ruleset.bin` in it. Their check
+  stays as it was: the owner, and not writable by group or others. A fault
+  there does not end the Network Agent (D7).
+- *Not checked yet:* `ca.pem` and `bootstrap-token`. No program reads them so
+  far; systemd only looks whether the token exists (D8). Their check comes
+  with the code that reads them, in #37.
+
+**Who creates the directories** (U17). The package creates `/etc/surma`,
+`identity/` and `ruleset-keys/` once, when it is installed, and only those
+that are missing. It never changes one that exists, and nothing else resets
+their owner, group or mode. The script is for #55. It runs after
+`systemd-sysusers`, because it needs the groups. A name that exists, a
+symlink included, is not missing.
+
+A configuration management tool such as Ansible can write the files:
+
+- *after the package was installed:* it fills the directories, and then
+  `surma.target` is started. Installing the package therefore SHALL NOT start
+  Surma (#55);
+- *before the package is installed:* it first creates the groups `surma`,
+  `surma-agent` and `surma-helper`, then the directories and files with the
+  owners, groups and modes above. The `sysusers.d` file leaves existing groups
+  alone (Sources), and the package adds only what is missing. If the tool uses
+  another group, nothing corrects that, and the programs end with an error
+  that names the path (D7).
+
+`tmpfiles.d` is not used for these directories. In systemd 249 its type `d`
+adjusts the owner and mode of an existing directory, which is more than
+creating a missing one, and I found no form in that version's manual that only
+creates (Sources).
+
 **Three configuration files** (U13). ADR 0004 has one, `agent.conf`. An
 earlier version of this ADR had one for both services, `surma.conf`. Now
 `surma.conf` holds only the settings that both services use, and each service
@@ -149,8 +207,9 @@ has a file of its own that the other never opens:
 - `landlock_required` is two settings with one name: each service has its
   own, and one can be relaxed without the other.
 - All three have the line grammar, the size limits and the file checks of
-  `agent.conf` in ADR 0004, D4. Each service checks each of its files as a
-  whole, unknown sections and keys included, and rejects it as a whole.
+  `agent.conf` in ADR 0004, D4, with the rule above for owner, group and mode.
+  Each service checks each of its files as a whole, unknown sections and keys
+  included, and rejects it as a whole.
 - A key in the wrong file is therefore an error, `UnknownSection` or
   `UnknownKey`, with the file and the line, from every service that reads
   that file. The error does not name the right file; ARCHITECTURE.md §25.1
@@ -866,9 +925,11 @@ fails, it does not start (exit 10). The units also set `LimitCORE=0`
 4. The socket checks of D4: exit 13.
 5. The inputs: `/etc/surma`, `surma.conf`, `helper.conf`, `failsafe.conf`,
    `ruleset-keys/` and its entries, `identity/`, `host-id`, checked and read
-   as in ADR 0004, D4. Exit 11, except for a missing `helper.conf`, which
-   means its defaults, a missing `failsafe.conf`, and for `identity/` and
-   `host-id`, which only leave the Helper without a host ID.
+   as in ADR 0004, D4, with the rule of D2 for owner, group and mode. Exit 11,
+   except for a missing `helper.conf`, which means its defaults, a missing
+   `failsafe.conf`, and an `identity/` or `host-id` that is missing or faulty
+   in another way than its permissions: that only leaves the Helper without a
+   host ID (D8).
 6. The notify socket (exit 10), the netlink sockets, the probe (exit 12).
 7. Landlock and seccomp (#31, #32), before the first accept.
 8. The loop, in LISTENING.
@@ -880,8 +941,8 @@ fails, it does not start (exit 10). The units also set `LimitCORE=0`
    five capability sets empty. Otherwise exit 10. Then the PID namespace
    (below): exit 10.
 3. `/etc/surma` and `surma.conf`: exit 11. Then `agent.conf`: missing or
-   faulty, the start goes on without contact to the controller (below). Its
-   other inputs belong to #37.
+   faulty, wrong permissions included, the start goes on without contact to
+   the controller (below). Its other inputs belong to #37.
 4. Landlock (#31), the watchdog thread (exit 13), seccomp (#32) (D6).
 5. The loop: finish a repair (D9, #42), read the saved ruleset and, from #37
    on, `host-id`, draw a session ID, connect, then ADR 0004, D7 with D5's
@@ -901,6 +962,9 @@ The Network Agent does not read `NOTIFY_SOCKET`.
 | 4 | the watchdog thread | `watchdog_thread_failed` | 13 |
 | 5 | no session ID | `session_id_failed` | 13 |
 | 5 | `poll` | `poll_failed` or `poll_invalid_descriptor` | 32 |
+
+In step 3, the line `wrong_permissions` comes directly before `input_error` if
+the owner, the group or the mode is wrong ("Log lines").
 
 Once the loop runs, only the causes in the last two rows and the watchdog end
 the Network Agent. No failure of the Helper, the connection or the saved ruleset does.
@@ -924,7 +988,7 @@ outcome differs from that of the read before (below).
 - the GID is not 0 and equals the effective GID;
 - group 0 is not among the supplementary groups;
 - besides the service's own GID, which systemd also puts in that list, there
-  is at most one supplementary group. A group that is in the list more than
+  is exactly one supplementary group. A group that is in the list more than
   once counts once.
 
 Notes:
@@ -933,9 +997,13 @@ Notes:
   to files that Surma's units never meant to give, and neither
   `no_new_privs` nor the capability sets show it.
 - *Which one other group.* It should be `surma`. The services do not look up
-  names (A5), so they cannot compare it. If it is another group, the service
-  cannot enter `/etc/surma` (D2) and ends with exit 11. No supplementary
-  group at all is accepted here for the same reason.
+  names (A5), so they cannot compare it here. They take its GID as that of
+  `surma` when they check the files (D2). If it is another group, `/etc/surma`
+  has a wrong group for them, and they end with exit 11 and a line with both
+  numbers.
+- *Why not none.* Without a second group a service does not know which group
+  `/etc/surma` must have. Until U17 none was accepted, because the group of
+  the files was not checked.
 - *Why a repeated group counts once.* A drop-in with
   `SupplementaryGroups=surma` gives nothing new, but by its source systemd 249
   then appends the group a second time, and Linux 5.15 keeps both entries
@@ -973,19 +1041,25 @@ directly (D3).
 | `/etc/surma` or `surma.conf`, missing or faulty | exit 11 | exit 11 |
 | `helper.conf` missing | starts with the defaults, one log line | not affected |
 | `helper.conf` faulty | exit 11 | not affected |
-| `agent.conf` missing or faulty | not affected | restores the rules, no contact to the controller |
+| `failsafe.conf` missing | no failsafe | not affected |
+| `failsafe.conf` faulty; `ruleset-keys/` or a key in it, missing or faulty | exit 11 | not affected |
+| `identity/` or `host-id`: wrong owner, group or mode, or access denied | exit 11 | does not read it before #37 |
+| `identity/` or `host-id`: missing, or any other fault | runs without a host ID and refuses every ruleset (D8) | does not read it before #37 |
+| `agent.conf` missing or faulty, wrong permissions included | not affected | restores the rules, no contact to the controller |
 
 - *Missing* means only that the name does not exist (`ENOENT`), after
   `/etc/surma` itself has passed its check. A file removed between the
   `lstat` and the open counts as missing, as for `failsafe.conf`. *Faulty* is
-  everything else: a symlink, dangling or not; not a regular file; another
-  owner; writable by group or others; not readable, for example with a wrong
-  group; exchanged while it was opened; too large; or an error of the
-  grammar, an unknown or missing key or a refused value. A faulty
-  `helper.conf` never leads to its defaults.
-- The programs check that root owns a file and that neither group nor others
-  can write it. They do not check the group. A wrong group shows as a file
-  that cannot be read.
+  everything else: a symlink, dangling or not; not a regular file; an owner,
+  group or mode that D2 does not allow; not readable for another reason;
+  exchanged while it was opened; too large; or an error of the grammar, an
+  unknown or missing key or a refused value. A faulty `helper.conf` never
+  leads to its defaults.
+- The programs check owner, group and mode, in this order, by the rule of D2:
+  before a file is opened, and again on the opened file. The first that is
+  wrong is reported. What this does not explain, for example a denial by an
+  ACL or by SELinux, shows as a file that cannot be read (`kind=io errno=13`)
+  and is treated like wrong permissions.
 - *Keys and their checks.* The Helper interprets the three keys of
   `surma.conf` and `boot_wait_limit` (D6), and, once #31 is implemented, its
   own `landlock_required`. #31 defines that check for both services: `true`
@@ -993,18 +1067,43 @@ directly (D3).
   other keys of `agent.conf` are accepted with any value until the issues
   that use them (#31, #37, #41) check them. `endpoint` must be present.
 
+**What wrong permissions mean for the host** (U17). The user decided that Surma
+ends with an error. A27 says which of these consequences the user had been
+told. They are those of a fault that ends a program. For `agent.conf` the next
+part applies instead: the rules are restored, and after the correction the
+administrator restarts `surma-agent.service`.
+
+- The programs read `/etc/surma` only when they start. A wrong `chmod` is
+  therefore noticed at the next restart, upgrade or boot, not at once. (From
+  #37 on, the Network Agent reads `host-id` more often. What it does if it
+  then finds wrong permissions, #37 decides.)
+- On a running host the rules stay in the kernel, but nobody repairs them as
+  long as the Helper does not start.
+- **After a boot the host has none of Surma's rules until the permissions are
+  corrected, and its network starts.** The start fails at once, so the network
+  does not wait for the boot wait limit.
+- systemd tries again every 5 s. Once the permissions are right, Surma starts
+  by itself and restores the rules.
+- For `surma.conf`, `helper.conf`, `failsafe.conf` and the keys this is the
+  same as with a mistake in their content. For `host-id` it is not: a
+  malformed one leaves the Helper running without an ID (D8).
+- `systemctl status` shows the failed start and the last lines of the log. The
+  log names the path, what was found and what is expected ("Log lines").
+
 **The Network Agent without a usable `agent.conf`** (U13; from step 4 of
 "Implementation steps" on). It is not enough that the Helper runs. At a boot,
 the Network Agent is the one that offers the saved ruleset. If it ended
 because of a mistake in a file of its own, nobody would offer it, and the
 host would start its network without Surma's rules, although the Helper is
 healthy. Separate files alone therefore do not protect the host at the next
-boot. So the Network Agent:
+boot. This holds for wrong permissions of the file too. The user approved it as
+the exception to the rule that wrong permissions end the program (U17). So the
+Network Agent:
 
 - takes nothing from the file, not even keys whose lines are correct, and
   treats `landlock_required` as `true`;
-- logs `input_error` for the file and then `no_controller_contact`, both at
-  error level, once;
+- logs `input_error` for the file, with `wrong_permissions` before it if that
+  is the fault, and then `no_controller_contact`, all at error level, once;
 - connects to the Helper, restores or reloads the saved ruleset, and keeps
   the connection, in every respect as usual. No exit code belongs to this
   state;
@@ -1030,7 +1129,8 @@ without Landlock although no readable setting allows it.
 
 The issues that add checks (#31, #37, #41) SHALL treat a refused value in
 `agent.conf` in the same way. What a fault in the files it names does (the CA
-certificate, the token) is for #37 to decide.
+certificate, the token), wrong permissions included, is for #37 to decide. No
+program reads these two files yet.
 
 **Exit codes** (ADR 0004, D9). `ChannelClosed` 20, `ChannelFailed` 21,
 `HelperHeartbeat` 22 and `ClientResponse` 23 are retired and their numbers
@@ -1045,11 +1145,14 @@ codes, and code 1 stays with the Rust runtime.
 | 0 | the ID was created, or the name `host-id` existed |
 | 2 | an argument was given |
 | 3 | built for another operating system |
-| 10 | core dumps could not be disabled |
+| 10 | core dumps could not be disabled, or its GID is 0 |
 | 14 | the ID could not be created: a directory failed its check, no random bytes, another instance is at work, or a file operation failed |
 
-It does not check its own user or privileges. Its unit confines it (D8), and
-run by hand it can do no more than the user who runs it. As the only one of
+It does not check its own user or capabilities. Its unit confines it (D8), and
+run by hand it can do no more than the user who runs it. It does check that its
+GID is not 0, because it takes this GID as that of `surma` (D2). Started by
+hand as root without the group, it would otherwise find fault with directories
+that are right, and name root's group as the expected one. As the only one of
 the three it can end with 0; ADR 0004's "code 0 is never used" holds for the
 services. On another operating system each program only logs the exit line
 and gives 3, whatever its arguments, as in ADR 0004, A44.
@@ -1057,6 +1160,7 @@ and gives 3, whatever its arguments, as in ADR 0004, A44.
 **Log lines** added to those of ADR 0004, D10 (same form):
 
 ```
+<3>wrong_permissions path=<path> owner=<n> group=<n> mode=<octal> expected_owner=<n> expected_group=<n> expected_mode=<octal>
 <5>config_defaults file=helper.conf
 <3>no_controller_contact
 <5>connected
@@ -1079,6 +1183,7 @@ and gives 3, whatever its arguments, as in ADR 0004, A44.
 <4>connect_failed errno=<n>
 <3>wrong_listener uid=<n>
 <3>watchdog_thread_failed errno=<n>
+<3>group_unexpected gid=0
 <5>host_id_created
 <5>host_id_exists
 <3>host_id_not_created errno=<n>
@@ -1088,11 +1193,32 @@ and gives 3, whatever its arguments, as in ADR 0004, A44.
 group as a decimal number, in the kernel's order, separated by commas without
 spaces, or `-` if there is none.
 
+*`wrong_permissions`* comes directly before the `input_error` of a wrong owner,
+group or mode, and before no other line. For example:
+
+```
+<3>wrong_permissions path=/etc/surma/surma.conf owner=0 group=0 mode=0600 expected_owner=0 expected_group=997 expected_mode=0640
+<3>input_error file=surma.conf kind=group line=0 errno=0
+<2>exit name=Configuration code=11
+```
+
+- `<path>` is the full path, one of the fixed paths of D2. For a key it is
+  `/etc/surma/ruleset-keys/<id>.pub`, with the ID as a number. A name found
+  on disk is never logged.
+- `<octal>` is the mode in at least four octal digits, without the file type.
+  `expected_mode` is that of D2; a stricter one is accepted too (D2).
+- The numbers are IDs, not names, because the programs look up no names (A5).
+- The line is defined only for a path in `/etc/surma` with a required group.
+  For `state_dir`, `ruleset.bin`, an entry of `ruleset-keys/` whose name is not
+  a key name, or an error without a required group, `log::input_error` leaves
+  it out and writes only its own line. No program logs such an `input_error`
+  for a wrong owner, group or mode.
+
 The sides use these lines:
 
 | Line | Helper | Network Agent |
 |---|---|---|
-| `core_dumps_not_disabled`, `privileges_unreadable`, `privileges_unexpected`, `pid_namespace_unexpected` | yes | yes |
+| `core_dumps_not_disabled`, `privileges_unreadable`, `privileges_unexpected`, `pid_namespace_unexpected`, `wrong_permissions` | yes | yes |
 | `connected` | after an accept that passed its checks | after a connect that passed its check |
 | `connection_ended reason=` | `closed`, `recv`, `send`, `silent` | `closed`, `recv`, `send`, `no_answer`, `bad_response` |
 | `config_defaults`, `privileges_not_cleared`, `connection_refused`, `connection_unchecked`, `accept_failed`, `listener_failed`, `listener_unusable`, `socket_file_refused`, `boot_wait_limit_reached` | yes | no |
@@ -1145,7 +1271,7 @@ down and the accept itself did not fail (D4).
 | `config_dir` | `/etc/surma` itself |
 | `surma.conf`, `agent.conf`, `helper.conf`, `failsafe.conf` | that file |
 | `ruleset-keys` | the directory, or the number of its entries |
-| `ruleset-keys/entry` | one entry of it; the line does not say which |
+| `ruleset-keys/entry` | one entry of it; the line does not say which. Only a `wrong_permissions` before it does |
 | `identity` | the directory `/etc/surma/identity` |
 | `host-id` | `/etc/surma/identity/host-id` |
 | `state_dir` | `/var/lib/surma` itself |
@@ -1156,7 +1282,8 @@ down and the accept itself did not fail (D4).
 | `missing` | the name does not exist |
 | `symlink`, `not_regular`, `not_directory` | not the type it must be |
 | `owner` | the wrong owner |
-| `mode` | writable by group or others |
+| `group` | the wrong group; only for a path in `/etc/surma` |
+| `mode` | in `/etc/surma`, a mode that D2 does not allow: too open, or closed to the group. For `state_dir` and `ruleset.bin`, writable by group or others |
 | `changed` | the opened file is not the one that was checked, or not a regular file |
 | `too_large` | over the size limit of that file |
 | `io` | any other failed call; only here is `errno` not 0 |
@@ -1180,17 +1307,22 @@ because the boot wait limit has passed (D6). `protected` is the value that
 `GET_STATUS` reports at that moment.
 
 `host_id_unusable` was a warning in ADR 0004 and is now an error. Each
-service logs it when the state changes, not at every read.
+service logs it when the state changes, not at every read. It is not used for
+wrong permissions of `identity/` or `host-id`, nor for access denied to them:
+those are an `input_error` and end the Helper.
 
-The last three lines are `surma-host-id`'s. `errno` is that of the call that
+The last four lines are `surma-host-id`'s. The exit line with code 10 follows
+`group_unexpected`. In `host_id_not_created`, `errno` is that of the call that
 failed, or 0 if there is none. It is 2 if `/etc/surma` or `identity/` is
-missing, 11 if another instance holds the lock (D8), and 0 if one of the two
-directories is there but fails its check. The services' own lines name the
-reason then: `host_id_unusable file=identity` or `input_error
-file=config_dir`. The usual exit line follows
-`host_id_not_created`, as it follows every failure. After the other two there
-is none: the program ends with 0, and the exit line is for failures. The ID
-itself is not logged.
+missing, 11 if another instance holds the lock (D8), 13 if the program cannot
+enter one of the two directories to look for the name, and 0 if it could look
+and one of them is there but fails its check. If one of them is missing or
+fails its check, the program first logs the reason as the services do:
+`input_error` with `file=config_dir` or `file=identity`, and
+`wrong_permissions` before it where it applies. The usual exit line follows
+`host_id_not_created`, as it follows every failure. After `host_id_created`
+and `host_id_exists` there is none: the program ends with 0, and the exit line
+is for failures. The ID itself is not logged.
 
 The Network Agent logs every answer (ADR 0004, D7 and D10) after each turn,
 also after the turn that ended the connection, and then `connection_ended`.
@@ -1223,8 +1355,11 @@ program of Surma's.
    any other error is a failure. systemd's condition follows symlinks and this
    check does not, so a dangling symlink starts the program, which leaves it
    alone;
-2. checks `/etc/surma` and `identity/` as the services do: a directory, no
-   symlink, owned by root, not writable by group or others;
+2. checks `/etc/surma` and then `identity/` as the services do: a directory, no
+   symlink, with the owner, group and mode of D2. Only the first fault is
+   logged. It makes this check also if
+   the look for the name failed, so that the log can name the reason; the
+   program fails in either case;
 3. draws 16 bytes with blocking `getrandom()` and makes a version 4 UUID of
    them. `/proc/sys/kernel/random/uuid` is not used: in Linux 5.15 it does
    not wait until the random generator is seeded, and the first boot of many
@@ -1250,11 +1385,13 @@ the next run. It does no harm. A full reset (ADR 0006, D18) deletes only
 draws a new ID.
 
 The group is right without a `chown`, because the unit sets `Group=surma`.
+Before step 1, the program ends with 10 if its GID is 0 (D7). A file with the
+group root would stop the Helper.
 
 *An existing ID is never replaced,* also if it is malformed or has a wrong
-owner or mode. The program does not look at it and reports `host_id_exists`;
-the Helper reports `host_id_unusable`. This is my design. U4 is only about a
-`host-id` that was deleted.
+owner, group or mode. The program does not look at it and reports
+`host_id_exists`; the Helper judges it (below). This is my design. U4 is only
+about a `host-id` that was deleted.
 
 *Why the lock.* The temporary name is fixed. Without the lock, a second
 instance could remove the first one's `.host-id.new` and create its own, still
@@ -1273,10 +1410,9 @@ tool. The program then only adds `identity/host-id`, under the three conditions
 above.
 
 - `identity/` must exist with the owner, group and mode of D2. If it is
-  missing, a symlink, not root's, or writable by group or others, the creation
-  fails and nothing is created. A wrong group is not noticed here, but the
-  services then cannot read the ID. Whether the package or the tool creates
-  the directory is open (O9).
+  missing, a symlink, or has a wrong owner, group or mode, the creation fails
+  and nothing is created. The package creates the directory if it is missing,
+  and never changes one that the tool has made (D2).
 - A `host-id` supplied in advance is kept. It must be a different one on every
   host: the controller refuses an ID that another host has or has had.
 
@@ -1305,7 +1441,8 @@ directory closes this.
 
 **Read-only `/etc`.** The unit fails and systemd reports it. The Helper
 starts and refuses every ruleset. Such an image must supply
-`identity/host-id` itself. A file supplied in advance is always accepted.
+`identity/host-id` itself. A file supplied in advance is accepted if its
+content is valid and its owner, group and mode are those of D2.
 
 **When the services read it.** The Helper reads it once, at its start. The
 Network Agent can outlive an administrator's repair, so it reads the file
@@ -1384,11 +1521,31 @@ The second procedure also resets a clone of a virtual machine. A clone of an
 *enrolled* machine has the original's key, certificate and ID. The controller
 notices it once both have connected (ADR 0006, Part 2).
 
-**An unusable `host-id` never stops the Helper,** as before: it runs with
-the all-zero ID and refuses every ruleset. A wrong owner or mode counts as
-unusable. The reason has changed. It was that the service user could write
-the file; now it is that the Helper keeps repairing a failsafe table and
+**A missing or malformed `host-id` does not stop the Helper.** It runs with the
+all-zero ID and refuses every ruleset. The same holds for any other fault of
+`identity/` or `host-id` that does not concern permissions: a symlink, the
+wrong type, too large, exchanged while it was opened, or a failed call other
+than "permission denied". A host has no ID before its enrollment, so a missing
+one must not be an error; and the Helper keeps repairing a failsafe table and
 keeps reporting its state.
+
+**Wrong permissions of `identity/` or `host-id` stop it** (U17): a wrong owner,
+group or mode, or access denied, is exit 11. Until 2026-12-27 a wrong owner or
+mode counted as unusable too, for the reason just given. For this fault the
+reason is given up:
+
+- *What is lost.* While the Helper does not run, a failsafe table stays in the
+  kernel, but nobody repairs it, and nobody can ask the Helper for its state.
+- *Why it is given up.* The user decided that wrong permissions end the
+  program. The reasons for the exceptions do not apply here. A missing ID is
+  normal before enrollment; wrong permissions never are, and only root can
+  cause or repair them. The Network Agent without `agent.conf` restores the
+  rules; the Helper without a usable ID refuses every ruleset, so it could not
+  protect the host by running.
+- *What is gained.* The administrator sees a failed service and a line with
+  the path and the expected values, instead of a service that runs and
+  protects nothing. An ID with a wrong owner, or one that others could write,
+  was not used before either.
 
 ### D9. Saving the ruleset around SYNC_COMMIT
 
@@ -1620,7 +1777,7 @@ tests need them; #55 puts them into the package. A Tier 1 test in
 | A saved ruleset is one the Helper has accepted | one whose outcome is unknown, or that was refused, is kept and tried once per connection at a start | an attempt more. If it does not succeed and the table is absent, an older policy comes into force (D9). Before, that happened after every reboot between commit and saving | none; my design, stricter in effect |
 | The controller sends its ruleset whenever the host reports an older one | after three sends in a row without an outcome it stops and alerts an operator (`docs/controller-recovery-design.md`) | a host whose connection fails three times just after a send keeps its older ruleset, or none, until an operator acts or a newer ruleset is compiled | U12 |
 | Boot waits at most 30 s for Surma | up to 45 s if the Helper hangs before it is ready; up to 30 s more on a start that creates the host ID; and the limit can be configured (D6) | with the default, the network comes up later, never earlier. An administrator who configures less than 30 s accepts that it may come up earlier without rules; one who configures more accepts a longer wait | U10 |
-| An error in `agent.conf` ends the start (ADR 0004, D4: exit 11) | from step 4 on, the Network Agent keeps running without the file and restores the rules (D7) | no updates and no renewal of the certificate until the file is corrected and the service restarted, and a configured failsafe is off. Only the Network Agent's log and a disconnected host at the controller show it | U13; that the failsafe is off is my choice (A22), which the user accepted on 2026-12-24 |
+| An error in `agent.conf` ends the start (ADR 0004, D4: exit 11) | from step 4 on, the Network Agent keeps running without the file and restores the rules (D7) | no updates and no renewal of the certificate until the file is corrected and the service restarted, and a configured failsafe is off. Only the Network Agent's log and a disconnected host at the controller show it | U13, and U17 for wrong permissions of the file; that the failsafe is off is my choice (A22), which the user accepted on 2026-12-24 |
 
 ## Threats
 
@@ -1812,7 +1969,10 @@ impl Privileges {                    // all three: the user and the groups of D7
     /// After: inheritable and ambient empty as well.
     pub fn helper_ok(&self) -> bool;
     pub fn agent_ok(&self) -> bool;
-}
+    /// The one supplementary group other than the GID, however often it is listed;
+    /// None if there is none or more than one.
+    pub fn shared_gid(&self) -> Option<u32>;
+}   // the three above now need exactly one other group (U17, A27)
 
 // ---- D6 ---------------------------------------------------------------
 pub enum ServiceStatus { UnprotectedNoHostId, Unprotected, NoHostId, Failsafe,
@@ -2101,7 +2261,8 @@ is the errno or the UID, and when.
 The module `log` with `line`, `exit` and the three constants exists on every
 operating system. Everything else is Linux only. `Channel`,
 `Clock`, `Paths`, `Owners`, `InputFile`, `InputErrorKind`, `InputError`,
-`OPEN_FLAGS` and `open_for_reading` move here from `surma-agent` unchanged.
+`OPEN_FLAGS` and `open_for_reading` moved here from `surma-agent` unchanged.
+Since U17, `Owners`, `InputFile` and `InputErrorKind` differ (below).
 `channel_pair` of ADR 0004 no longer exists (step 4b): a service has only one
 end of a connection.
 `Notifier` moves to `surma-helper`. Changed or new:
@@ -2126,12 +2287,11 @@ impl InputErrorKind {
     /// Missing for a path that does not exist, otherwise Io with the errno.
     pub fn from_io(error: &std::io::Error) -> InputErrorKind;
 }
-/// The file checks of ADR 0004, D4 (type, owner, mode, inode, limit) for one
-/// directory or file. `file` is what the error names.
-pub fn check_directory(path: &std::path::Path, owner: u32, file: InputFile)
-    -> Result<(), InputError>;
-pub fn read_checked(path: &std::path::Path, owner: u32, limit: usize, file: InputFile)
-    -> Result<Vec<u8>, InputError>;
+/// The file checks of ADR 0004, D4 (type, owner, group, mode, inode, limit) for
+/// one directory or file, with what `owners` requires of `file` (below). `file`
+/// is also what the error names.
+pub fn check_directory(path: &Path, owners: &Owners, file: InputFile) -> Result<(), InputError>;
+pub fn read_checked(path: &Path, owners: &Owners, limit: usize, file: InputFile) -> Result<Vec<u8>, InputError>;
 
 // With surma-helper, which is the first to use them. Channel::new needs the
 // rustix feature `std`, the two capability functions need `thread`, and
@@ -2149,9 +2309,10 @@ pub fn parent_is_visible() -> bool;
 /// D7: makes the process non-dumpable and reads the setting back. Used by all
 /// three programs, before they read any file. An unexpected value is EPERM.
 pub fn disable_core_dumps() -> Result<(), u16>;
-/// identity/ and host-id below Paths.config_dir, owner Owners.config_uid.
-/// Both services use it: the Helper once at its start, the Network Agent
-/// (from #37 on) before every connection and every attempt to enroll.
+/// identity/ and host-id below Paths.config_dir, with the owner, group and mode
+/// that Owners::required gives. Both services use it: the Helper once at its
+/// start, the Network Agent (from #37 on) before every connection and every
+/// attempt to enroll.
 pub fn read_host_id(paths: &Paths, owners: &Owners) -> Result<[u8; 16], InputError>;
 /// One poll. Ok(false): interrupted, the caller starts its turn again. A
 /// failure or an invalid descriptor is logged and is Exit::PollInvariant.
@@ -2164,17 +2325,63 @@ pub fn wait(fds: &mut [rustix::event::PollFd<'_>], timeout: surma_nft::Millis)
 /// Where systemd binds the Helper's socket (D4).
 pub const SOCKET_PATH: &str = "/run/surma/helper.sock";
 /// D7 step 2: reads the privileges and judges them with `ok`, which is one of
-/// the methods of Privileges. Ok: the UID. Err: Exit::Environment, after the
-/// line privileges_unreadable or privileges_unexpected was written.
-pub fn check_privileges(ok: fn(&surma_agent_core::Privileges) -> bool)
-    -> Result<u32, surma_agent_core::Exit>;
+/// the methods of Privileges. Err: Exit::Environment, after the line
+/// privileges_unreadable or privileges_unexpected was written, also if `ok` is
+/// satisfied but shared_gid() is None. (Until U17: Ok was the UID.)
+pub fn check_privileges(ok: fn(&Privileges) -> bool) -> Result<ServiceIds, Exit>;
 
 // Earlier, in step 2a of "Implementation steps": InputFile gains SurmaConf
 // (label `surma.conf`) and HelperConf (label `helper.conf`); AgentConf (label
 // `agent.conf`) stays. The module log gains, Linux only:
 //     /// <5>config_defaults file=<label>
 //     pub fn config_defaults(file: crate::InputFile);
+
+// U17: owner, group and mode (D2).
+pub struct ServiceIds { pub uid: u32, pub gid: u32, pub shared_gid: u32 }
+/// The real GID of the process.
+pub fn own_gid() -> u32;
+
+pub struct Owners { pub config_uid: u32, pub state_uid: u32, pub own_gid: u32, pub shared_gid: u32 }
+impl Owners { pub fn required(&self, file: InputFile) -> Required; }
+
+/// mode is st_mode & 0o7777.
+pub struct Access { pub uid: u32, pub gid: u32, pub mode: u32 }
+/// gid None: not checked. Every bit of mode must be in max_mode, and every
+/// bit of min_mode must be in mode.
+pub struct Required { pub uid: u32, pub gid: Option<u32>, pub max_mode: u32, pub min_mode: u32 }
+pub struct WrongAccess { pub found: Access, pub required: Required }
+
+// InputErrorKind: Owner(WrongAccess), Group(WrongAccess) (new), Mode(WrongAccess).
+// Checked in this order; the first that fails is reported.
+impl InputErrorKind {
+    /// Owner, Group, Mode, or Io with errno 13 (EACCES).
+    pub fn is_access_fault(&self) -> bool;
+}
+// InputFile::Key becomes Key(Option<u8>): None if the entry's name is not a
+// key name, otherwise the key's ID. The label stays `ruleset-keys/entry`.
 ```
+
+`ServiceIds`, `Access`, `Required` and `WrongAccess` derive `Clone, Copy,
+Debug, PartialEq, Eq`. `Owners::required` gives:
+
+| `InputFile` | uid | gid | max_mode | min_mode |
+|---|---|---|---|---|
+| `ConfigDir`, `IdentityDir` | `config_uid` | `shared_gid` | 0750 | 0010 |
+| `SurmaConf`, `HostId` | `config_uid` | `shared_gid` | 0640 | 0040 |
+| `KeysDir` | `config_uid` | `own_gid` | 0750 | 0050 |
+| `AgentConf`, `HelperConf`, `FailsafeConf`, `Key` | `config_uid` | `own_gid` | 0640 | 0040 |
+| `StateDir`, `SavedRuleset` | `state_uid` | None | 7755 | 0 |
+
+- The last row is the check that these two had before U17: no group, and no
+  mode but one that group or others can write is refused. It is wider than the
+  0700 and 0600 of D2.
+- The files are checked by `lstat` before the open and by `fstat` after it, as
+  before.
+- `log::input_error` writes `wrong_permissions` (D7) directly before its own
+  line for `Owner`, `Group` and `Mode`, and for no other kind. It leaves it out
+  if the file is `StateDir`, `SavedRuleset` or `Key(None)`, or if
+  `required.gid` is `None`. `log::unusable` never writes it.
+- `own_gid` uses rustix's `getgid`, whose feature is already on.
 
 ### `surma-helper` (Linux only, except `run`)
 
@@ -2187,7 +2394,9 @@ pub use surma_agent_io::SOCKET_PATH;
 
 /// Moved here from surma-agent, same signature and order of checks (D7 step 5),
 /// with identity/ and host-id in place of /var/lib/surma. The Option is
-/// Some exactly when `host_id` is None: why.
+/// Some exactly when `host_id` is None: why. An error of read_host_id for which
+/// is_access_fault() is true is this function's error instead (U17). In
+/// production, Owners.state_uid is the owner of the socket file.
 pub fn read_helper_inputs(paths: &Paths, owners: &Owners)
     -> Result<(surma_agent_core::HelperInputs, Option<InputError>), InputError>;
 
@@ -2248,7 +2457,8 @@ pub fn connect_helper(path: &std::path::Path, listener_uid: u32)
     -> Result<Channel, ConnectError>;
 
 /// agent.conf below Paths.config_dir, which the caller has checked: checked,
-/// read and parsed as a whole. A missing file is InputErrorKind::Missing.
+/// read and parsed as a whole. A missing file is InputErrorKind::Missing; wrong
+/// permissions are an error like any other here (U17).
 pub fn read_agent_conf(paths: &Paths, owners: &Owners)
     -> Result<surma_agent_core::AgentConfig, InputError>;
 pub struct AgentInputs {
@@ -2306,8 +2516,13 @@ pub fn serve(socket: &std::path::Path, listener_uid: u32, paths: &Paths,
 
 ```rust
 /// The codes of D7: 0, or an Exit's: Usage, NotLinux, Environment, HostIdFailed.
-/// Order: arguments, core dumps, then D8: whether the name exists, and only if
-/// it does not, the two directories, the random bytes and `create`.
+/// Order: arguments, core dumps, a GID of 0 (Environment, after the line
+/// group_unexpected), then D8: whether the name exists; if it does, 0. If not,
+/// or if that could not be found out, the two directories, whose first fault
+/// goes to log::input_error; then, if both looks succeeded, the random bytes
+/// and `create`. The errno in host_id_not_created is that of the look for the
+/// name if it failed. Owners: config_uid and state_uid are 0, shared_gid and
+/// own_gid its own GID. Nothing it checks uses state_uid or own_gid.
 pub fn run() -> u8;
 /// Clone, Copy, Debug, PartialEq, Eq.
 pub enum Created { New, Existed }
@@ -2388,7 +2603,10 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     saved; (i) the order of the file work, recorded by a stand-in: file
     sync, rename and directory sync all come before `SYNC_BEGIN`, and a
     directory sync follows the rename to `ruleset.bin`;
-  - `Privileges`, the datagrams, the host-ID text;
+  - `Privileges`: exactly one other group is accepted, also if it or the own
+    group is listed twice; none, only the own one, or two others are refused;
+    `shared_gid` in each case;
+  - the datagrams, the host-ID text;
   - the dependency list of `surma-helper` (D11), dev- and build-dependencies
     included; from step 3 on;
   - `surma-agent`'s dependencies in `Cargo.lock`, dev- and build-dependencies
@@ -2409,6 +2627,23 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     test can arrange: an error, never the defaults. `agent.conf` missing or
     faulty does not affect `read_helper_inputs`, and none of the Helper's files
     affects `read_agent_inputs`;
+  - owner, group and mode (U17), in ordinary tests that use their own UID and
+    GID in `Owners`:
+    - `Owners::required` for every `InputFile`;
+    - each single bit beyond `max_mode` is refused, setuid, setgid and sticky
+      included, and so is each missing bit of `min_mode`; 0440, 0550 and, for
+      `ConfigDir`, 0710 are accepted;
+    - owner, group and mode are judged in this order, and the error holds what
+      was found and what is required; `is_access_fault` for every kind;
+    - `read_host_id`: a wrong group; an `identity/` of mode 0050 gives `HostId`
+      with errno 13. The last proves nothing as root, so the test fails there
+      and says so;
+    - `read_helper_inputs`: an access fault of `identity/` or `host-id` is the
+      error; missing, malformed, too large or of the wrong type gives inputs
+      without a host ID, and why;
+    - `read_agent_inputs`: a wrong `shared_gid` is `ConfigDir`'s error; a wrong
+      `own_gid` is `agent.conf`'s, in `settings`; 0644 is refused;
+    - `read_saved_ruleset`: a group or a mode of 0644 is no fault, as before;
   - (from step 4 on) `read_agent_inputs`: `surma.conf` missing or faulty: the
     error; `agent.conf` missing, faulty in its file or in its text: `settings`
     is that error, and `controller` is there all the same; both faulty:
@@ -2466,8 +2701,10 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     ruleset, `/var/lib/surma`, removes them at the end, and fails without
     touching anything if one of them exists. These tests run one at a time
     (`--test-threads=1`), because they share these paths. The Network Agent
-    gets its own group and one more, as the Helper does. Every wait has a
-    limit, and a program that is still running at the end of a test is killed.
+    gets its own group and one more, as the Helper does. The one more is the
+    same for both and stands for `surma`, and what the test creates in
+    `/etc/surma` has the groups and modes of D2. Every wait has a limit, and a
+    program that is still running at the end of a test is killed.
     That something is absent is checked only after an event which shows that
     it would have been there.
     - Not as root, each of them SHALL fail with a message that says so. It
@@ -2480,28 +2717,40 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
       answers `HELLO` and `GET_STATUS` from a client with the socket owner's
       UID. The client restores a saved ruleset, and the rules in the kernel
       name the socket owner's UID, not the Helper's. With one capability more
-      in the bounding set, without `no_new_privs`, with UID 0, GID 0, group 0
-      or two further groups, or in a PID namespace of its own, it exits with
+      in the bounding set, without `no_new_privs`, with UID 0, GID 0, group 0,
+      no further group or two, or in a PID namespace of its own, it exits with
       10. With a `boot_wait_limit` of 10 s and no client it logs
       `boot_wait_limit_reached protected=0`. Without `helper.conf` it logs
       `config_defaults file=helper.conf` and starts; with a valid one it
       starts without that line; with an unknown key in it, it logs
       `input_error` with that file, the kind and the line, does not log
       `config_defaults`, and exits with 11 (from step 3 on). Also: each socket
-      check of D4 that a test can make fail, a wrong owner for the inputs, and
-      the order of the start checks.
+      check of D4 that a test can make fail, and the order of the start checks.
+    - Helper, permissions (U17). Each of these gives exit 11, with the complete
+      `wrong_permissions` line directly before the only `input_error`:
+      - a wrong owner of `/etc/surma`, `surma.conf`, `helper.conf`,
+        `failsafe.conf`, `ruleset-keys/`, a key, `identity/` and `host-id`;
+      - a wrong group of `surma.conf`, `helper.conf`, `ruleset-keys/` and
+        `identity/`;
+      - a wrong mode: `/etc/surma` 0755, `surma.conf` and a key 0644,
+        `helper.conf` 0600, `identity/` 2750.
+
+      With a malformed `host-id` of the right owner, group and mode it logs
+      `host_id_unusable file=host-id kind=malformed errno=0` and runs.
     - Network Agent (from step 4 on): it passes its checks and completes
       `HELLO` with the test's listening socket, which root made. With
       `NOTIFY_SOCKET` set as above, the notify socket stays empty for longer
       than `BEAT_INTERVAL` and past a second `HELLO`. First, a control process
       with the same user and privileges sends one datagram to it, which must
       arrive. With a capability left, without `no_new_privs`, with UID 0, GID 0,
-      group 0 or two further groups, or in a PID namespace of its own, it exits
-      with 10. With `agent.conf` missing, with an unknown key in it, and with
-      another owner than root, it logs `input_error` for that file and then
-      `no_controller_contact`, does not exit, and offers the saved ruleset;
-      without `surma.conf`, or with a wrong owner of it or of `/etc/surma`, it
-      exits with 11. With `/var/lib/surma` owned by root it logs
+      group 0, no further group or two, or in a PID namespace of its own, it
+      exits with 10. With `agent.conf` missing, with an unknown key in it, and
+      with a wrong owner, a wrong group or mode 0644, it logs `input_error` for
+      that file, in the last three cases with `wrong_permissions` directly
+      before it, and then `no_controller_contact`, does not exit, and offers
+      the saved ruleset; without `surma.conf`, with a wrong owner of it or of
+      `/etc/surma`, with `surma.conf` of group 0, or with `/etc/surma` of mode
+      0755, it exits with 11. With `/var/lib/surma` owned by root it logs
       `saved_ruleset_unusable file=state_dir kind=owner errno=0` and does not
       exit. From #41 on, the test also checks that it opens no connection
       to the controller's address in this state.
@@ -2531,10 +2780,16 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
       before the directories are checked. Without a `host-id`, `identity/`
       missing (`errno=2`), a symlink or writable by its group (`errno=0`), not
       writable by root either, or of another owner and group, so that the
-      program cannot enter it (both `errno=13`), and `/etc/surma` of another
-      owner (`errno=0`) each give 14 and nothing is written. The case that
-      cannot be entered shows that only "does not exist" counts as missing. An
-      argument gives 2 and nothing is written;
+      program cannot enter it (both `errno=13`), `identity/` with the group
+      root, and `/etc/surma` of another owner or of mode 0755 (each `errno=0`)
+      each give 14 and nothing is written. The case that
+      cannot be entered shows that only "does not exist" counts as missing. The
+      complete output is compared: `input_error` comes before
+      `host_id_not_created`, and `wrong_permissions` before that where owner,
+      group or mode is the fault. Only the `identity/` that root cannot write,
+      mode 0550, has neither, because it passes the check. With GID 0 the
+      program logs `group_unexpected gid=0` and gives 10, and an argument gives
+      2; nothing is written in either case;
     - They run in the virtual machine and in CI. In CI they are the one step
       that runs tests as root. The user decided this on 2026-12-24 (U14). It
       departs from the decision of 2026-12-13 that the CI job's tests run
@@ -2545,7 +2800,8 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
       changes both numbers. Without this, a test in an unexpected file, or one
       that was lost, would be run nowhere, because the ordinary command skips
       all of them by name. The number is 7 after step 3, 13 after step 4a and
-      15 after step 5;
+      15 after step 5. The cases of U17 are added to these 15 and do not change
+      the number;
     - A run that was killed cannot remove `/etc/surma`, which then holds a
       test key whose private half is public or, after a test of
       `surma-host-id`, perhaps a host ID, nor `/run/surma` and
@@ -2561,7 +2817,9 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
   - as an ordinary user, each of the three built programs gives exit 2 for an
     argument. Without one, the two services give exit 10 for unexpected
     privileges, and `surma-host-id`, on a host without `/etc/surma`, gives
-    exit 14 after `host_id_not_created errno=2`. The two tests of
+    exit 14 after `input_error file=config_dir kind=missing line=0 errno=0` and
+    `host_id_not_created errno=2`. If the test itself runs with GID 0, the
+    program gives exit 10 after `group_unexpected gid=0`. The two tests of
     `surma-host-id` fail without starting it if `/etc/surma` exists, because as
     root it could create a real ID there;
   - after `disable_core_dumps`, in a process of its own: `PR_GET_DUMPABLE`
@@ -2595,7 +2853,7 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     kill or a power failure at a given point (the states they leave are
     tested); a failure of step 7; a name that appears between steps 4 and 6;
     that the program disables core dumps at all (only the shared function is
-    tested, in `surma-agent-io`), and exit 10; the wait for the random
+    tested, in `surma-agent-io`), and exit 10 if it cannot; the wait for the random
     generator, and exit 14 when no random bytes can be had; and the line
     `host_id_not_created errno=11` from the built program (only `create`'s
     errno 11 is tested).
@@ -2771,8 +3029,9 @@ is read-only as a whole.
      and seccomp (#31, #32).
 5. `surma-host-id`. This completes #29.
 
-Steps 1 to 5 are done. This completes #29. The units follow in #30 (spec §57
-step 6).
+Steps 1 to 5 are done. This completes #29. The checks of owner, group and mode
+(U17, A27) follow in a pull request of their own, and after it the units in
+#30 (spec §57 step 6).
 
 On 2026-12-23 the user approved five points with "yes to all five". (The
 first speaks of five pull requests. Splitting step 2 makes them six, which the
@@ -2835,8 +3094,11 @@ tests that is written in it ("Test plan").
   - D4: the one file `agent.conf`, which becomes the three of D2, with their
     keys and what a missing or faulty one does (D7), and the location, owner
     and reasoning of `host-id`. `[timers] boot_wait_limit` is new. The line
-    grammar and the file checks stay. U4 (unknown sections and keys are
-    rejected) now holds for each file by itself.
+    grammar stays. U4 (unknown sections and keys are rejected) now holds for
+    each file by itself. Of the file checks, those of owner and mode are
+    stricter in `/etc/surma`, and the group is checked too (D2). That a problem
+    with `host-id` never stops the Helper no longer holds for wrong
+    permissions (D8).
   - D5: where the loop returns an `Exit` for the channel or the heartbeat,
     and `R`, which gains the boot wait limit. The order of work stays.
   - D6 (the combined loop) ends.
@@ -3040,6 +3302,24 @@ On 2026-12-25, for step 5:
   - Nothing else was approved with it. What the tests check, and the lock and
     the checks of the directories in D8, are mine (A26).
 
+On 2026-12-25 and 2026-12-27, before #30:
+
+- **U17. Wrong owner, group or permissions.**
+  - *On 2026-12-25 the session asked:* "Do you approve all five: the scope with
+    two pull requests, the three folders created by Surma's setup file, the
+    limits, creating the Ubuntu 22.04 virtual machine, and keeping systemd out
+    of CI for now?" *The user answered:* "Yes to all except: 2. I think surma
+    should just exit with an error if the ownership and/or permissions are not
+    what they should be."
+  - *On 2026-12-27 the session asked:* "Do you approve all three: keeping
+    `agent.conf` as an exception that logs the error and still restores the
+    rules, letting the package create only the missing folders at
+    installation, and a separate pull request for the permission checks?" *The
+    user answered:* "yes to all three".
+
+  The exact rules are mine. They are in A27, with what the session had told the
+  user before the second answer.
+
 Everything else in this ADR is a design decision of its author, not the
 user's.
 
@@ -3164,10 +3444,10 @@ the spec or an earlier ADR.
   connection which cannot be checked is closed and logged, and does not end
   the Helper by itself; the labels in D7, which ADR 0004 had left to the code
   for the most part; and which tests are ordinary ones. Also the rule for the
-  groups, at most one besides the service's own, that a repeated one counts
-  once, and that this one is not compared with `surma`; that saved and filesystem IDs are not read; that a
-  service without a visible parent does not start; that all groups are logged,
-  however many; that the number of whole-program tests is written down and
+  groups, then at most one besides the service's own and now exactly one (A27),
+  that a repeated one counts once, and that this one is not compared with
+  `surma`; that saved and filesystem IDs are not read; that a service without
+  a visible parent does not start; that all groups are logged, however many; that the number of whole-program tests is written down and
   compared (that it is 13 after step 4a is U15, and 15 after step 5 U16); and
   that leftovers of
   a killed run are removed by hand.
@@ -3203,14 +3483,50 @@ the spec or an earlier ADR.
     needs a file opened for writing, so the creation would fail;
   - the check of `/etc/surma` and `identity/` before anything is written;
   - that only "does not exist" counts as missing;
-  - that an existing `host-id` which is malformed or has a wrong owner or mode
-    is left alone and reported as `host_id_exists`. That an existing name is
+  - that an existing `host-id` which is malformed or has a wrong owner, group or
+    mode is left alone and reported as `host_id_exists`. That an existing name is
     never replaced was in D8 before;
   - that a second name left by a crash stays until a reset;
   - exit 14 for a failure after the link, although the ID exists;
   - the errno values 2, 11 and 0 in `host_id_not_created` (D7);
   - the test of its dependencies, and the names and cases of all its tests, as
     far as U16 does not say it.
+- **A27.** For the checks of owner, group and mode, everything that U17 does
+  not quote.
+  - *What the session had told the user* before the second answer. The user did
+    not object, but was not asked to decide these points one by one:
+    - the group counts too, and so do permissions that are too open: 0644 and
+      0755 are now refused;
+    - a missing or malformed host ID does not stop the Helper, wrong
+      permissions on it do;
+    - `/var/lib/surma` works as before;
+    - no program reads the CA certificate and the enrollment token yet, and
+      their checks come with the code that reads them;
+    - a running host keeps its rules without repair, and after a reboot it has
+      none of Surma's rules until the permissions are corrected.
+  - *The rule* (D2): the exact owner and group; the highest and the lowest mode
+    for each path; that a stricter mode is accepted, and that one which shuts
+    the group out is refused although the kernel would refuse the read anyway,
+    because the log then names the cause; the special bits; ACLs.
+  - *The groups* (D7): the IDs are taken from the process and not looked up, so
+    a service needs exactly one other group, and `surma-host-id` a GID that is
+    not 0. A service with a wrong second group reports the files as wrong,
+    although the service is.
+  - *What a fault does:* that access denied counts like wrong permissions; that
+    `identity/` and `host-id` are among the paths that end the Helper, against
+    my own earlier design (D8); that `/var/lib/surma` does not end the Network
+    Agent. systemd sets the owner and mode of that directory at each start of
+    the service (`StateDirectory=`), and a Network Agent that ends because of a
+    bad file there could never receive the ruleset that replaces it.
+  - *The two log lines,* that they show numbers and the highest mode only, and
+    the order of the checks in `surma-host-id`.
+  - *The directories* (D2): their owners, groups and modes; that the package
+    creates them after `systemd-sysusers`; that a symlink counts as existing;
+    that installing does not start Surma; both orders for a configuration
+    management tool; and that `tmpfiles.d` is not used. The user approved that
+    the package creates only the missing folders at installation.
+  - *The interface and the tests.* No test covers ACLs, SELinux or the
+    package's script (#55).
 
 ## Consequences
 
@@ -3225,6 +3541,11 @@ the spec or an earlier ADR.
   mistake in `surma.conf` or `helper.conf` still leaves a host without
   Surma's rules at the next boot, so a service should be restarted after its
   file was changed.
+- Wrong permissions have the same effect (U17): a wrong owner, group or mode of
+  `/etc/surma` or of anything the Helper reads there leaves the host without
+  Surma's rules after a boot until it is corrected, and only a restart shows it
+  earlier (D7). A tool that writes these files must set all three. A host that
+  has worked with 0644 or with another group no longer starts Surma.
 - Operators have new steps: place the token before `surma.target` starts, or
   restart it afterwards; restart both services after replacing files by
   hand; reset clones; restore a lost `host-id` from the controller.
@@ -3256,9 +3577,9 @@ the spec or an earlier ADR.
   per stream for each active generation. The host then keeps its older
   ruleset until the next stream or the next ruleset. This gap is older than
   this ADR. Nothing is designed for it.
-- **O9.** #30: who creates `/etc/surma` and `/etc/surma/identity` with the
-  owner, group and mode of D2, the package or the tool that configures the
-  host. Without them no host ID is created (D8).
+- **O9.** Closed: the package creates `/etc/surma`, `identity/` and
+  `ruleset-keys/` once, at its installation, each only if it is missing, and
+  never changes an existing one (U17, D2). The script is part of #55.
 
 ## Sources
 
@@ -3344,6 +3665,25 @@ checked and whole files were not:
   lock needs no particular open mode, except on NFS, where the file must be
   open for writing; two descriptors opened separately conflict, also in one
   process.
+- acl(5), https://man7.org/linux/man-pages/man5/acl.5.html: "If the ACL has an
+  ACL_MASK entry, the group permissions correspond to the permissions of the
+  ACL_MASK entry."
+- systemd's manuals for D2, who creates the directories:
+  - `tmpfiles.d`, v249,
+    https://raw.githubusercontent.com/systemd/systemd/v249/man/tmpfiles.d.xml:
+    for `d`, "The mode and ownership will be adjusted if specified." The current
+    manual, https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html,
+    has a prefix `:` for values that count only when the directory is created.
+    I did not find it in that of v249;
+  - `sysusers.d`, v249,
+    https://raw.githubusercontent.com/systemd/systemd/v249/man/sysusers.d.xml:
+    systemd-sysusers "will do nothing if the specified users or groups already
+    exist".
+- `systemd.exec`, v249,
+  https://www.freedesktop.org/software/systemd/man/249/systemd.exec.html: if an
+  existing `StateDirectory=` has another owner or group, systemd changes both
+  for it and everything below it, and it adjusts the mode of the directory
+  itself (A27).
 - The Rust standard library: `File::try_lock`, stable since 1.89.0, is `flock`
   without waiting, https://doc.rust-lang.org/std/fs/struct.File.html. Neither
   that page nor https://doc.rust-lang.org/std/fs/enum.TryLockError.html says
@@ -3408,7 +3748,8 @@ checked and whole files were not:
     default should test a boot in which nothing is restored.
 17. That systemd gives the services exactly the groups that D7 accepts. For
     v249 I take it from the source, which I read through a tool that
-    summarises pages; no test looked at the groups. For #30 and #57.
+    summarises pages; no test looked at the groups. For #30 and #57. Since U17
+    more depends on it: a service that is not given `surma` does not start.
 18. That kernels other than 5.15 set the saved and filesystem IDs at
     `execve()` in the same way. execve(2) says it in general for the saved
     ones only.
@@ -3417,3 +3758,6 @@ checked and whole files were not:
 20. `surma-host-id` under its unit, which does not exist yet. The runs with
     systemd above used stand-ins from before the lock was part of the design.
     For #30 and #57.
+21. What D2 says about ACLs. It follows from acl(5); nothing was tried.
+22. The two orders for a configuration management tool in D2, and what a
+    package's script can do on each distribution. For #55.

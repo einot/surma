@@ -29,6 +29,7 @@ mod common;
 
 use std::fs::File;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -86,9 +87,13 @@ fn child_main() -> ! {
         state_dir: variable(STATE_DIR),
     };
     let me = number(OWN_UID);
+    // The parent made the state directory, so its group is the test user's.
+    let gid = std::fs::metadata(variable(STATE_DIR)).unwrap().gid();
     let owners = Owners {
         config_uid: me,
         state_uid: me,
+        own_gid: gid,
+        shared_gid: gid,
     };
     let beat = AtomicU32::new(0);
     let exit = serve(

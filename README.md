@@ -96,8 +96,8 @@ goal without it is design only.
   [`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md).
   *Today:* each service refuses to start as root or with other capabilities
   than its own, exactly `CAP_NET_ADMIN` for the Firewall Helper and none for
-  the Network Agent. `surma-host-id` does not check its privileges, because its
-  unit, which does not exist yet, is to confine it. There are no units yet,
+  the Network Agent. `surma-host-id` checks only that its group is not root's,
+  because its unit, which does not exist yet, is to confine it. There are no units yet,
   nothing creates the two users, and there is no seccomp, Landlock or systemd
   sandboxing.
 - **Signed, fail-closed rulesets.** The helper applies only rulesets the

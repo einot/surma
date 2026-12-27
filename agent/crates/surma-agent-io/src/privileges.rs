@@ -45,10 +45,25 @@ pub fn privileges() -> Result<Privileges, u16> {
     })
 }
 
+/// The real GID of the process.
+pub fn own_gid() -> u32 {
+    getgid().as_raw()
+}
+
+/// The IDs of a service whose privileges passed their check (ADR 0005 D7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceIds {
+    pub uid: u32,
+    pub gid: u32,
+    /// The one other group, taken as `surma` (ADR 0005 D2, D7).
+    pub shared_gid: u32,
+}
+
 /// Reads the privileges and judges them with `ok`, which is one of the methods
-/// of [`Privileges`]; returns the UID. A failure is logged and is
-/// [`Exit::Environment`] (ADR 0005 D7 step 2; spec §10, §12, §13).
-pub fn check_privileges(ok: fn(&Privileges) -> bool) -> Result<u32, Exit> {
+/// of [`Privileges`]; returns the IDs. A failure is logged and is
+/// [`Exit::Environment`], also if `ok` is satisfied but there is no
+/// [`Privileges::shared_gid`] (ADR 0005 D7 step 2; spec §10, §12, §13).
+pub fn check_privileges(ok: fn(&Privileges) -> bool) -> Result<ServiceIds, Exit> {
     let found = match privileges() {
         Ok(found) => found,
         Err(errno) => {
@@ -56,11 +71,17 @@ pub fn check_privileges(ok: fn(&Privileges) -> bool) -> Result<u32, Exit> {
             return Err(Exit::Environment);
         }
     };
-    if !ok(&found) {
-        log_unexpected(&found);
-        return Err(Exit::Environment);
+    match found.shared_gid() {
+        Some(shared_gid) if ok(&found) => Ok(ServiceIds {
+            uid: found.uid,
+            gid: found.gid,
+            shared_gid,
+        }),
+        _ => {
+            log_unexpected(&found);
+            Err(Exit::Environment)
+        }
     }
-    Ok(found.uid)
 }
 
 /// The `privileges_unexpected` line: the groups as [`group_list`] gives them,

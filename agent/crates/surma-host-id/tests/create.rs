@@ -184,9 +184,12 @@ fn a_new_host_id() {
         config_dir: l.dir.path().to_path_buf(),
         state_dir: l.dir.path().join("var"),
     };
+    let gid = std::fs::metadata(l.dir.path()).unwrap().gid();
     let owners = Owners {
         config_uid: me,
         state_uid: me,
+        own_gid: gid,
+        shared_gid: gid,
     };
     assert_eq!(read_host_id(&paths, &owners), Ok(ID_A));
 }
