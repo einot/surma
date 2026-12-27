@@ -35,8 +35,8 @@ pub(crate) fn start() -> Exit {
         log::failure("privileges_not_cleared", errno);
         return Exit::Environment;
     }
-    let own_uid = match surma_agent_io::check_privileges(Privileges::helper_ok) {
-        Ok(uid) => uid,
+    let own = match surma_agent_io::check_privileges(Privileges::helper_ok) {
+        Ok(own) => own,
         Err(exit) => return exit,
     };
     if !surma_agent_io::parent_is_visible() {
@@ -66,7 +66,7 @@ pub(crate) fn start() -> Exit {
             return Exit::IpcSetup;
         }
     };
-    let agent_uid = match crate::socket_owner(Path::new(SOCKET_PATH), 0, own_uid) {
+    let agent_uid = match crate::socket_owner(Path::new(SOCKET_PATH), 0, own.uid) {
         Ok(uid) => uid,
         Err(error) => {
             log::refusal("socket_file_refused", &error);
@@ -79,6 +79,8 @@ pub(crate) fn start() -> Exit {
     let owners = Owners {
         config_uid: 0,
         state_uid: agent_uid,
+        own_gid: own.gid,
+        shared_gid: own.shared_gid,
     };
     let (inputs, host_id_reason) = match crate::read_helper_inputs(&paths, &owners) {
         Ok(pair) => pair,

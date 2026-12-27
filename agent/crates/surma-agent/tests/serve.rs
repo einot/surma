@@ -27,6 +27,7 @@
 mod common;
 
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -73,6 +74,7 @@ impl Agent {
         let state_dir = dir.path().join("var");
         make_dir(&config_dir, 0o755);
         make_dir(&state_dir, 0o700);
+        let gid = std::fs::metadata(&state_dir).unwrap().gid();
         if let Some(name) = saved {
             save(&state_dir, name);
         }
@@ -95,6 +97,8 @@ impl Agent {
                 let owners = Owners {
                     config_uid: me,
                     state_uid: me,
+                    own_gid: gid,
+                    shared_gid: gid,
                 };
                 let _exit: Exit = serve(&socket, me, &paths, &owners, &beat, Clock::new());
             })
