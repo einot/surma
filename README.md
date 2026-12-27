@@ -13,7 +13,7 @@ policy on routers and switches in the forwarding path.
 **Surma is in early development. There is no runnable controller and nothing
 deployable yet. Agent binaries exist, but they are development builds that
 must not be shipped or run on a production host:** the agent's two services
-have no systemd units yet and are not confined
+and `surma-host-id` have no systemd units yet and are not confined
 ([`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md),
 Section 57). What exists today is:
 
@@ -30,6 +30,7 @@ Section 57). What exists today is:
   restore a saved ruleset. The Network Agent has no connection to a
   controller, so it cannot enroll or receive a ruleset, and nothing saves a
   ruleset for it yet. Only tests start the two so far;
+- the program that creates the host's ID, `surma-host-id`. Only tests start it so far;
 - fuzz targets for the parsers of the ruleset format, the IPC messages, the
   kernel's netlink replies and the agent's local files;
 - the architecture, the Linux agent security specification and the
@@ -95,8 +96,10 @@ goal without it is design only.
   [`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md).
   *Today:* each service refuses to start as root or with other capabilities
   than its own, exactly `CAP_NET_ADMIN` for the Firewall Helper and none for
-  the Network Agent. There are no units yet, nothing creates the two users,
-  and there is no seccomp, Landlock or systemd sandboxing.
+  the Network Agent. `surma-host-id` does not check its privileges, because its
+  unit, which does not exist yet, is to confine it. There are no units yet,
+  nothing creates the two users, and there is no seccomp, Landlock or systemd
+  sandboxing.
 - **Signed, fail-closed rulesets.** The helper applies only rulesets the
   controller signed for that host, and rejects any ruleset that needs a
   feature it does not implement. See `ARCHITECTURE.md` Section 9.3 and the

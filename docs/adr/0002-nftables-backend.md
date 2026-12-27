@@ -544,16 +544,19 @@ job runs tests as root. Until then, no test ran as root. All other tests of the
 job still run without root, as changed by N1. For step 4 of ADR 0005 the user
 approved the same day (U15): six more such tests, for `surma-agent`, 13 in
 total; that they create and remove `/var/lib/surma`; and one case that starts
-`surma-agent` as root, without privileges, to show that it refuses to run. The
+`surma-agent` as root, without privileges, to show that it refuses to run. For
+step 5 the user approved on 2026-12-25 (U16) two tests that start
+`surma-host-id` as root without any special privileges, 15 in total. The
 other details below are the architect's.
 - *What runs as root:* the built test programs with the `whole_program_` tests,
-  one of `surma-helper` and, from step 4 of ADR 0005 on, one of `surma-agent`,
-  and what they start: `nft`, `setpriv` and, for one test of each,
-  `unshare`. cargo does not run
-  as root. `setpriv` starts the Firewall Helper as UID 64998 with only
+  one of `surma-helper`, from step 4 of ADR 0005 on one of `surma-agent`, and
+  from step 5 on one of `surma-host-id`, and what they start: `nft`, `setpriv`,
+  for one test of each of the first two `unshare`, and for `surma-host-id`
+  `sh` and `cat`, without any capability. cargo does not run as root. `setpriv` starts the Firewall Helper as UID 64998 with only
   `CAP_NET_ADMIN`, and a client or the Network Agent as UID 64999 with no
-  capability. Some tests give a program wrong privileges on purpose, UID 0
-  among them, and it must refuse to start.
+  capability. Some tests give one of these two services wrong privileges on
+  purpose, UID 0 among them, and it must refuse to start. `surma-host-id` is
+  started as UID 0 without any capability, which is its user in production.
 - *Why:* the tests start each built program the way systemd will, with its own
   user and privileges. Only root can become another user, own `/etc/surma` and
   `/run/surma`, and give the socket and `/var/lib/surma` to the Network Agent's
@@ -562,13 +565,14 @@ other details below are the architect's.
 - *What limits it:* the tests run in a private network namespace, so they do
   not touch the runner's firewall, and with a cleared environment. They
   refuse to start if a directory that they would create exists (`/etc/surma`,
-  `/run/surma`, and for the Network Agent `/var/lib/surma`), and remove them
-  afterwards. Nothing else confines them: they are root on the runner's file
-  system. That gives the job no new power, because its user has passwordless
+  `/run/surma`, and for the Network Agent `/var/lib/surma`; for
+  `surma-host-id` only `/etc/surma`), and remove them afterwards. Nothing else
+  confines them: they are root on the runner's file system. That gives the job no new power, because its user has passwordless
   `sudo` anyway. The runner is discarded after the job, which has no secret
   and no write permission, and must never get one.
 - *Uses of `sudo`:* those listed above, and one more `unshare -n` for each
-  such test program: one until step 4 of ADR 0005, two from then on.
+  such test program: one until step 4 of ADR 0005, two from then on, and three
+  from step 5 on.
 
 **D3. `nft` in CI as a test oracle.** *Accepted by the user on
 2026-12-13:* CI may install the Ubuntu `nftables` package at an exact

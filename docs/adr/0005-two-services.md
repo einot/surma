@@ -22,6 +22,9 @@
   number of whole-program tests ("Test plan"). Amended the same day for
   step 4: the Network Agent's start, its loop and its log lines (D4, D6, D7),
   the interfaces, the test plan, and step 4 in two parts (A25).
+- Amended 2026-12-25 for step 5: `surma-host-id` checks its directories and
+  takes a lock (D7, D8, the interfaces, the test plan, A26), configuring a
+  host in advance (D8, O9), and the user's decision on its tests as root (U16).
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -32,8 +35,8 @@
 
 This ADR describes the target. "Implementation steps" says how the code gets
 there. From step 4 on, the code on `main` is the two services instead of the
-single process of ADR 0004. `surma-host-id` (step 5), the units (#30),
-Landlock (#31) and seccomp (#32) are still missing then.
+single process of ADR 0004, and from step 5 on it has `surma-host-id` too. The
+units (#30), Landlock (#31) and seccomp (#32) are still missing then.
 
 ## Context
 
@@ -1043,7 +1046,7 @@ codes, and code 1 stays with the Rust runtime.
 | 2 | an argument was given |
 | 3 | built for another operating system |
 | 10 | core dumps could not be disabled |
-| 14 | the ID could not be created: no random bytes, or a file operation failed |
+| 14 | the ID could not be created: a directory failed its check, no random bytes, another instance is at work, or a file operation failed |
 
 It does not check its own user or privileges. Its unit confines it (D8), and
 run by hand it can do no more than the user who runs it. As the only one of
@@ -1180,7 +1183,11 @@ because the boot wait limit has passed (D6). `protected` is the value that
 service logs it when the state changes, not at every read.
 
 The last three lines are `surma-host-id`'s. `errno` is that of the call that
-failed, or 0 if there is none. The usual exit line follows
+failed, or 0 if there is none. It is 2 if `/etc/surma` or `identity/` is
+missing, 11 if another instance holds the lock (D8), and 0 if one of the two
+directories is there but fails its check. The services' own lines name the
+reason then: `host_id_unusable file=identity` or `input_error
+file=config_dir`. The usual exit line follows
 `host_id_not_created`, as it follows every failure. After the other two there
 is none: the program ends with 0, and the exit line is for failures. The ID
 itself is not logged.
@@ -1212,23 +1219,66 @@ program of Surma's.
 **The program:**
 
 1. ends with success and changes nothing if the name `identity/host-id`
-   exists (`lstat`), whatever it is;
-2. draws 16 bytes with blocking `getrandom()` and makes a version 4 UUID of
+   exists (`lstat`), whatever it is. Only "does not exist" counts as missing;
+   any other error is a failure. systemd's condition follows symlinks and this
+   check does not, so a dangling symlink starts the program, which leaves it
+   alone;
+2. checks `/etc/surma` and `identity/` as the services do: a directory, no
+   symlink, owned by root, not writable by group or others;
+3. draws 16 bytes with blocking `getrandom()` and makes a version 4 UUID of
    them. `/proc/sys/kernel/random/uuid` is not used: in Linux 5.15 it does
    not wait until the random generator is seeded, and the first boot of many
    clones is where that matters;
-3. removes a leftover `identity/.host-id.new`, creates that file anew
+4. opens `identity/`, takes an exclusive `flock` on it without waiting, and
+   looks for the name again. If another process holds the lock, it fails;
+5. removes a leftover `identity/.host-id.new`, creates that file anew
    (`O_CREAT | O_EXCL`), writes the text form of ADR 0004, D4, sets mode
-   0640 and syncs the file;
-4. makes the hard link `identity/host-id`, which fails if that name exists,
+   0640 whatever the umask, and syncs the file;
+6. makes the hard link `identity/host-id`, which fails if that name exists,
    and never replaces it. That failure counts as "already existed";
-5. removes the temporary name and syncs the directory.
+7. removes the temporary name and syncs the directory. If this step fails, the
+   program ends with 14 although the ID exists and is complete; the next start
+   finds it.
 
-A crash leaves no `host-id` or a complete one. After a crash between steps 4
-and 5, both names are one file. The next run therefore must not open the
-leftover for writing: that would overwrite the finished ID. Steps 1 and 3
-each prevent it. The group is right without a `chown`, because the unit sets
-`Group=surma`.
+A crash leaves no `host-id` or a complete one. After a crash between steps 6
+and 7, both names are one file. The next run therefore must not open the
+leftover for writing: that would overwrite the finished ID. Steps 1 and 4
+find the name first, and step 5 removes a leftover instead of opening it.
+Under systemd the second name then stays, because the unit's condition stops
+the next run. It does no harm. A full reset (ADR 0006, D18) deletes only
+`host-id`; the run that follows the new token removes the second name and
+draws a new ID.
+
+The group is right without a `chown`, because the unit sets `Group=surma`.
+
+*An existing ID is never replaced,* also if it is malformed or has a wrong
+owner or mode. The program does not look at it and reports `host_id_exists`;
+the Helper reports `host_id_unusable`. This is my design. U4 is only about a
+`host-id` that was deleted.
+
+*Why the lock.* The temporary name is fixed. Without the lock, a second
+instance could remove the first one's `.host-id.new` and create its own, still
+empty. The first one's link would then publish the empty file as `host-id`,
+which is never replaced. systemd does not run a oneshot twice at once, but root
+can start the program by hand.
+
+*What it costs.* `flock` needs no write access, and both service users may open
+`identity/`. Either can therefore hold the lock and prevent the creation. The
+effect is that of any failed creation: no ID, so the Helper refuses every
+ruleset, and the next start tries again. It concerns only a host without an ID.
+
+**Configuring a host in advance.** `/etc/surma` and everything in it may be put
+in place before the first start, for example by a configuration management
+tool. The program then only adds `identity/host-id`, under the three conditions
+above.
+
+- `identity/` must exist with the owner, group and mode of D2. If it is
+  missing, a symlink, not root's, or writable by group or others, the creation
+  fails and nothing is created. A wrong group is not noticed here, but the
+  services then cannot read the ID. Whether the package or the tool creates
+  the directory is open (O9).
+- A `host-id` supplied in advance is kept. It must be a different one on every
+  host: the controller refuses an ID that another host has or has had.
 
 **It is a root process.** Both services stay non-root; this program is the
 one exception, accepted by the user. What limits it:
@@ -1710,8 +1760,8 @@ pub const PENDING_ATTEMPTS: u8 = 2;                                    // #42
 pub enum Exit { Usage = 2, NotLinux = 3, Environment = 10, Configuration = 11,
     KernelInit = 12, IpcSetup = 13, HostIdFailed = 14, ListenerFailed = 24,
     BackendFatal = 30, ReadyFailed = 31, PollInvariant = 32 }
-// The end state. ListenerFailed came in step 3 of "Implementation steps", 20-23
-// went in step 4b, and HostIdFailed comes in step 5.
+// ListenerFailed came in step 3 of "Implementation steps", 20-23 went in step
+// 4b, and HostIdFailed came in step 5.
 
 // ---- D2, D7: the three configuration files ------------------------------
 pub const SURMA_CONF_KEYS: &[(&str, &[&str])] = &[
@@ -2257,11 +2307,15 @@ pub fn serve(socket: &std::path::Path, listener_uid: u32, paths: &Paths,
 ```rust
 /// The codes of D7: 0, or an Exit's: Usage, NotLinux, Environment, HostIdFailed.
 /// Order: arguments, core dumps, then D8: whether the name exists, and only if
-/// it does not, the random bytes and `create`.
+/// it does not, the two directories, the random bytes and `create`.
 pub fn run() -> u8;
+/// Clone, Copy, Debug, PartialEq, Eq.
 pub enum Created { New, Existed }
-/// D8 steps 1 and 3-5. It checks the name again itself: Existed is decided
-/// before anything is written.
+/// D8 steps 4 to 7. The caller has checked the directory. It looks for the name
+/// itself, under the lock: Existed, whatever the name is, and nothing changed,
+/// a leftover included. Existed also if the link finds the name. If another
+/// process holds the lock, it does not wait: an error whose raw_os_error() is
+/// 11 (EAGAIN).
 pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     -> std::io::Result<Created>;
 ```
@@ -2341,6 +2395,10 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     included and followed to the end, do not include `surma-helper`, which
     holds the only `Notifier`, nor `surma-nlsock`; from step 4 on, because
     the single process used `surma-nlsock`;
+  - `surma-host-id`'s direct dependencies in `Cargo.lock` are exactly
+    `surma-agent-core` and `surma-agent-io`, and everything it reaches is on
+    a fixed list: that of `surma-helper` without `surma-helper` and
+    `surma-nlsock`, and with `surma-host-id`; from step 5 on;
   - the unit files, once they exist (#30): values this ADR pins.
 - **Tier 2** (Linux, as in `docs/development.md`):
   - From step 3 on, a new or moved test is marked `#[ignore]` only if it needs
@@ -2460,6 +2518,23 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
       commands do from step 3 on ("Implementation steps"); otherwise it may be
       missing or old. If it is missing, the test SHALL fail and say which
       command builds it;
+    - `surma-host-id` (from step 5 on): two tests, `/etc/surma` the only one of
+      the three directories they create. The program is started as UID 0, its
+      user in production, with GID 64997 in place of the group `surma`, no
+      supplementary group, `--no-new-privs`, no capability and a umask of 077.
+      The first test: the ID is created, `host_id_created`, exit 0, root:64997,
+      mode 0640, no leftover; a second run gives `host_id_exists` and changes
+      nothing; after a leftover second name and a removed `host-id`, a new ID.
+      The second: a malformed `host-id` of another owner and a dangling symlink
+      stay as they are, with exit 0, and so does an existing `host-id` in an
+      `identity/` that its group may write to, because the name is looked for
+      before the directories are checked. Without a `host-id`, `identity/`
+      missing (`errno=2`), a symlink or writable by its group (`errno=0`), not
+      writable by root either, or of another owner and group, so that the
+      program cannot enter it (both `errno=13`), and `/etc/surma` of another
+      owner (`errno=0`) each give 14 and nothing is written. The case that
+      cannot be entered shows that only "does not exist" counts as missing. An
+      argument gives 2 and nothing is written;
     - They run in the virtual machine and in CI. In CI they are the one step
       that runs tests as root. The user decided this on 2026-12-24 (U14). It
       departs from the decision of 2026-12-13 that the CI job's tests run
@@ -2469,9 +2544,11 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
       and in `docs/development.md`. Whoever adds or removes such a test
       changes both numbers. Without this, a test in an unexpected file, or one
       that was lost, would be run nowhere, because the ordinary command skips
-      all of them by name. The number is 7 after step 3 and 13 after step 4a;
+      all of them by name. The number is 7 after step 3, 13 after step 4a and
+      15 after step 5;
     - A run that was killed cannot remove `/etc/surma`, which then holds a
-      test key whose private half is public, nor `/run/surma` and
+      test key whose private half is public or, after a test of
+      `surma-host-id`, perhaps a host ID, nor `/run/surma` and
       `/var/lib/surma`. The next run
       refuses to start until they are gone. `docs/development.md` gives the
       commands. The runner in CI is discarded. A private mount namespace would
@@ -2484,7 +2561,9 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
   - as an ordinary user, each of the three built programs gives exit 2 for an
     argument. Without one, the two services give exit 10 for unexpected
     privileges, and `surma-host-id`, on a host without `/etc/surma`, gives
-    exit 14 after `host_id_not_created errno=2`;
+    exit 14 after `host_id_not_created errno=2`. The two tests of
+    `surma-host-id` fail without starting it if `/etc/surma` exists, because as
+    root it could create a real ID there;
   - after `disable_core_dumps`, in a process of its own: `PR_GET_DUMPABLE`
     gives 0, also after `clear_inheritable_and_ambient` and in a second
     thread; `/proc/self/fd` can still be listed; its parent, a process of the
@@ -2496,10 +2575,30 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
   - (#37) `host-id` replaced while the Network Agent runs: the next
     connection and the next attempt to enroll use the new one; missing: no
     attempt, and nothing written to the state directory;
-  - `create`: new; existing, unchanged; a leftover temporary file that is a
-    separate file; a leftover that is a second name of a complete `host-id`,
-    as after a crash between link and unlink: `Existed`, content unchanged;
-    a directory that cannot be written.
+  - `create`, in ordinary tests, which need no privilege:
+    - new: the exact text, mode 0640 also under a umask of 077, one link, no
+      leftover, and `read_host_id` accepts it;
+    - the name exists as another ID, a malformed file, an empty one, one of
+      mode 0666, a directory, a dangling symlink or a FIFO, each with and
+      without a leftover: `Existed`, and nothing changes;
+    - a leftover that is a separate file, a symlink or a hard link to a file
+      elsewhere: `New`, and that file is not written to;
+    - a leftover that is a second name of a complete `host-id`, as after a crash
+      between steps 6 and 7: `Existed`, content unchanged. Once `host-id` is
+      removed, as in a reset: `New`, with the new ID;
+    - a leftover that is a directory, a missing directory (2) and one that
+      cannot be written (13): an error and no `host-id`. The last case proves
+      nothing as root, so the test fails there and says so;
+    - the lock held by the test: errno 11 at once, and nothing changes;
+    - four threads at once: exactly one `New`, and `host-id` holds its ID.
+  - No test covers for `surma-host-id`: the order of the syncs and the link; a
+    kill or a power failure at a given point (the states they leave are
+    tested); a failure of step 7; a name that appears between steps 4 and 6;
+    that the program disables core dumps at all (only the shared function is
+    tested, in `surma-agent-io`), and exit 10; the wait for the random
+    generator, and exit 14 when no random bytes can be had; and the line
+    `host_id_not_created errno=11` from the built program (only `create`'s
+    errno 11 is tested).
 - **Tier 3** (systemd in virtual machines, #57): the units themselves; boot
   order; the commands of D3; both watchdogs; each stop alone; the
   boot wait limit: with 10, 30 and 60 s and no Network Agent, the network
@@ -2672,8 +2771,8 @@ is read-only as a whole.
      and seccomp (#31, #32).
 5. `surma-host-id`. This completes #29.
 
-Steps 1 to 4 are done. Step 5 is still to come, and after it the units in #30
-(spec §57 step 6).
+Steps 1 to 5 are done. This completes #29. The units follow in #30 (spec §57
+step 6).
 
 On 2026-12-23 the user approved five points with "yes to all five". (The
 first speaks of five pull requests. Splitting step 2 makes them six, which the
@@ -2929,6 +3028,18 @@ The same day, for step 4:
   The user answered: "Yes." Nothing else was approved with it. What else the
   two parts contain and the tests check is mine (A25).
 
+On 2026-12-25, for step 5:
+
+- **U16. Two more tests as root.** The session asked: "Do you approve adding
+  these two root tests to CI and the test virtual machine?" The user answered:
+  "Then it's okay."
+  - The session had described the tests: they start `surma-host-id` as root but
+    without any special privileges, the way systemd will later; they create and
+    remove only `/etc/surma` and a temporary folder, and refuse to run if
+    `/etc/surma` already exists; 15 root tests in total.
+  - Nothing else was approved with it. What the tests check, and the lock and
+    the checks of the directories in D8, are mine (A26).
+
 Everything else in this ADR is a design decision of its author, not the
 user's.
 
@@ -3057,7 +3168,8 @@ the spec or an earlier ADR.
   once, and that this one is not compared with `surma`; that saved and filesystem IDs are not read; that a
   service without a visible parent does not start; that all groups are logged,
   however many; that the number of whole-program tests is written down and
-  compared (that it is 13 after step 4a is U15); and that leftovers of
+  compared (that it is 13 after step 4a is U15, and 15 after step 5 U16); and
+  that leftovers of
   a killed run are removed by hand.
 - **A25.** For step 4, everything about the Network Agent's start, its loop and
   its log lines that this ADR did not say before the amendment for step 4:
@@ -3083,6 +3195,22 @@ the spec or an earlier ADR.
     32, or that the program itself aborts when it hangs: a test would need a
     way into the program that production does not have. The review reads this
     code, and Tier 3 tests both watchdogs.
+- **A26.** For step 5, everything about `surma-host-id` that this ADR did not
+  say before the amendment for it:
+  - the lock, that it is never waited for, and its cost: a service user can
+    prevent the creation (D8);
+  - that `/etc` is not on NFS. According to flock(2), an exclusive lock there
+    needs a file opened for writing, so the creation would fail;
+  - the check of `/etc/surma` and `identity/` before anything is written;
+  - that only "does not exist" counts as missing;
+  - that an existing `host-id` which is malformed or has a wrong owner or mode
+    is left alone and reported as `host_id_exists`. That an existing name is
+    never replaced was in D8 before;
+  - that a second name left by a crash stays until a reset;
+  - exit 14 for a failure after the link, although the ID exists;
+  - the errno values 2, 11 and 0 in `host_id_not_created` (D7);
+  - the test of its dependencies, and the names and cases of all its tests, as
+    far as U16 does not say it.
 
 ## Consequences
 
@@ -3128,6 +3256,9 @@ the spec or an earlier ADR.
   per stream for each active generation. The host then keeps its older
   ruleset until the next stream or the next ruleset. This gap is older than
   this ADR. Nothing is designed for it.
+- **O9.** #30: who creates `/etc/surma` and `/etc/surma/identity` with the
+  owner, group and mode of D2, the package or the tool that configures the
+  host. Without them no host ID is created (D8).
 
 ## Sources
 
@@ -3159,10 +3290,12 @@ checked and whole files were not:
     host's tree, and a missing source without `-` is an error;
   - `src/coredump/coredump.c`: systemd-coredump stores nothing if the
     process's core limit is below one page;
-  - `src/shared/condition.c`: the conditions of D8;
+  - `src/shared/condition.c`: the conditions of D8. `ConditionPathExists=` uses
+    `access()`, which follows symlinks;
   - `src/shared/seccomp-util.c`: the members of `@network-io`, `@process`,
     `@aio` (which includes the three `io_uring_` calls) and
-    `@system-service` (which includes `@aio`);
+    `@system-service` (which includes `@aio`, and lists `flock` and
+    `getrandom` directly);
   - `src/systemctl/systemctl-util.c`: the warning names only active
     triggering units;
   - `man/systemd.exec.xml`: `StandardInput=socket`; `ReadWritePaths=` inside
@@ -3176,7 +3309,8 @@ checked and whole files were not:
     for a listening socket that was shut down, with `net/core/datagram.c` for
     a non-blocking accept;
   - `drivers/char/random.c`, `lib/uuid.c`: `/proc/sys/kernel/random/uuid`
-    does not wait for the generator to be seeded; `getrandom()` does;
+    does not wait for the generator to be seeded; `getrandom()` does, and
+    meanwhile collects entropy itself, about once a second;
   - `fs/coredump.c`: a non-dumpable process is not dumped, by file or pipe;
     `RLIMIT_CORE` does not limit a pipe;
   - `kernel/ptrace.c`: tracing a non-dumpable process needs
@@ -3206,6 +3340,18 @@ checked and whole files were not:
 - PR_SET_DUMPABLE(2const),
   https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html.
 - unix(7), https://man7.org/linux/man-pages/man7/unix.7.html.
+- flock(2), https://man7.org/linux/man-pages/man2/flock.2.html: an exclusive
+  lock needs no particular open mode, except on NFS, where the file must be
+  open for writing; two descriptors opened separately conflict, also in one
+  process.
+- The Rust standard library: `File::try_lock`, stable since 1.89.0, is `flock`
+  without waiting, https://doc.rust-lang.org/std/fs/struct.File.html. Neither
+  that page nor https://doc.rust-lang.org/std/fs/enum.TryLockError.html says
+  whether the error for a held lock carries an errno once it is converted, so
+  `create` sets 11 itself. `hard_link` is `linkat` without flags and fails if
+  the name exists, https://doc.rust-lang.org/std/fs/fn.hard_link.html.
+- RFC 9562, section 5.4 and appendix A.3 (a test vector),
+  https://www.rfc-editor.org/rfc/rfc9562.txt.
 - rustix 1.1.6 sources (crates.io archive, as locked): `accept_with`,
   `socket_peercred`, `socket_acceptconn`, `getsockname`, `ioctl_fionbio`,
   `capabilities`, `set_capabilities`, `clear_ambient_capability_set`,
@@ -3266,3 +3412,8 @@ checked and whole files were not:
 18. That kernels other than 5.15 set the saved and filesystem IDs at
     `execve()` in the same way. execve(2) says it in general for the saved
     ones only.
+19. That the filter of `surma-host-id.service` allows `flock` in versions of
+    systemd other than 249.
+20. `surma-host-id` under its unit, which does not exist yet. The runs with
+    systemd above used stand-ins from before the lock was part of the design.
+    For #30 and #57.

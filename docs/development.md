@@ -18,10 +18,9 @@ Nothing is installed globally except:
 None of the last three is pinned (ADR 0003, assumptions 38 and 39; Pinned
 toolchains and dependencies, below).
 
-This guide describes the code on `main` as it is today. Issue #29 splits the
-agent into two services (ADR 0005), in several pull requests that update this
-guide. The two services exist as programs (steps 1 to 4 of ADR 0005,
-Implementation steps), and neither may be shipped yet:
+This guide describes the code on `main` as it is today. The agent is three
+programs (ADR 0005): two services, and one that creates the host's ID. None of
+them may be shipped yet:
 
 - `surma-helper` is the Firewall Helper. It takes its listening socket as
   standard input, starts only with the user and the privileges of its unit,
@@ -32,14 +31,14 @@ Implementation steps), and neither may be shipped yet:
   saved ruleset `/var/lib/surma/ruleset.bin`, and connects again when the
   connection ends. It does not contact a controller, and nothing writes that
   file yet. It tells systemd nothing.
+- `surma-host-id` creates `/etc/surma/identity/host-id` once and ends. It never
+  replaces an existing one. It runs as root and does not check its privileges.
 
-Both read their files in `/etc/surma` (ARCHITECTURE.md §25.1) and use the
-libraries `surma-agent-core` and `surma-agent-io`. No unit starts them yet:
-only the tests do. Still to come:
-
-- the workspace gains the crate `surma-host-id`;
-- each shipped program is built by itself (`cargo build -p <crate>`), so that
-  a feature one of them needs is not switched on in another.
+The two services read their files in `/etc/surma` (ARCHITECTURE.md §25.1). All
+three programs use the libraries `surma-agent-core` and `surma-agent-io`. No
+unit starts any of them yet: only the tests do. Still to come: each shipped
+program is built by itself (`cargo build -p <crate>`), so that a feature one of
+them needs is not switched on in another.
 
 ## Pinned toolchains and dependencies
 
@@ -612,9 +611,10 @@ that takes a virtual machine.
 
 ### Check the Linux-only code on macOS
 
-`surma-nlsock`, the Linux parts of `surma-agent` and `surma-helper`, and most
-of `surma-agent-io` (all but a part of its logging) are empty on macOS, so
-check them for the Linux targets. This needs no linker and no virtual machine:
+`surma-nlsock`, the Linux parts of `surma-agent`, `surma-helper` and
+`surma-host-id`, and most of `surma-agent-io` (all but a part of its logging)
+are empty on macOS, so check them for the Linux targets. This needs no linker
+and no virtual machine:
 
 ```bash
 rustup target add --toolchain 1.98.1 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
@@ -731,7 +731,7 @@ Last, the whole-program tests, as root:
 (
   set -eu
   export CARGO_TERM_COLOR=never
-  expected=13
+  expected=15
   out="$(cargo test --locked --offline --no-run --workspace 2>&1)" || {
     printf '%s\n' "$out"
     exit 1
@@ -759,8 +759,9 @@ Last, the whole-program tests, as root:
 ```
 
 These tests start the built programs with `setpriv`: `surma-helper` as UID
-64998 with only `CAP_NET_ADMIN`, and `surma-agent`, or a client in its place, as
-UID 64999 without any capability. Keep `--workspace`: the test of both programs
+64998 with only `CAP_NET_ADMIN`; `surma-agent`, or a client in its place, as
+UID 64999 without any capability; and `surma-host-id` as UID 0 with GID 64997
+and without any capability. Keep `--workspace`: the test of both programs
 together takes `surma-helper` from the build output beside `surma-agent`.
 
 - cargo does not run as root. Only the built test programs that contain such
@@ -791,18 +792,23 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
   `/var/lib/surma`** for the whole-program tests. Not as root, they fail and
   say so. They create the directories they need and remove them at the end. If
   one exists, they fail and leave it as it is. A run that was killed leaves
-  them behind, and possibly a running Helper or Network Agent. Clean up before
+  them behind, and possibly a running program. Clean up before
   anything else, and only in the virtual machine:
 
   ```bash
   sudo pkill -x surma-helper
   sudo pkill -x surma-agent
-  sudo rm -rf /etc/surma /run/surma /var/lib/surma /tmp/surma-helper-* /tmp/surma-agent-*
+  sudo pkill -x surma-host-id
+  sudo rm -rf /etc/surma /run/surma /var/lib/surma /tmp/surma-helper-* /tmp/surma-agent-* /tmp/surma-host-id-*
   ```
 
-  `/etc/surma` then holds a test key as a trusted ruleset key, and its private
-  half can be derived from this public repository. Never install Surma over
-  it.
+  After a test of one of the services, `/etc/surma` holds a test key as a
+  trusted ruleset key, and its private half can be derived from this public
+  repository. Never install Surma over it.
+- **No `/etc/surma`, and no root,** for ordinary tests of `surma-host-id`. Two
+  of them start the built program and refuse to if `/etc/surma` exists, because
+  as root it would create a real host ID. One needs a directory that it cannot
+  write to, and fails as root, by design.
 - **No root, no `CAP_SYS_PTRACE`, and Yama's `kernel.yama.ptrace_scope` at 0
   or 1** for `core_dumps_are_disabled` in `surma-agent-io`. This is an ordinary
   test, so a plain `cargo test` as root fails on it, by design. The test shows

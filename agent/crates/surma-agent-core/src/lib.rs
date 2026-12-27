@@ -16,7 +16,9 @@
 //! connects are logged ([`ConnectLog`], ADR 0005 D4).
 //!
 //! `surma-helper` runs [`HelperLoop`] and `surma-agent` runs [`AgentLoop`]; no
-//! program runs both sides (ADR 0005 D1, D5).
+//! program runs both sides (ADR 0005 D1, D5). `surma-host-id` makes the host ID
+//! and the content of its file with [`host_id_from_random`] and
+//! [`host_id_text`] (spec §9; ADR 0005 D8).
 //!
 //! The crate performs no I/O, keeps no clock and logs nothing. Its errors are
 //! fixed kinds and line numbers, never text from a file (spec §36).
@@ -54,7 +56,7 @@ pub use connect_log::{ConnectFailure, ConnectLog};
 pub use hang::HangCheck;
 pub use helper::{Disconnect, HelperBackend, HelperLoop};
 pub use io::{ChannelIo, HelperIo, Received};
-pub use keys::{parse_host_id, parse_key_file, parse_key_name};
+pub use keys::{host_id_from_random, host_id_text, parse_host_id, parse_key_file, parse_key_name};
 pub use notify::{Notice, NotifyTarget, notify_target};
 pub use privileges::Privileges;
 pub use report::{NoticeLog, answer_priority, poll_timeout};
@@ -152,10 +154,11 @@ pub const START_MARGIN: Millis = Millis(15_000);
 /// D6).
 pub const EXTEND_RETRY_INTERVAL: Millis = Millis(100);
 
-/// The exit code of a fatal error (ADR 0004 D9). Code 0 is never used, and
-/// code 1 is left to the Rust runtime. Codes 20 to 23 are retired and not used
-/// again: they meant the end of the connection, which no longer ends a program
-/// (ADR 0005 D5, D7).
+/// The exit code of a fatal error (ADR 0004 D9). Code 0 is not among them:
+/// only `surma-host-id` ends with it, when the host ID was created or its
+/// name existed (ADR 0005 D7). Code 1 is left to the Rust runtime. Codes 20 to
+/// 23 are retired and not used again: they meant the end of the connection,
+/// which no longer ends a program (ADR 0005 D5, D7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Exit {
@@ -177,6 +180,9 @@ pub enum Exit {
     /// Network Agent: its watchdog thread cannot be started, or no session ID
     /// can be drawn, also at a later connection (ADR 0005 D6, D7).
     IpcSetup = 13,
+    /// `surma-host-id` only: the host ID could not be created (ADR 0005 D7,
+    /// D8).
+    HostIdFailed = 14,
     /// The Helper's listening socket is unusable (ADR 0005 D4).
     ListenerFailed = 24,
     /// A broken invariant in the backend (spec §35).

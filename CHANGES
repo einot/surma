@@ -1,5 +1,6 @@
 Surma changes, newest first. See CLAUDE.md for what belongs here.
 
+A third program, surma-host-id, creates the host ID in /etc/surma/identity/host-id once and never replaces an existing one; no systemd unit starts it yet.
 BREAKING: The agent is two programs, the Firewall Helper (surma-helper) and the Network Agent (surma-agent), which talk over /run/surma/helper.sock; each runs as its own user and refuses to start with other privileges than its own, CAP_NET_ADMIN only for surma-helper and none for surma-agent, and only surma-helper notifies systemd; surma-agent alone no longer applies rules, and a missing or faulty agent.conf no longer stops it; the host ID is read from /etc/surma/identity/host-id, owned by root, instead of /var/lib/surma/host-id.
 The agent reports readiness to systemd once boot_wait_limit in helper.conf (30 seconds by default) has passed, even if no ruleset could be restored, asks systemd for more start time if the limit is longer than that, and sends systemd a status text.
 BREAKING: The agent reads three configuration files in /etc/surma instead of agent.conf alone: surma.conf (the controller's addresses and ports, required), agent.conf (the agent's own settings, now with endpoint required and without addresses and ports) and helper.conf (optional); an agent.conf that still holds the addresses or ports is refused.
