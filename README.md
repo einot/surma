@@ -12,8 +12,9 @@ policy on routers and switches in the forwarding path.
 
 **Surma is in early development. There is no runnable controller and nothing
 deployable yet. Agent binaries exist, but they are development builds that
-must not be shipped or run on a production host:** the agent's two services
-and `surma-host-id` have no systemd units yet and are not confined
+must not be shipped or run on a production host:** the systemd units of the
+agent's two services and of `surma-host-id` exist, but no package installs them
+yet, and Landlock and the services' seccomp filters are missing
 ([`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md),
 Section 57). What exists today is:
 
@@ -31,6 +32,11 @@ Section 57). What exists today is:
   controller, so it cannot enroll or receive a ruleset, and nothing saves a
   ruleset for it yet. Only tests start the two so far;
 - the program that creates the host's ID, `surma-host-id`. Only tests start it so far;
+- the systemd units of these three programs, with their users, sandboxing and
+  limits, as files. No package installs them yet, and CI only compares their
+  text. The programs have run under them by hand, in virtual machines with
+  systemd 249 and 255
+  ([`docs/development.md`](docs/development.md), systemd tests by hand);
 - fuzz targets for the parsers of the ruleset format, the IPC messages, the
   kernel's netlink replies and the agent's local files;
 - the architecture, the Linux agent security specification and the
@@ -97,9 +103,9 @@ goal without it is design only.
   *Today:* each service refuses to start as root or with other capabilities
   than its own, exactly `CAP_NET_ADMIN` for the Firewall Helper and none for
   the Network Agent. `surma-host-id` checks only that its group is not root's,
-  because its unit, which does not exist yet, is to confine it. There are no units yet,
-  nothing creates the two users, and there is no seccomp, Landlock or systemd
-  sandboxing.
+  because its unit is to confine it. The units, with the two users and the systemd
+  sandboxing, exist as files, but nothing installs them on a host yet. There is
+  no Landlock, and no seccomp filter for the two services.
 - **Signed, fail-closed rulesets.** The helper applies only rulesets the
   controller signed for that host, and rejects any ruleset that needs a
   feature it does not implement. See `ARCHITECTURE.md` Section 9.3 and the
@@ -138,7 +144,7 @@ goal without it is design only.
 | `agent/crates/surma-helper/` | The `surma-helper` binary, the Firewall Helper: start order, listening socket, bootstrap inputs and loop |
 | `agent/crates/surma-agent/` | The `surma-agent` binary, the Network Agent: start order, connection to the Firewall Helper, its configuration, the saved ruleset and its own watchdog |
 | `agent/fuzz/` | libFuzzer targets, a separate workspace that is not part of the shipped agent |
-| `agent/packaging/` | List of the kernel modules the agent needs loaded at boot (modules-load.d) |
+| `agent/packaging/` | Files for a future package: the systemd units, the users and groups (sysusers.d), `/run/surma` (tmpfiles.d) and the kernel modules to load at boot (modules-load.d) |
 | `testdata/ruleset/vectors.txt` | Test vectors both implementations must pass |
 | `testdata/nftables/` | Expected `nft` listing of a reference ruleset |
 | `tools/` | Pinned build tools (buf, protoc plugins), a separate Go module |

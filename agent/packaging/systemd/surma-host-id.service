@@ -1,0 +1,47 @@
+# docs/linux-agent-security-spec.md §4, §9 Host ID, §39; ADR 0005 D3, D8.
+[Unit]
+Description=Create the Surma host ID (first start only)
+DefaultDependencies=no
+After=local-fs.target systemd-sysusers.service
+Before=surma-helper.service surma-agent.service shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/surma /var/lib/surma
+ConditionPathExists=!/etc/surma/identity/host-id
+ConditionPathExists=/etc/surma/bootstrap-token
+ConditionDirectoryNotEmpty=!/var/lib/surma
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/surma/surma-host-id
+TimeoutStartSec=30s
+User=root
+Group=surma
+UMask=0027
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ReadWritePaths=/etc/surma/identity
+InaccessiblePaths=-/etc/surma/bootstrap-token
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+IPAddressDeny=any
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallFilter=@system-service
+SystemCallFilter=~@network-io @aio kill tkill tgkill rt_sigqueueinfo rt_tgsigqueueinfo pidfd_open pidfd_send_signal
+SystemCallErrorNumber=EPERM
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitCORE=0

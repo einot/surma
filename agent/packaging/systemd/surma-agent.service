@@ -1,0 +1,55 @@
+# docs/linux-agent-security-spec.md §4, §39, §40; ADR 0005 D3.
+[Unit]
+Description=Surma Network Agent
+DefaultDependencies=no
+PartOf=surma.target
+After=surma-helper.socket surma-host-id.service local-fs.target
+After=systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/surma /var/lib/surma
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+NotifyAccess=none
+ExecStart=/usr/lib/surma/surma-agent
+TimeoutStartSec=30s
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=/run/surma
+Restart=always
+RestartSec=5s
+KillMode=control-group
+User=surma-agent
+Group=surma-agent
+UMask=0077
+StateDirectory=surma
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+SocketBindDeny=any
+ProtectProc=invisible
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitCORE=0
+LimitNOFILE=64
+TasksMax=8
+
+[Install]
+WantedBy=surma.target
