@@ -45,6 +45,9 @@
   the test plan, the sixth run, A28, O5, Sources, "Not verified"); and for the
   last run, with the final units: the memory was measured again (D3, O10, the
   sixth run).
+- Amended the same day for ADR 0007: no gRPC, an optional HTTP proxy with two keys
+  in `surma.conf` and one key in `agent.conf` (D2), no name resolution (D6, O7), and
+  no further threads (D10).
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -220,6 +223,9 @@ has a file of its own that the other never opens:
 | `helper.conf` | `[timers]` | `boot_wait_limit` | no | 30 |
 | | `[security]` | `landlock_required` | no | `true` |
 
+- ADR 0007 (D8) adds optional keys, which the code does not know yet:
+  `proxy_address` and `proxy_port` in `surma.conf`, both or neither, because both
+  services use them; and `enrollment_endpoint` in `agent.conf`.
 - `surma.conf` and `agent.conf` are required. `helper.conf` is optional. An
   empty `helper.conf` is valid and means the defaults.
 - `landlock_required` is two settings with one name: each service has its
@@ -460,7 +466,8 @@ d /run/surma 0755 root root -
   - Its standard error still reaches the journal: systemd opens that
     connection before it starts the program.
 - The package generates the Network Agent's `IPAddressAllow=` from
-  `surma.conf` as a drop-in (spec §39, #55). There is none yet. Until #41 the
+  `surma.conf` as a drop-in (spec §39, #55): the controller's addresses, or the
+  proxy's if one is configured (ADR 0007, D8). There is none yet. Until #41 the
   Network Agent contacts nothing over IP, so `IPAddressDeny=any` alone is right
   until then.
 - `SystemCallFilter=` for the two long-running services follows from
@@ -965,7 +972,9 @@ its status text shows whether the Network Agent is connected.
 
 *Name resolution.* Often `/etc/resolv.conf` points into `/run`
 (`/run/systemd/resolve`, `/run/NetworkManager`, `/run/resolvconf`), and
-those files are not in the Network Agent's `/run`. No code resolves names
+those files are not in the Network Agent's `/run`. *Settled by ADR 0007, D7: the
+Network Agent resolves no names, as recommended here. The rest of this paragraph
+is the reasoning of 2026-12-23.* No code resolves names
 yet. #41 decides how the controller is found (spec §26). I recommend that it
 connects to the `addresses` of `surma.conf`, which must cover every address
 of `endpoint` (`agent.conf`) anyway, and uses `endpoint` only as the name to
@@ -1605,8 +1614,8 @@ the ID differs from the one in the Network Agent's certificate, it reports
 that to the controller (`state.host_id_mismatch`) and carries on; the Helper
 decides about rulesets.
 
-**Enrollment** (interface: `proto/surma/agent/v1/enrollment.proto` and
-ARCHITECTURE.md §8.4, §10.2 and §20.1):
+**Enrollment** (interface: ADR 0007, D4 and D5, and ARCHITECTURE.md §8.4, §9.3,
+§10.2 and §20.1):
 
 - **A token gives one certificate to one key** (ADR 0006, D1; this replaces
   "a token works exactly once"). If the answer is lost, the Network Agent asks
@@ -1853,7 +1862,8 @@ to #29.
   connect again. A seccomp filter cannot see which address it connects to,
   so what it can reach is limited by its own `/run` (D3, D6).
 - The Network Agent has a second thread, its watchdog (D6). Creating further
-  threads is denied after it has started, unless #41 needs them.
+  threads is denied after it has started. #41 needs none: the connection to the
+  controller runs in the same loop (ADR 0007, D7).
 - What systemd cannot do is unchanged: tighten the rules after the start,
   forbid `execve()`, or check most arguments. Whether its filters are enough
   for a first release is decided in #31 and #32, not here.
@@ -1865,7 +1875,7 @@ to #29.
 | `surma-agent-core` (exists) | everything pure: parsers, `HelperLoop`, `Client`, status texts, host-ID text |
 | `surma-agent-io` (new, library) | Linux code the programs share: `Channel`, `Clock`, file checks, logging, privilege queries and their check at the start, random bytes, the path of the socket |
 | `surma-helper` (new, library and binary) | the Helper: listener, `Notifier`, start, loop. `Notifier` is here and not in the shared library, so that the Network Agent does not contain it (U11) |
-| `surma-agent` (exists, library and binary) | the Network Agent: connect, start, loop; later TLS and gRPC |
+| `surma-agent` (exists, library and binary) | the Network Agent: connect, start, loop; later TLS and the protocol of ADR 0007 |
 | `surma-host-id` (new, library and binary) | D8 |
 
 - `surma-nlsock` and `surma-nft`'s backend are used by the Helper only.
@@ -1939,7 +1949,7 @@ compares them with the texts of D2 and D3, comments and empty lines aside
   its `/proc` files: the users differ.
 - The Network Agent holding `CAP_NET_ADMIN`, even for a moment. Its bounding
   set is empty as well.
-- TLS and gRPC code in the privileged program.
+- TLS and controller protocol code in the privileged program.
 - The Network Agent changing `host-id`, which made the Helper accept
   rulesets signed for another host.
 - The Network Agent flooding systemd's notify socket, or reaching any other
@@ -3941,8 +3951,8 @@ the spec or an earlier ADR.
 - **O6.** A saved ruleset that stays stale because the Network Agent
   restarted before it could repair the copy (D9). The controller could send
   the ruleset again for saving only. Nothing is designed for this.
-- **O7.** How the Network Agent finds the controller, by name or by the
-  configured addresses (#41; D6, Name resolution).
+- **O7.** Closed: the Network Agent finds the controller by the configured
+  addresses, or through the configured proxy (ADR 0007, D7 and D8).
 - **O8.** A ruleset refused for a passing reason, for example
   `APPLY_FAILED` because the kernel was out of memory, is not sent again
   while the stream stays open: the controller sends a snapshot at most once

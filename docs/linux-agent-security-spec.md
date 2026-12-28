@@ -613,6 +613,7 @@ The Firewall Helper needs a few values that must come neither from the controlle
 ```
 From /etc/surma (root-owned):
     controller addresses, stream and enrollment ports   self-preservation rules
+    HTTP proxy address and port, if configured          self-preservation rules
     failsafe prefixes, if configured                    failsafe policy
     ruleset verification public keys                    §19
     host ID                                             §19
@@ -626,13 +627,15 @@ The parser SHALL be small and hand-written for exactly these keys, not a general
 
 The grammar of the files is in ADR 0004, D4: `surma.conf` (`[controller]` with `addresses`, `stream_port` and `enrollment_port`, all required), `helper.conf` (`[timers] boot_wait_limit`, §4, and `[security] landlock_required`, §31), `failsafe.conf`, `ruleset-keys/<id>.pub` and `identity/host-id`. Each is checked for type, owner, group and mode before it is read (Owner, group and mode, above), and read with a size limit. Any error in `surma.conf`, `helper.conf`, `failsafe.conf` or `ruleset-keys/` stops the helper; that `helper.conf` or `failsafe.conf` does not exist is not an error.
 
+`surma.conf` SHALL also accept two optional keys in `[controller]`, `proxy_address` (one address, with the rules of `addresses`) and `proxy_port` (with those of a port). One without the other is a fault in the file. They name an HTTP proxy through which the Network Agent reaches the controller (ADR 0007, D8). The code does not know these keys yet and rejects a file that has them.
+
 A missing or malformed host ID does not stop it, nor does another fault of `host-id` or `identity/` that does not concern permissions, such as a wrong file type or size. The helper then has the all-zero host ID, which no ruleset may carry (§20), so every ruleset is rejected with `bad_host_id` until the file is repaired and the helper restarted. The helper logs this at error level. A host has no ID before its enrollment, and the helper still repairs a failsafe table and reports its state, which a helper that did not start could not.
 
 Wrong permissions of `host-id` or `identity/`, or access denied to them, do stop the helper. Until 2026-12-27 they did not, for the reason just given. That reason is given up for them: the user decided that wrong permissions end the program (ADR 0005, U17), they are never normal, unlike a missing ID, and only root can cause or repair them. The cost is that a failsafe table is then not repaired and the helper's state cannot be asked. No ruleset is lost by it, because without a usable host ID the helper refuses every one (ADR 0005, D8).
 
 Whether a failsafe policy is configured is one value, read once. The IPC state machine's check (§19, `UNSUPPORTED`) and the nftables backend's (§25) SHALL both be derived from it: the helper sets the state machine's `failsafe_configured` from the backend's parsed host configuration (`Host::has_failsafe`, ADR 0002), never from a second reading. If they disagreed anyway, the backend refuses rather than exits (§19 Startup and failsafe).
 
-The Network Agent reads everything else: `surma.conf`, for the addresses and ports of the controller, `agent.conf`, for its own settings, the pinned CA certificate, the bootstrap token, the host ID, its certificate and private key, the continuity value, and the saved ruleset.
+The Network Agent reads everything else: `surma.conf`, for the addresses and ports of the controller and of a proxy, `agent.conf`, for its own settings, the pinned CA certificate, the bootstrap token, the host ID, its certificate and private key, the continuity value, and the saved ruleset.
 
 ### Host ID
 
@@ -684,10 +687,11 @@ credentials.new.pem   the same after a renewal, until the controller has
 
 * It saves the renewed credentials as `credentials.new.pem`, closes its stream, and connects with them.
 * When `ContinuityQuery` arrives on that stream, it renames the file to `credentials.pem` and syncs the directory. It SHALL NOT do so earlier: the end of its own TLS handshake does not prove that the controller has accepted the certificate.
-* If `credentials.new.pem` exists, it is tried first. The old credentials are tried only after a refusal (below) that came before `ContinuityQuery`, and then each in turn; never after a failed handshake or `UNAVAILABLE`. If the controller answers with `ContinuityQuery` on the old ones, it does not know the new ones: they are deleted, and the certificate is renewed again.
+* If `credentials.new.pem` exists, it is tried first. The old credentials are tried only after a refusal (below) that came before `ContinuityQuery`, and then each in turn; never after a failed handshake, `RETRY_LATER` or a connection that ended in any other way. If the controller answers with `ContinuityQuery` on the old ones, it does not know the new ones: they are deleted, and the certificate is renewed again.
+* The Network Agent renews with 10 days left. It reckons from the expiry the controller sends with the certificate, but never later than 30 days after it received the certificate, and saves this time with the credentials (ADR 0007, D4).
 * A `CertRenewalResponse` without a certificate means "not now". The Network Agent keeps the stream and asks again after `retry_after_seconds`, but not before 60 seconds and not later than a day. It does not ask while its last `ContinuityResult` had `stored` false.
 
-*Refusal.* Only the gRPC status `PERMISSION_DENIED` from the controller, at enrollment or on the stream, is a refusal. The controller also refuses revoked and unknown certificates in this way; an expired one already fails the TLS handshake (ADR 0006, D3). Every other status means "try again later", with the usual backoff, and a failed TLS handshake is a network fault, whatever alert came with it. After a refusal the Network Agent SHALL leave the rules, the saved ruleset and the failsafe as they are, and SHALL try again about every 60 seconds. It logs the change of state once, with the controller's reference number if it has the expected form, and, if it had shown a continuity value, with the SHA-256 of that value, by which an administrator can recognise it (ADR 0006, D4 and D12).
+*Refusal.* Only the message `REFUSED` from the controller (ADR 0007, D4), at enrollment or on the stream, is a refusal. The controller also refuses revoked and unknown certificates in this way; an expired one already fails the TLS handshake (ADR 0006, D3). The message `RETRY_LATER` and every other end of the connection mean "try again later", with the usual backoff. A failed TLS handshake is a network fault, whatever alert came with it, and so is a refusal by an HTTP proxy. After a refusal the Network Agent SHALL leave the rules, the saved ruleset and the failsafe as they are, and SHALL try again about every 60 seconds. It logs the change of state once, with the controller's reference number, and, if it had shown a continuity value, with the SHA-256 of that value, by which an administrator can recognise it (ADR 0006, D4 and D12).
 
 *The failsafe,* where a timeout is configured. The failsafe timer starts again with each TLS handshake in which the Network Agent has authenticated the controller, that is, verified its certificate and its Finished message. What the controller does then does not matter, also if it rejects the agent's certificate with a TLS alert. The timer does not run while a stream is alive. The Network Agent sends `FAILSAFE_LEAVE` (§19, §42) only once it has received a `ContinuityIssue`: the controller has then accepted this machine. A refusal therefore neither starts nor ends the failsafe.
 
@@ -1399,7 +1403,7 @@ struct Status {                                // 81 bytes; offset in bytes
 }
 ```
 
-The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`. A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. `protected` describes the table now, not the history of the process: it is 1 exactly while the helper's current view of the table (§42) shows it present with the current schema and the observation that set the view, an accepted batch or a consistent read (§25 Reading the table), found its table flags 0. It is therefore 0 while the table is absent, schema-outdated (including after `STARTUP_COMPLETE`, which is accepted only then) or dormant, and it becomes 1 again as soon as a batch succeeds or a read finds the table in place; a re-apply that the kernel keeps refusing leaves it 0. A read that stays inconsistent leaves it as it was, but once reads have stayed inconsistent for 10 seconds it becomes 0 until the next accepted batch or consistent read (§42, Inconclusive reads), because the helper then no longer knows that the table is in place. `protected` 0 beside `table_state` PRESENT therefore means a dormant table or one that could not be read. `protected` does not include `drift_detected`, which reports separately whether the helper has evidence that the table differs from the target (§42). `max_sets`, `max_set_elements`, `max_rules` and `max_icmp_types` are the helper's limits (§20); the Network Agent reports all four to the controller (`Limits` in `proto/surma/agent/v1/agent.proto`; for `max_icmp_types`, the user's decision of 2026-12-14, ADR 0002, U4). Any value of their types is in range. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
+The fields are in this order, little-endian, with no padding. `protected`, `failsafe_active` and `drift_detected` are 0 or 1. The `table_state` values are those of `TableState` in `proto/surma/agent/v1/agent.proto`, until `docs/agent-protocol.md` replaces that file (ADR 0007, step 1). A ruleset is active, for `active_generation` and `ruleset_digest`, only while this helper process holds it committed: a helper that holds none reports 0 and an all-zero digest, whatever the table's marker records, so after a service restart both stay 0 until the reload or another commit succeeds. The controller relies on this to resend its ruleset (§42 Startup, Resend). `enforcement_mode` follows the same rule: it is the mode of the ruleset this helper process holds committed, and 0 (none) while it holds none and the failsafe is inactive, whatever the marker records. While the failsafe is active, `enforcement_mode` is ENFORCE, the mode the failsafe table's default deny is built in and its marker records (§42 Failsafe batch), whether or not a ruleset is committed. `protected` describes the table now, not the history of the process: it is 1 exactly while the helper's current view of the table (§42) shows it present with the current schema and the observation that set the view, an accepted batch or a consistent read (§25 Reading the table), found its table flags 0. It is therefore 0 while the table is absent, schema-outdated (including after `STARTUP_COMPLETE`, which is accepted only then) or dormant, and it becomes 1 again as soon as a batch succeeds or a read finds the table in place; a re-apply that the kernel keeps refusing leaves it 0. A read that stays inconsistent leaves it as it was, but once reads have stayed inconsistent for 10 seconds it becomes 0 until the next accepted batch or consistent read (§42, Inconclusive reads), because the helper then no longer knows that the table is in place. `protected` 0 beside `table_state` PRESENT therefore means a dormant table or one that could not be read. `protected` does not include `drift_detected`, which reports separately whether the helper has evidence that the table differs from the target (§42). `max_sets`, `max_set_elements`, `max_rules` and `max_icmp_types` are the helper's limits (§20); the Network Agent reports all four to the controller (in `AGENT_STATUS`, ADR 0007, D4; for `max_icmp_types`, the user's decision of 2026-12-14, ADR 0002, U4). Any value of their types is in range. The helper fills in the fields from its own state; the IPC layer encodes them as given. A `GET_STATUS` response with a value out of range fails the Network Agent's response checks (§17).
 
 The Network Agent polls `GET_STATUS` (every 30 seconds by default) and reports changes to the controller. The helper never sends unsolicited messages.
 
@@ -2159,6 +2163,8 @@ The layer chains exist even when empty. Each rule below is a list of expressions
 
 `<agent uid>` is the UID of the Network Agent, `surma-agent`, which the helper takes from the owner of the socket file (§16). It is not the helper's own UID.
 
+If an HTTP proxy is configured (§9), rule 3 of `input` and rule 2 of `output` are built once, for the proxy's address and port, instead of for the controller's (ADR 0007, D8). The agent then never connects to the controller directly. This is never more rules than without a proxy, so the bound of a batch (below) holds. The code does not do this yet.
+
 Controller addresses are ordered IPv4 before IPv6 and ascending, ports (stream, enrollment) ascending, both without duplicates. At most 16 addresses and 64 failsafe prefixes are accepted at bootstrap, counted as configured, before duplicates are removed. A failsafe prefix of length 0 is refused at bootstrap, like one with host bits set: SSH from every address is not a failsafe policy. A configured but empty failsafe list is accepted; its failsafe table admits no SSH at all.
 
 A `RuleRecord` becomes rules in the chain of its layer and direction, in index order, with these expressions in this order, each only when it applies:
@@ -2289,7 +2295,7 @@ AF_INET, AF_INET6
 AF_NETLINK with NETLINK_ROUTE
 ```
 
-`NETLINK_ROUTE` is needed for two reasons. glibc's `getaddrinfo()` opens a `NETLINK_ROUTE` socket to learn the host's addresses when it resolves names. The agent also watches link and route changes so that it can reconnect promptly (ARCHITECTURE.md §8.4). Without `CAP_NET_ADMIN`, the agent can only read through this socket.
+`NETLINK_ROUTE` is needed because the agent watches link and route changes so that it can reconnect promptly (ARCHITECTURE.md §8.4). It is no longer needed for resolving names, which the agent does not do (below). Without `CAP_NET_ADMIN`, the agent can only read through this socket.
 
 ### Per-process enforcement
 
@@ -2310,7 +2316,7 @@ Firewall Helper:  no socket() or socketpair() after initialization (§27)
 
 For the Network Agent, a `socket()` call outside this list SHALL fail with `EAFNOSUPPORT` (`SECCOMP_RET_ERRNO`) instead of killing the process, so that libraries which probe optional families degrade gracefully.
 
-DNS resolution under the final policy is part of the §29 workloads. Whether the agent uses the system resolver (glibc NSS), an in-process resolver, or IP-literal endpoints is decided together with the toolchain (§49), because the choice changes the seccomp and Landlock policies. It also changes the unit: `/etc/resolv.conf` often points into `/run`, which the Network Agent does not see (§4). ADR 0005, D6 recommends connecting to the configured `addresses`, which needs no name resolution, and checking the certificate against the name in `endpoint`.
+The Network Agent SHALL NOT resolve names. It connects to the configured `addresses`, or to the configured proxy, and checks the certificate against the name in `endpoint`, or, for enrollment, against the one in `enrollment_endpoint` if that is set (ADR 0007, D7 and D8). So it needs no resolver and none of the resolver's files, some of which are in `/run`, which the Network Agent does not see (§4).
 
 A seccomp filter cannot see the address of a `connect()`. Which Unix sockets the Network Agent can reach is therefore limited by its own `/run` (§4), not by this list.
 
@@ -2371,7 +2377,7 @@ Workloads SHALL include:
 * startup;
 * IPC;
 * TLS connection;
-* dual-stack DNS resolution under the final policies, with the chosen libc or static toolchain;
+* connections to the controller over IPv4 and IPv6, directly and through an HTTP proxy, under the final policies;
 * nftables operations;
 * error paths;
 * reconnect;
@@ -2424,7 +2430,7 @@ The helper's final allowlist should therefore be derived empirically.
 
 Landlock SHALL be used as an additional restriction for both processes. If the kernel does not support Landlock, each service SHALL refuse to start unless `landlock_required = false` is set in the `[security]` section of its own file: `helper.conf` for the helper, `agent.conf` for the Network Agent (§9). They are two settings, and one can be relaxed without the other. A missing key means `true`, and so does a missing `helper.conf`. A value other than `true` or `false` is an error in the file. In `helper.conf` it stops the helper. In `agent.conf`, as with every error in that file and when the file is missing, the Network Agent treats the setting as `true` (§9). On a kernel without Landlock it then does not start, and nothing restores the saved ruleset at a boot.
 
-The Network Agent's policy allows read-only access to `/etc/surma`, read-write access to `/var/lib/surma`, and read access to whatever its TLS stack and resolver need (for example `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf` and the NSS libraries when glibc is used). Like the seccomp policy, the exact list is derived from the real implementation.
+The Network Agent's policy allows read-only access to `/etc/surma`, read-write access to `/var/lib/surma`, and read access to whatever its TLS stack needs. It resolves no names (§26), so it needs no resolver files. Like the seccomp policy, the exact list is derived from the real implementation.
 
 The rest of this section and §32 describe the Firewall Helper.
 
@@ -2641,10 +2647,12 @@ The unit files have this list, in this order, in all three services. That it is 
 `surma-agent.service` SHALL also have:
 
 ```
-IPAddressAllow=localhost <controller addresses> <DNS resolvers>
+IPAddressAllow=<controller addresses>, or <proxy address> if one is configured
 ```
 
-Every service unit sets `IPAddressDeny=any` (§4). `IPAddressDeny=` and `IPAddressAllow=` are enforced by the kernel for the whole unit's cgroup. They limit where a compromised Network Agent can connect, independently of seccomp, and they leave the helper no address at all. systemd ignores them on a system that does not support them, so they SHALL NOT be the only restriction relied on. The package generates the allow list from `surma.conf` as a drop-in (issue #55). There is none yet, and none is needed until the Network Agent contacts the controller (issue #41).
+It needs neither `localhost` nor DNS resolvers, because the Network Agent resolves no names (§26). With a proxy, the list no longer confines a compromised Network Agent to the controller: it reaches whatever the proxy lets it reach (§56).
+
+Every service unit sets `IPAddressDeny=any` (§4). `IPAddressDeny=` and `IPAddressAllow=` are enforced by the kernel for the whole unit's cgroup. They limit where a compromised Network Agent can connect, independently of seccomp, and they leave the helper no address at all. systemd ignores them on a system that does not support them, so they SHALL NOT be the only restriction relied on. The package generates the allow list from `surma.conf` as a drop-in (issue #55). It SHALL provide one command that writes the list, makes systemd read it and starts or restarts `surma.target`. The command SHALL be used for the first start, once `surma.conf` is in place, and after every change of `addresses`, `proxy_address` or `proxy_port`: starting or restarting the services alone does not write the list, and without it the Network Agent cannot reach the controller (ADR 0007, D8 and O5). The list SHALL survive a reboot. There is none yet, and none is needed until the Network Agent contacts the controller (issue #41).
 
 `surma-helper.service` and `surma-agent.service` SHALL NOT use `PrivateUsers=`, `PrivateNetwork=` or any other option that creates a user or network namespace. In a namespace of its own, the helper's `CAP_NET_ADMIN` would apply to that namespace instead of the host, and the helper would configure a firewall that no traffic passes through; the Network Agent would not reach the controller. `surma-host-id.service` needs no network and uses `PrivateNetwork=yes`.
 
@@ -2884,6 +2892,15 @@ Kernel rules do not survive a reboot. So that fail-static also holds when a host
 
 If the saved ruleset is missing or rejected, the agent sends `STARTUP_COMPLETE`, and the host runs without Surma's rules until the controller is reachable. This is logged prominently and reported.
 
+### Changed addresses
+
+The marker records the helper's schema, but not the addresses, the ports and the proxy for which the self-preservation rules were built. After a change of them in `surma.conf` and a restart, a table with the old rules therefore still counts as current. Normally the reload (Startup, above) replaces it at once. If the reload is refused or there is no saved ruleset, the old rules stay. If the policy also drops the Network Agent's outbound traffic to the new address, the host cannot reach the controller, and no new ruleset can reach the host.
+
+* While the table is present, the helper holds no ruleset and the reload was refused or could not be sent, the Network Agent SHALL log an error at every failed connection to the controller or proxy, at most once a minute, which says that the rules in the kernel may be older than `surma.conf` and may block this connection. It cannot report this to the controller, which shows the host as disconnected.
+* Recovery, as root: either enter the former address again, if it still works, until the host has a new ruleset, or stop `surma.target`, delete the table (`nft delete table inet surma`) and start the target again. After a deletion the host has none of Surma's rules until the saved ruleset is restored, which may then be an older one (§19, generation rule case a), or until the controller has sent one.
+
+A remedy in the helper, a marker that records the addresses, is an open item (ADR 0007, O6).
+
 ### Changes by other tools
 
 Any process with `CAP_NET_ADMIN` can change or delete `table inet surma`. The most common cause is the distribution's `nftables.service`, whose configuration usually starts with `flush ruleset`. Restoring the table SHALL NOT depend on the controller:
@@ -3032,7 +3049,7 @@ create sockets after initialization
 acquire additional capabilities
 ```
 
-Verify that the Network Agent resolves the controller's name, over IPv4 and IPv6, under its final seccomp and Landlock policies.
+Verify that the Network Agent connects to the controller over IPv4 and IPv6, directly and through an HTTP proxy, under its final seccomp and Landlock policies, and that it sends no DNS query (§26).
 
 ### nftables tests
 
@@ -3082,6 +3099,12 @@ service restart with the table present and the reload refused or not
     ruleset_digest and enforcement_mode 0 (ENFORCE if the failsafe is
     active) until a commit succeeds
 helper schema upgrade → table rebuilt from the saved ruleset
+controller address or proxy changed, service restart → after the reload
+    the self-preservation rules name the new one; with the reload refused
+    and a DROP that covers the new address → old rules stay, the Network
+    Agent logs the error of §42 Changed addresses; target stopped, table
+    deleted, target started → the self-preservation rules name the new
+    address, the host connects
 marker written by a later helper schema (agent downgrade) → viewed as
     schema-outdated with the marker's generation and digest, no readiness
     at startup; the saved ruleset at that generation is committed (case b)
@@ -3271,8 +3294,8 @@ continuity: read and synced after the query and before the show; missing →
 continuity left from an earlier enrollment → deleted before the new
     credentials are saved
 credentials.new.pem → renamed when ContinuityQuery arrives, not before; old
-    credentials tried after PERMISSION_DENIED before the query, not after a
-    failed handshake, UNAVAILABLE or a refusal after the query
+    credentials tried after REFUSED before the query, not after a failed
+    handshake, RETRY_LATER or a refusal after the query
 renewal declined → stream kept, asks again after the time given, within limits
 credentials.pem with a key that does not match, or cut short → counts as
     missing; valid or expired → no attempt to enroll although a token is
@@ -3570,7 +3593,7 @@ Only `surma-helper` uses `surma-nlsock`. Only `surma-helper` contains the code t
 `surma-helper` SHALL NOT depend on:
 
 ```
-the controller protocol (gRPC, protobuf)
+the controller protocol (ADR 0007)
 TLS
 any crate only the Network Agent needs
 large configuration parser
@@ -3641,7 +3664,7 @@ This minimizes:
 * scheduler complexity;
 * seccomp requirements.
 
-The Network Agent can use an asynchronous runtime if its external networking workload warrants it.
+The Network Agent needs no asynchronous runtime either: it has one connection to the helper and one to the controller, in one loop over non-blocking sockets (ADR 0007, D7).
 
 There is no requirement for both processes to use the same execution model.
 
@@ -3772,7 +3795,7 @@ Every ruleset the attacker can install was signed by the controller for this hos
 
 The attacker can read the host's credentials and continuity value, and give them to someone else. If that other machine connects, one of the two is refused at its next connection (§9, Continuity value). An attacker who stays on the host and passes on every new value is not noticed, but could act from the host just as well.
 
-The attacker can keep the Network Agent's own watchdog quiet (§4), and can write to the journal through standard error. The attacker can also connect to Unix sockets outside `/run` and to abstract ones, if their owners let any user connect, and use whatever the Network Agent itself can do: outbound connections allowed by `IPAddressAllow=`, and files in `/var/lib/surma`.
+The attacker can keep the Network Agent's own watchdog quiet (§4), and can write to the journal through standard error. The attacker can also connect to Unix sockets outside `/run` and to abstract ones, if their owners let any user connect, and use whatever the Network Agent itself can do: outbound connections allowed by `IPAddressAllow=`, and files in `/var/lib/surma`. If an HTTP proxy is configured, these connections include everything the proxy allows. `IPAddressAllow=` knows no ports, so they also include other services on the proxy's machine, or on the controller's without a proxy, unless the host's policy forbids it. The proxy's administrator should therefore allow Surma's hosts only the controller's names and ports, and no other port of the proxy's machine (ADR 0007, D8).
 
 ### A copy of the machine
 

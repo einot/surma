@@ -18,7 +18,10 @@ yet, and Landlock and the services' seccomp filters are missing
 ([`docs/linux-agent-security-spec.md`](docs/linux-agent-security-spec.md),
 Section 57). What exists today is:
 
-- the agent-to-controller gRPC contract and the Go code generated from it;
+- the former gRPC contract between agent and controller and the Go code
+  generated from it. An own small protocol replaces it
+  ([ADR 0007](docs/adr/0007-agent-protocol.md)), of which only the design exists,
+  and these files will be removed;
 - the canonical ruleset format, with decoding and signature verification
   implemented twice, in Go and in Rust, and a shared set of test vectors
   that both implementations must agree on;
@@ -51,7 +54,7 @@ listed here exist.
 ```
    Controller (Go)                         Managed Linux host
   +--------------------+                  +--------------------------------+
-  | policy compiler    |   gRPC / mTLS    | Network Agent (no capabilities)|
+  | policy compiler    |  mTLS (TLS 1.3)  | Network Agent (no capabilities)|
   | CA, enrollment     | <--------------- |   holds the controller stream  |
   | ruleset signing    |  agent connects  |            |  typed IPC      |
   +--------------------+   outbound only  |            v  (Unix socket)    |
@@ -75,12 +78,13 @@ listed here exist.
   A third, tiny program (`surma-host-id`) runs as root once, without network
   access, to create the host's ID
   ([ADR 0005](docs/adr/0005-two-services.md)).
-- **Connection**: the agent opens an outbound gRPC stream over mTLS; the
-  controller pushes rulesets over it. Enrollment uses a separate port and a
+- **Connection**: the agent opens an outbound connection over mTLS, through an
+  HTTP proxy if one is configured; the controller pushes rulesets over it, in a
+  small protocol of Surma's own with fixed message formats
+  ([ADR 0007](docs/adr/0007-agent-protocol.md)). Enrollment uses a separate port and a
   bootstrap token for one key, which names its host unless the host is new and
   the controller can check its address; the agent generates its key pair locally.
-- **Rulesets**: canonical fixed-format records, not nftables text and not
-  protobuf messages. The controller signs exactly the bytes the helper
+- **Rulesets**: canonical fixed-format records, not nftables text. The controller signs exactly the bytes the helper
   verifies, and rulesets carry required feature bits so that an agent
   rejects anything it cannot apply exactly.
 
@@ -131,8 +135,8 @@ goal without it is design only.
 
 | Path | Contents |
 |---|---|
-| `proto/surma/agent/v1/` | Agent gRPC contract (enrollment and agent stream) |
-| `gen/go/` | Go code generated from `proto/` (committed) |
+| `proto/surma/agent/v1/` | Former agent gRPC contract, to be removed (ADR 0007, step 2) |
+| `gen/go/` | Go code generated from `proto/` (committed), to be removed with it |
 | `internal/ruleset/` | Go ruleset format: encoding, signing, decoding and signature verification |
 | `agent/` | Rust workspace of the host agent |
 | `agent/crates/surma-ruleset/` | Ruleset format: decoding, validation and signature verification |
@@ -147,7 +151,7 @@ goal without it is design only.
 | `agent/packaging/` | Files for a future package: the systemd units, the users and groups (sysusers.d), `/run/surma` (tmpfiles.d) and the kernel modules to load at boot (modules-load.d) |
 | `testdata/ruleset/vectors.txt` | Test vectors both implementations must pass |
 | `testdata/nftables/` | Expected `nft` listing of a reference ruleset |
-| `tools/` | Pinned build tools (buf, protoc plugins), a separate Go module |
+| `tools/` | Pinned build tools (govulncheck; buf and the protoc plugins until `proto/` is removed), a separate Go module |
 | `docs/` | Agent security specification, development guide, architecture decision records (`docs/adr/`) and the controller recovery design |
 | `.github/` | CI workflow and Dependabot configuration |
 

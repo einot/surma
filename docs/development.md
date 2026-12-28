@@ -66,6 +66,12 @@ on in another.
 | Rust nightly, for fuzzing only | `agent/fuzz/rust-toolchain.toml` (`nightly-2026-12-01`) | rustup, SHA-256 against the release manifest; the manifest's SHA-256 and signing key are recorded (Fuzzing the Rust agent, The nightly toolchain); CI checks the manifest's SHA-256 |
 | Fuzzing dependencies | `agent/fuzz/Cargo.toml` (`=x.y.z`), `agent/fuzz/Cargo.lock` | Cargo, SHA-256 per crate; CI checks that every entry shared with `agent/Cargo.lock` is identical |
 
+gRPC and Protocol Buffers were dropped on 2026-12-28 for a protocol of Surma's own
+(ADR 0007). `buf`, both protoc plugins, the gRPC and protobuf modules in `go.mod`,
+`proto/` and `gen/` are still here and are still checked. They go in one step of
+their own (ADR 0007, Implementation steps, step 2), together with the commands and
+CI steps for them below.
+
 The build tools live in a separate module (`tools/`), so that their
 dependencies never enter Surma's own binaries. For the same reason the fuzz
 targets live in a separate workspace (`agent/fuzz/`, ADR 0003): neither the
@@ -161,8 +167,8 @@ go test ./...
 cd agent && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Lint the protobuf contract and regenerate the Go code in `gen/go` (the
-generated code is committed):
+Lint the former protobuf contract and regenerate the Go code in `gen/go` (the
+generated code is committed). CI checks both until ADR 0007's step 2 removes them:
 
 ```bash
 go tool -modfile=tools/go.mod buf lint
@@ -2259,8 +2265,8 @@ job runs (Nightly fuzzing, below):
   check that no package outside the Go standard library brings C code to the
   race tests, or a prebuilt object file (Pinned toolchains and dependencies,
   above), tests with the race detector (including the ruleset test vectors),
-  60 seconds of fuzzing, `buf lint`, a check that the generated code is up to date, and
-  `govulncheck`.
+  60 seconds of fuzzing, `buf lint`, a check that the generated code is up to date
+  (both until ADR 0007, step 2), and `govulncheck`.
 - **Rust:** formatting, clippy with warnings as errors, tests (including the
   shared vectors), and `cargo-deny` (RustSec advisories, licenses, duplicate
   versions, crates.io only, and a ban on `cc`, `gcc`, `cmake`, `bindgen`,

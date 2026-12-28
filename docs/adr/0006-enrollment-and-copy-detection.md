@@ -3,6 +3,12 @@
 - Status: Proposed, with the user's decisions made ("User decisions"). No
   question is open. Q1 to Q5 were answered on 2026-12-23 and are now U4 to U8.
 - Date: 2026-12-23. Revised the same day after a model check (D10) and reviews.
+- Amended 2026-12-28 for ADR 0007, which replaces gRPC by a protocol of Surma's
+  own: the two answers are messages (D3, D4), failed handshakes are seen directly
+  (D3), unfinished checks are counted in memory (D11), the interface, the limits for
+  connections and passed checks, what a copy behind the same proxy or at many
+  addresses achieves (Threats), the tests, O4. No decision of
+  the user's in this ADR changed, and the check of D9 and D10 is the same.
 - Builds on: ADR 0005 (two services). Answers its Q4 and O3.
 - Supersedes: ADR 0005 D8 where it says that a token works exactly once, the
   names of the certificate and key files in its D2, and the time at which its
@@ -128,7 +134,9 @@ The controller repeats its answer only if all of these hold:
    present one.
 4. The CSR's signature is valid, and its public key is the certificate's. The
    key is compared, not the CSR: a second CSR for one key has other bytes,
-   because an ECDSA signature usually differs each time.
+   because an ECDSA signature usually differs each time. (If Ed25519 is chosen
+   instead, ADR 0007, D11, the signature is always the same. The key is compared
+   all the same, because the rule is about the key.)
 5. The checks of hostname, tenant, team, host ID and source address pass
    again (ARCHITECTURE.md §10.2, step 4).
 6. The certificate is neither revoked nor expired.
@@ -140,7 +148,8 @@ enforcement mode and the generation stay as they are.
 
 ### D2. The transaction
 
-1. Check the form of the token and the CSR (size, ECDSA P-256, signature).
+1. Check the form of the token and the CSR (size, ECDSA P-256 or, if ADR 0007, D11
+   is decided so, Ed25519 instead; signature).
 2. Look up the token by its hash, without a lock, and from it the host. For a
    token that names no host, the hostname in the request leads to the host.
 3. Begin a transaction at the isolation level READ COMMITTED. Lock the host's
@@ -198,7 +207,7 @@ handler checks what only the database knows.**
 | Where | What | If it fails |
 |---|---|---|
 | TLS handshake (`RequireAndVerifyClientCert`) | the client has the key; the certificate is signed by our CA, for client authentication, and is within its validity | the handshake fails. An expired certificate raises an alert (below) |
-| `Connect` handler, before it reads any message | the serial number is known; the certificate is not revoked, and has not expired meanwhile; its host ID is the host's present one; the host is not decommissioned | refused (D4), and normally a case (D12) |
+| Stream handler, before it reads any message | the serial number is known; the certificate is not revoked, and has not expired meanwhile; its host ID is the host's present one; the host is not decommissioned | refused (D4), and normally a case (D12) |
 
 Then, still before it sends anything, the handler records the first use in
 `agent_certificates.first_used_at` with a synchronous commit.
@@ -210,19 +219,20 @@ older text did:
   callback this is not yet so: in Go 1.27.5 the server calls
   `VerifyConnection` before it checks the client's signature [G1]. A certificate
   alone, which is no secret, could then open cases or close the retry.
-- The agent gets these refusals as a gRPC status from a controller it has
+- The agent gets these refusals as a message from a controller it has
   authenticated. It never has to interpret a TLS alert, which can be forged
   early in a handshake. **To the agent, a failed handshake is a network fault.**
 - A database outage gives "try again later" and cannot look like a refusal.
 
-The price: someone with a revoked certificate gets as far as the HTTP/2 layer.
-The enrollment port offers that to anyone without a certificate.
+The price: someone with a revoked certificate completes the handshake. The
+controller then answers `REFUSED` without having read a message from that client
+(ADR 0007, D5), so nothing of ours is exposed to it but the lookup.
 
 **Expired certificates.** A machine that comes back after its certificate has
 expired never reaches the handler, and it can be the original, whose copy has
 renewed. So that it leaves a trace, the controller looks at the error of the
-failed handshake. It contains the certificate [G2], and gRPC-Go returns it
-unchanged from its transport credentials, which a thin layer can wrap [P1]. If
+failed handshake. It contains the certificate [G2], and our own code does the
+handshake and sees the error directly (ADR 0007). If
 the reason is "expired", the controller first checks the certificate's signature
 with the key of its issuing CA. Go has not done so: it checks the dates before it
 looks for a CA [G3], and a certificate somebody made himself gives the same error.
@@ -275,15 +285,14 @@ The port requires TLS 1.3 and issues no session tickets.
 
 There are two kinds, on both ports:
 
-| Kind | gRPC status | The agent |
+| Kind | Message (ADR 0007, D4) | The agent |
 |---|---|---|
-| Try again later: lock timeout, database not available, maintenance mode (D17), overload, an overtaken attempt (D10), any internal error | `UNAVAILABLE` | uses its normal backoff. It treats every status other than `PERMISSION_DENIED` like this |
-| Refused: everything else | `PERMISSION_DENIED`, with the message `refused <reference>` | tries again about every 60 s |
+| Try again later: lock timeout, database not available, maintenance mode (D17), overload, an overtaken attempt (D10), any internal error | `RETRY_LATER` | uses its normal backoff. It treats every end of a connection without `REFUSED` like this |
+| Refused: everything else | `REFUSED`, with a reference | tries again about every 60 s |
 
-`<reference>` is 16 lower-case hexadecimal digits, drawn at random and stored
-with the audit entry. The refusal does not say why; the audit entry does. The
-agent logs the reference only if the message has exactly this form, and logs
-no other text from the controller.
+The reference is 8 bytes, drawn at random, stored with the audit entry and shown
+as 16 lower-case hexadecimal digits. The refusal does not say why; the audit entry
+does. The agent logs the reference. The controller sends no text that it could log.
 
 A renewal that is declined is not a refusal: the stream stays open (D16).
 
@@ -535,7 +544,8 @@ nor pending. **From the fifth within an hour on, it judges them all the same:**
 refused, and recorded in the case. An administrator's acceptance (D13) cannot be
 held off in this way, because it takes effect at once. The reverse does not
 work at all: a refused show does not raise the counter, so an old copy cannot
-make the host's attempts overtaken. Frequent *accepted* streams are not counted.
+make the host's attempts overtaken. Frequent *accepted* streams are not counted here
+(more than ten a minute from one address raise an alert, Load and limits).
 A host with a bad line has them too, so an alert would mean little, and they hide
 a second machine only by overtaking it, which is counted.
 
@@ -597,7 +607,15 @@ code.
   once, and why it stays until an operator closes it even if the host recovers:
   someone with a copy could report `stored` false on purpose, take a ruleset
   and leave. The alert text SHALL name both explanations.
-- Three streams in a row without a show or without a result raise an alert too.
+- Three streams in a row without a show or without a result raise an alert too. A
+  malformed show or result closes the connection (ADR 0007, D2) and counts as none,
+  and so does a check that had to give way to a newer one. **Each instance counts this
+  in memory,** and a finished check on it sets the count back. So with *n* instances the
+  alert can come as late as after 2*n* + 1 in a row, and a restart of an instance loses
+  its count. While someone keeps on, the alert still comes. Only the alert is
+  written, at most once in 10 minutes per host and not in the host's row. Otherwise
+  someone with a copied certificate could cause so many writes to that row that the
+  original's check runs into its lock timeout.
 - If a sync before the show fails, the host is in the state that rule 2 wants to
   avoid. It can be refused wrongly only if the disk then also goes back to the
   older file. Not connecting would be the certain loss, so it connects.
@@ -829,7 +847,7 @@ Renewal:
    check (D9).
 
 If `credentials.new.pem` exists at a start, the agent tries it first. Only a
-refusal (`PERMISSION_DENIED`) that comes *before* `ContinuityQuery` makes it try
+refusal (`REFUSED`) that comes *before* `ContinuityQuery` makes it try
 `credentials.pem` next, and then each in turn. It deletes `credentials.new.pem`
 only when the controller has answered with `ContinuityQuery` on the old
 credentials: the controller then does not know the new ones, for example after
@@ -1141,7 +1159,7 @@ In ARCHITECTURE.md §20.1. In short:
 
 - `hosts`: `enrolled_at`, `decommissioned_at`, `audit_since`; `stream_id`,
   `stream_instance`, `stream_opened_at`, `stream_seen_at`; the continuity hashes, counters and times;
-  the counts of overtaken shows and unfinished streams; the applied digest; the
+  the count of overtaken shows; the applied digest; the
   value `unknown` for `policy_status`, also in Netbox.
 - `bootstrap_tokens`: `token_hash` unique; `certificate_id`; `expires_at` at
   most 7 days after `created_at`.
@@ -1159,34 +1177,39 @@ In ARCHITECTURE.md §20.1. In short:
 
 ## Interface
 
-In `proto/surma/agent/v1/agent.proto`, all with new numbers:
+ADR 0007, D4 lists all messages with their sizes, and `docs/agent-protocol.md` will
+have the bytes. The fields this ADR needs (`proto/` still has them too, until ADR
+0007's step 2 removes it):
 
 | Message | Direction | Fields |
 |---|---|---|
-| `ContinuityQuery` | controller → agent, `ConnectResponse` 5 | none |
-| `ContinuityShow` | agent → controller, `ConnectRequest` 5 | `state`, `counter`, `value` |
-| `ContinuityIssue` | controller → agent, `ConnectResponse` 6 | `counter`, `value` |
-| `ContinuityResult` | agent → controller, `ConnectRequest` 6 | `counter`, `stored` |
-| `CertRenewalResponse` | | new field 3, `retry_after_seconds`: set if the renewal is declined |
-| `AgentStatus` | | new field 19, `active_ruleset_digest`: 32 bytes, or empty |
+| `ContinuityQuery` | controller → agent | none |
+| `ContinuityShow` | agent → controller | `state`, `counter`, `value` |
+| `ContinuityIssue` | controller → agent | `counter`, `value` |
+| `ContinuityResult` | agent → controller | `counter`, `stored` |
+| `CertRenewalResponse` | controller → agent | also `retry_after_seconds`: set if the renewal is declined |
+| `AgentStatus` | agent → controller | also `active_ruleset_digest`: 32 bytes, or none |
 
-- `value` has exactly 32 bytes, or none if `state` is not `HELD`. `counter` is
-  from 1 to 2^62, and 0 if `state` is not `HELD`. The controller treats a show
-  that breaks this, or has an unknown state, as `UNUSABLE`. An agent closes the
+- `value` has exactly 32 bytes; they are zero if `state` is not `HELD`. `counter` is
+  from 1 to 2^62, and 0 if `state` is not `HELD`. A show that breaks this, or has an
+  unknown state, is a malformed message: the controller closes the connection (ADR
+  0007, D2; before, it was treated as `UNUSABLE`). An agent closes the
   stream on a malformed issue. It checks the counter's range and nothing else,
   because after a restore the controller may issue lower ones than before.
-- `stored` is false if it is not set, so a forgotten field does not confirm
-  anything. A host without a digest is not shown as compliant.
+- `stored` is 0 or 1, and anything else is malformed, so nothing is confirmed by
+  mistake. A host without a digest is not shown as compliant.
 - `retry_after_seconds` counts only if there is no certificate. The agent
   waits at least 60 s and at most a day, whatever it says.
 - *Older software.* An agent without these messages never answers the query and
   is not served. A controller without them never asks, and the agent closes the
   stream. Both fail closed. Nothing has been released, so nobody is affected.
-- `EnrollRequest` and `EnrollResponse` keep their fields. The ruleset format and
-  the helper's IPC do not change.
+- `EnrollRequest` and `EnrollResponse` keep their fields; ADR 0007 proposes to add the
+  certificate's expiry to the answer and to `CertRenewalResponse`. The ruleset format
+  and the helper's IPC do not change.
 
-No dependency is needed for this design. Its code will need a TLS, a gRPC and an
-X.509 library for the agent and a PostgreSQL driver for the controller. These
+No dependency is needed for this design. Its code will need a TLS library for the
+agent and a PostgreSQL driver for the controller. ADR 0007, D11 says how the agent
+builds its CSR and checks the certificate (D6) without a further X.509 library. The two
 are undecided, as they were before, and are the user's decision when the code is
 planned.
 
@@ -1199,27 +1222,36 @@ more. If all of 2,000 hosts reconnect after a controller restart, that is about
 minute. I expect PostgreSQL to handle this without difficulty; it has not been
 measured.
 
-- **Connections:** one that carries no open stream 10 s after it was accepted is
-  closed. Without this rule, someone with a certificate could finish the TLS
-  handshake and then hold connections for ever, under no limit. A connection
-  carries one stream only. When that has ended, by a refusal or otherwise, the
-  controller closes the connection once the answer is sent, at the latest after
-  another 10 s. gRPC-Go's `MaxConnectionIdle` counts from the beginning of a
-  connection and from the end of its last stream [P2]; the code must also cover a
-  client that never begins with HTTP/2.
+- **Connections:** a connection is a stream (ADR 0007). Its handshake must be
+  complete 10 s after it was accepted, and the show must follow the query within
+  10 s (D9). Without such rules, someone with a certificate could finish the TLS
+  handshake and then hold connections for ever, under no limit. After a refusal
+  the controller closes the connection once the answer is sent, at the latest after
+  another 10 s. ADR 0007, D6 has the limits on their number.
 - **An instance runs at most 64 transactions of D9 at a time, and at most one per
   host.** No place is taken while it waits for an agent, so a machine that opens
   streams and says nothing blocks nobody.
-- **Unfinished checks:** at most four per certificate and source address. A
-  fifth ends the oldest with "try again later", so the newest attempt is never
-  the one that suffers. Someone behind the same address could push out the
-  host's attempts by opening streams without pause; three unfinished in a row
-  raise an alert (D11).
+- **Unfinished checks:** at most four per certificate and source address (IPv6: the
+  /64, here and below). A fifth ends the oldest with "try again later", so the newest
+  attempt is never the one that suffers. This rule never ends one from another
+  address. Only a copy that takes all places of an instance can do that. It needs about
+  1,000 addresses and as many new checks in the time the original needs for one (ADR
+  0007, D6).
+  Someone with the certificate behind the same address, which is the usual case if
+  both use one proxy, could push out the host's attempts by opening streams without
+  pause; three unfinished in a row on one instance raise an alert (D11).
+- **Passed checks:** at most ten a minute per host *and source address* (ADR 0007, D6),
+  because a hijacked agent that connects again and again costs two commits and an audit
+  entry each time. Above that a right value is answered "try again later", nothing is
+  written, and one alert is raised. With its backoff an honest host hardly ever uses up
+  its ten, and then connects a minute or two later. A copy with the current value uses
+  up its own ten, and the original's only behind the same address (Threats).
 - **Refused shows:** above ten per minute for a certificate, an instance judges
   the next ones by a plain read, without lock or write. The answer is the same.
-  **A right value always passes,** however often others have failed with the same
-  certificate or from the same address. A copy, or a neighbour behind the same
-  load balancer, can therefore not use up the host's attempts.
+  **A right value that is shown passes,** however often others have failed with the
+  same certificate or from the same address (the limit on passed checks aside).
+  Failed shows can therefore not use up the host's attempts. What a copy with an old
+  value behind the same address can do is to push them out before the show (above).
 
 ## Threats
 
@@ -1227,13 +1259,14 @@ measured.
 
 | The copy | What it achieves |
 |---|---|
-| has an old value | nothing. It is refused and opens a case. It cannot disconnect the host or block its renewal |
+| has an old value | it is refused and opens a case. It cannot disconnect the host or block its renewal. **Behind the same address as the original,** for example the same proxy, it can keep an original that is not connected from connecting, by opening streams without pause. From other addresses that takes about 1,000 of them and a very fast flood (Load and limits). The alert after three unfinished checks in a row on one instance shows it, later with several instances or after a restart (D11); a new certificate for the original ends it |
 | has the current value and connects | **it takes the host's place.** The original is disconnected, comes back within seconds if it can reach the controller, is refused, and opens a case. Until an administrator acts, the copy receives the host's rulesets, can report false status and can renew. The original gets no updates |
 | the same, and opens stream after stream | delays the case until the original's fifth attempt within an hour (D10) |
 | the same, and renews; the original comes back after its certificate has expired | the original cannot connect. There is no case, and the host can look compliant; only the alert of D3 and the original's own log say so |
 | keeps a value, and the administrator accepts that value for the original | can show it first and has the place again. The original opens a new case. Accept only if the copy is off (D13) |
 | says it has no value, just after the administrator accepted `missing` for the original | the same: whoever comes first has the place |
-| has the current value and does not confirm the new one | receives nothing. The original is disconnected once. Normally it connects again with the value it has and confirms a new one, and the copy's value is then old. If the original had just saved a new value and not yet confirmed it, that value is replaced: the original is refused, with a case |
+| has the current value and does not confirm the new one | receives nothing. The original is disconnected. Normally it connects again with the value it has and confirms a new one, and the copy's value is then old. If the original had just saved a new value and not yet confirmed it, that value is replaced: the original is refused, with a case |
+| the same, again and again | from another address the copy passes ten checks a minute, and each disconnects the original until that has confirmed once. The original's own ten are not touched. **Behind the same address** the copy uses them up, and **from about 30 addresses** it can overtake nearly every attempt of the original (D10). The 30 are an estimate: an attempt can be overtaken for about 0.2 s, between the query and the check, so it takes about five passed checks a second, and each address has ten a minute. With a slow line of the original, or several controller instances, which count separately, fewer are enough. In both cases the original stays without a connection for as long as this goes on, mostly without a case. Three streams in a row without a result on one instance raise the alert, later with several instances or after a restart (D11), and behind one address the limit does too. This gains the copy less than taking the host's place (above). Remedy: a new certificate for the original |
 | has the current value and says it cannot save | the same, but it receives the present ruleset first, and an alert is raised at once |
 | says its file is lost | is refused, with a case |
 | makes up values | fills the entries of the case. The original can still be accepted (D13) |
@@ -1269,7 +1302,7 @@ connected. The controller does not know which one is the original.
 | Rule | Before | Now | Cost |
 |---|---|---|---|
 | **Looser:** token | works exactly once | the same key may fetch the same certificate again until its first use | a copy made in that time can fetch it as well. Noticed later, not prevented |
-| **Looser:** refusal of a revoked or unknown certificate | in the TLS handshake | after it, before any message is read | its holder reaches the HTTP/2 layer |
+| **Looser:** refusal of a revoked or unknown certificate | in the TLS handshake | after it, before any message is read | its holder completes the handshake, and is refused before a message of its is read |
 | Expired certificate | refused in the TLS handshake, unnoticed | the same, with an alert | the alert is unproven, and there is no case |
 | **Looser:** database down | handshake refused | handshake passes, then "try again later". Nothing is served | the same |
 | **Looser:** contact for the failsafe timer | not defined | a refusal counts, and so does a handshake that fails after the controller has been authenticated | a refused host never enters its failsafe, for as long as it can reach the controller. Someone on the network path who lets handshakes through and blocks the rest can also keep a host out of it |
@@ -1356,8 +1389,8 @@ Each is my judgement, unless the entry says that it was proposed to me.
 - **A1.** Numbers. Proposed to me: token lifetime 24 h and 7 days, 256 bits, the
   operator's view after 10 minutes, retries about every 60 s. Mine: lock timeout
   2 s; waits of 30, 10 and 30 s; 64 transactions at a time; four unfinished
-  checks; ten refused shows per minute; the fifth overtaken show within an hour;
-  eight entries and addresses per case and eight keys per alert; 2 minutes after
+  checks; ten refused shows per minute; ten passed checks per host, address and minute;
+  the fifth overtaken show within an hour; eight entries and addresses per case and eight keys per alert; 2 minutes after
   a first use without an alert, and after a revocation without a case; 15 minutes
   for accepting `missing`; 10 minutes between tries to save, between certificates,
   and between announcements; 10 s for the check of streams, and for a connection
@@ -1365,7 +1398,7 @@ Each is my judgement, unless the entry says that it was proposed to me.
   before a settled certificate raises an alert; 15 minutes after a restore;
   validity 5 minutes back; three unfinished streams before an alert.
 - **A2.** The names: continuity value, the messages, the files, the kinds of
-  entry, and the form `refused <reference>`.
+  entry, and the form of the reference.
 - **A3.** A copy made while a host has the current value wins the place if it
   connects first. I see no protection against it without hardware.
 - **A4.** The value is not tied to the certificate (D8).
@@ -1411,7 +1444,7 @@ the same key → repeated; another key → refused, one alert for many keys; two
 simultaneous first requests with one key and with two; commit outcome unknown,
 both ways; repeat racing with the first use; the right key within and after 2
 minutes of the first use → no alert, alert; lock timeout, deadlock and internal
-error → `UNAVAILABLE`; enrollment and decommissioning of one host at once, with
+error → `RETRY_LATER`; enrollment and decommissioning of one host at once, with
 several tokens → no deadlock; decommissioned host → no token, no enrollment, also
 with a token that names no host; reactivated → enrolls with a new token; other
 tokens of the host revoked; compile job in the same transaction; first enrollment,
@@ -1448,12 +1481,12 @@ a hundred of these a second and one real expired one → the alert for the real 
 expired, of a decommissioned host → no alert; more than ten real ones a second → no
 more lookups, one alert about the limit; every one of these, whatever the check says
 → connection closed, no handler runs; revoked, unknown, with an old host ID →
-handshake passes, refused before any message is read, case of the right host; TLS finished and then nothing,
-also without HTTP/2 → closed after 10 s; a second stream on a connection, at the
-same time or after a refusal → not served; a refused agent still gets the status;
+handshake passes, refused before any message is read, case of the right host; TLS
+finished and then nothing → closed 10 s after the query; a message after a refusal →
+not read; a refused agent still gets the answer, also if it has sent something;
 a certificate revoked between handshake and stream → refused; a late stream or show
 with the old certificate within 2 minutes of the renewal → refused, no case; later
-→ case; session resumption refused; database down → `UNAVAILABLE`; unknown host ID
+→ case; session resumption refused; database down → `RETRY_LATER`; unknown host ID
 → list and one alert.
 
 *Controller, continuity:*
@@ -1477,7 +1510,15 @@ with the old certificate within 2 minutes of the renewal → refused, no case; l
   renewal works, one case; the host's right value passes at once in between, also
   from the same address;
 - 100 streams of one certificate that never show anything → other hosts are
-  served; alert after three;
+  served; alert after three; the same with malformed shows, and with malformed results;
+- eleven passed checks of one host from one address within a minute → the eleventh "try
+  again later", nothing written, one alert; a minute later it passes;
+- a copy with the current value passes ten at once and never confirms → in the same
+  minute the original at another address passes and confirms, and the copy is refused;
+  the same behind one address, and from 30 addresses spread over the minute → the alert
+  (D11);
+- 10,000 checks dropped after the query → no write to the host's row, one alert, and the
+  original at another address passes meanwhile;
 - nothing but the query and the issue is sent before the confirmation; a status
   sent right after the result is handled after the commit;
 - `stored` false: served, renewal declined with the stream left open, alert stays
@@ -1534,7 +1575,7 @@ do not match; expired credentials → still connects, does not enroll, logs an e
 a crash between saving the credentials and deleting `enroll-key.pem`, then "new
 certificate" → the new certificate has another public key; renewed
 credentials refused before the query → old ones tried; refused after it,
-`UNAVAILABLE`, or a TLS failure → not; `credentials.new.pem` renamed at the query
+`RETRY_LATER`, or a TLS failure → not; `credentials.new.pem` renamed at the query
 and not before; renewal declined → waits, stream stays open; refused: no change of
 rules, failsafe neither entered nor left, a retry about every 60 s; failsafe left
 at `ContinuityIssue` and not before; the failsafe timer starts again after a
@@ -1556,7 +1597,8 @@ restore before and after a renewal, on at least one hypervisor.
   protected against changes (D17).
 - **O3.** The replication of a highly available database (ARCHITECTURE.md, Open
   Question 15).
-- **O4.** The libraries for TLS, gRPC, X.509 and PostgreSQL.
+- **O4.** The libraries for TLS and PostgreSQL. The agent's certificate request and
+  its check of the certificate need no further one (ADR 0007, D11).
 - **O5.** The form of the administrator's commands. ARCHITECTURE.md §21.2 lists
   the endpoints.
 
@@ -1567,9 +1609,8 @@ restore before and after a renewal, on at least one hypervisor.
 2. The session tried that the error of a failed handshake carries an expired
    certificate (D3), with `crypto/tls` alone. Not tried: a forged expired
    certificate that names our CA (the test client did not send the self-signed
-   ones), the check of its signature, the layer around gRPC-Go's transport
-   credentials, and closing connections as "Load and limits" says. For these I read
-   the sources only.
+   ones), the check of its signature, and closing connections as "Load and limits"
+   says. For these I read the sources only.
 3. The times and loads ("within seconds", "milliseconds", 4,000 commits).
 4. What each hypervisor copies along with a virtual TPM.
 5. That a snapshot with memory, resumed twice, behaves as D14 says. I expect both
@@ -1594,17 +1635,8 @@ and not whole documents.
   https://raw.githubusercontent.com/golang/go/go1.27.5/src/crypto/x509/verify.go:
   `Verify` calls `isValid` for the certificate, which returns `Expired`, before
   `buildChains`.
-- [P1] gRPC-Go v1.86.0, `credentials/tls.go`,
-  https://raw.githubusercontent.com/grpc/grpc-go/v1.86.0/credentials/tls.go:
-  `ServerHandshake` returns the error of a failed handshake unchanged.
-- [P2] gRPC-Go v1.86.0, `keepalive/keepalive.go`,
-  https://raw.githubusercontent.com/grpc/grpc-go/v1.86.0/keepalive/keepalive.go:
-  `MaxConnectionIdle`.
 - [T3] RFC 8446, section 2, https://www.rfc-editor.org/rfc/rfc8446.txt, Figure 1:
   the server's Finished message comes before the client's certificate.
-- gRPC-Go v1.86.0, `codes/codes.go`,
-  https://raw.githubusercontent.com/grpc/grpc-go/v1.86.0/codes/codes.go: the
-  meaning of `Unavailable` and `PermissionDenied`.
 - PostgreSQL, https://www.postgresql.org/docs/current/wal-async-commit.html and
   https://www.postgresql.org/docs/current/explicit-locking.html: a synchronous
   commit is on permanent storage before it is reported; `FOR UPDATE` waits and
