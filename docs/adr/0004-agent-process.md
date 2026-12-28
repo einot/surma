@@ -276,6 +276,9 @@ whole.
   - `[timers]`: `heartbeat_interval`, `status_poll_interval`,
     `failsafe_timeout`, `reconnect_max_backoff`;
   - `[logging]`: `level`.
+  - *Since then:* ADR 0005, D2 distributes the keys over three files, and ADR
+    0007, D8 adds `proxy_address`, `proxy_port` (`surma.conf`) and
+    `enrollment_endpoint` (`agent.conf`), which the code does not know yet.
 - **Keys the bootstrap interprets:** only `[controller]` `addresses`,
   `stream_port` and `enrollment_port`, all three required. A missing
   section is `MissingSection` and a missing key is `MissingKey`. The other

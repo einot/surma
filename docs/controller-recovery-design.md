@@ -23,6 +23,12 @@
   continuity check (Streams); hosts with an open continuity case (new
   section "A refused host"); a restored controller database (Recovery from
   the alert); Controller state, the tests, and a note at assumption 66.
+- Amended 2026-12-28 for ADR 0007, which replaces the proto files by a protocol
+  with fixed formats: where the outcome codes are defined, that no field can be
+  unset, that a send which the controller cut short does not count, and an alert
+  for hosts that wait long for a slow place. In the
+  decisions and assumptions copied below, "proto" stays as it was written; D3
+  now reads: no field was added to any message for attribution.
 
 ## Why this is a separate document
 
@@ -64,13 +70,15 @@ approval; it has not been made.
   the controller SHALL send its desired ruleset whenever the reported
   active generation is lower than its desired generation (§42 Startup,
   Resend), within the limits of this note.
-- `AgentError.code` in `proto/surma/agent/v1/agent.proto` is a string;
-  no proto change is made for outcome attribution.
+- The code of an error in `AgentStatus` is a string (ADR 0007, D4; until its step
+  2, also `AgentError.code` in `proto/`). No field was added for outcome
+  attribution. `docs/agent-protocol.md` will list the codes.
 - `AgentStatus.helper_state` says whether the Network Agent is connected to
   the helper (added 2026-12-23). What the status says about the helper is
-  current only while it is `HELPER_STATE_CONNECTED`. In every other state,
-  the unset one included, the values are the last known ones and
-  `host_protected` is false. The controller uses the field to show the host's
+  current only while it is `HELPER_STATE_CONNECTED`. In every other state
+  the values are the last known ones and `host_protected` is false. The field
+  cannot be unset: a status with an unknown state is malformed and closes the
+  connection (ADR 0007, D2). The controller uses the field to show the host's
   state and to send nothing while the helper is missing, never to attribute
   an outcome.
 - The Network Agent can report false status, including a false
@@ -113,6 +121,8 @@ settings.
 - Resend interval: 60 seconds (assumption 64).
 - Sends without an outcome before the alert: 3 (Sends without an outcome,
   added 2026-12-23).
+- Waiting for a slow place before the alert: 15 minutes (Sends without an
+  outcome, added 2026-12-28).
 
 ## Procedure (moved from spec §42 Startup)
 
@@ -140,7 +150,7 @@ ruleset.ipc_error         the helper answered any other non-OK status
                           during the SYNC_* sequence
 ```
 
-The codes are strings in `AgentError.code` (`proto/surma/agent/v1/agent.proto`), and no other code is an outcome. If the connection to the helper ends during the sequence, there is no outcome code: the Network Agent closes the stream (The helper is missing, below). The controller recognizes the outcome only positively, from an `AgentStatus` received on the same stream after the send. If `active_generation` equals the snapshot's generation, the snapshot was committed. If the status carries an outcome code that was not in the last `AgentStatus` received before the send (compared by code, time and message), the snapshot was refused with that code. Any other `AgentStatus` is not an outcome. That covers a status already in flight when the snapshot was sent, and the refusal of a reload or restore. The Network Agent may be connected to the controller while it reloads, but it reports `HELPER_STATE_CONNECTED` only afterwards, and the controller sends nothing before that. The refusal is therefore in a status the controller has received before the send. If the stream ends, or the outcome timeout passes, before an outcome arrives, the outcome is unattributed. When the timeout passes, the controller SHALL close the stream. The Network Agent then opens a new one, so that the snapshot can be sent again; on the old stream it could not be, because of the limit of one send per stream for each active generation. The controller does not take an unattributed outcome for a refusal: it does not recompile, and it resends the same snapshot after the next connection, within the resend limits above and at most as often as "Sends without an outcome" allows.
+The codes are strings in the errors of `AgentStatus`, and no other code is an outcome. If the connection to the helper ends during the sequence, there is no outcome code: the Network Agent closes the stream (The helper is missing, below). The controller recognizes the outcome only positively, from an `AgentStatus` received on the same stream after the send. If `active_generation` equals the snapshot's generation, the snapshot was committed. If the status carries an outcome code that was not in the last `AgentStatus` received before the send (compared by code, time and message), the snapshot was refused with that code. Any other `AgentStatus` is not an outcome. That covers a status already in flight when the snapshot was sent, and the refusal of a reload or restore. The Network Agent may be connected to the controller while it reloads, but it reports `HELPER_STATE_CONNECTED` only afterwards, and the controller sends nothing before that. The refusal is therefore in a status the controller has received before the send. If the stream ends, or the outcome timeout passes, before an outcome arrives, the outcome is unattributed. When the timeout passes, the controller SHALL close the stream. The Network Agent then opens a new one, so that the snapshot can be sent again; on the old stream it could not be, because of the limit of one send per stream for each active generation. The controller does not take an unattributed outcome for a refusal: it does not recompile, and it resends the same snapshot after the next connection, within the resend limits above and at most as often as "Sends without an outcome" allows.
 
 ### The helper is missing
 
@@ -156,7 +166,8 @@ Added 2026-12-23 (ADR 0005). The Network Agent and the helper are separate servi
 
 Added 2026-12-23. A ruleset that makes the helper fail never has an outcome. Without a limit, the controller would send it again and again, and each time the host would lose its helper for some seconds, unnoticed by any operator.
 
-* The controller counts, for each host, how many sends in a row of one snapshot have ended unattributed, for whatever reason: the stream ended, or the outcome timeout passed. It does not try to find out whether the helper was lost, because only the Network Agent could tell it, and that could be false. It does not count a send that ended because the controller itself stopped or restarted.
+* The controller counts, for each host, how many sends in a row of one snapshot have ended unattributed, for whatever reason: the stream ended, or the outcome timeout passed. It does not try to find out whether the helper was lost, because only the Network Agent could tell it, and that could be false. It does not count a send that ended because the controller itself stopped or restarted, nor, since 2026-12-28, one that the controller itself cut short because the places for slow sends were taken (ADR 0007, D6; the architect's rule). Such a host waits for a slow place and is not cut short there, so a host that never reads is still found after three turns.
+* While a host waits for a slow place, it keeps its old rules (added 2026-12-28, the architect's rule). The controller SHALL show which hosts wait and since when. When a host has waited 15 minutes, it raises an alert of its own kind, `rulesets_waiting`: one for all such hosts, with their number, announced again when hosts are added, at most every 10 minutes. The time runs from when the host began to wait until a send to it begins; a lost connection does not set it back. It is kept in memory, so it starts again if the controller restarts or the host connects to another instance.
 * The count starts again from zero when that snapshot has an outcome, or when an `AgentStatus` shows its generation as active, for example after a commit whose report was lost.
 * When the count reaches the limit, a controller setting whose default is 3, the controller stops sending that snapshot to that host and raises the "needs attention" alert, or adds to the open one, with this cause. A lost connection to the controller right after a send is rare, because a commit takes less than a second; three in a row are not chance.
 * A snapshot of a greater generation, compiled because the policy or the inventory changed, is sent as usual and has a count of its own. This is not the recompile below, which an unattributed outcome never causes.
@@ -261,7 +272,9 @@ outcome timeout: no outcome within the timeout → unattributed, no
 sends without an outcome (added 2026-12-23): three in a row of one snapshot,
     by a lost helper, a lost stream or the timeout → no fourth send, alert;
     its generation reported as active in between → the count starts again;
-    a controller restart → the count is kept and not increased; a greater
+    a controller restart, or a send the controller cut short → the count is
+    kept and not increased; hosts waiting 15 minutes for a slow place, with
+    reconnections in between → shown, one alert with their number; a greater
     generation → sent; alert closed → sent again
 resend limits: an agent that reconnects as fast as it can, or keeps
     reporting a lower generation → at most one resend per stream per
@@ -299,7 +312,7 @@ host enrolled in a new row while its kernel holds a higher generation than a
 refused machine accepted → protection unknown until its first AgentStatus
 desired generation reported with another digest, or a higher generation → not
     compliant, alert
-helper missing (added 2026-12-23): helper_state not CONNECTED, or unset →
+helper missing (added 2026-12-23): helper_state not CONNECTED →
     no ruleset sent, protection shown as unknown; helper lost after a send →
     the agent closes the stream and opens a new one; unattributed, no
     recompile; helper back with the desired generation → nothing sent; back
@@ -602,11 +615,11 @@ Backlog items from ADR 0001 "Open items for Milestone 1b" (2026-10-05).
 Items 1, 4 and 5 concern the helper as well and stay listed in the ADR;
 items 2, 3 and 6 moved here:
 
-- [ ] 1. The proto comments on `AgentStatus.active_generation`,
-      `Heartbeat.active_generation`, `Pong.active_generation` and
-      `AgentError.code` do not yet state the meaning of 0 or the outcome
-      codes. This needs a proto comment change and regeneration (§19
-      Status; Outcome attribution).
+- [ ] 1. The meaning of generation 0 in `AgentStatus`, `Heartbeat` and `Pong`,
+      and the outcome codes, are not stated in the description of the
+      messages. `docs/agent-protocol.md` SHALL state them (ADR 0007, step 1;
+      §19 Status; Outcome attribution). The proto comments are not changed
+      any more.
 - [ ] 2. ARCHITECTURE.md §16.5 (Rollback) does not yet say that a
       recompile is not a new rollback point (Recompile).
 - [ ] 3. The controller settings (recompile window, outcome timeout,

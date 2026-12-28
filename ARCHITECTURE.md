@@ -60,7 +60,8 @@
 
     Area                    Decision
     ─────────────────────────────────────────────────────────
-    Controller language     Go.
+    Controller language     Go (confirmed by the user
+                            2026-12-28, ADR 0008).
     Agent language          Rust (Linux). Windows agent is a
                             later phase; design TBD
                             (Section 26.2).
@@ -91,14 +92,18 @@
     Connection model        Agents initiate the connection;
                             the controller streams updates
                             and commands over it.
-    Protocol                gRPC + Protocol Buffers over mTLS.
+    Protocol                Own small protocol with fixed
+                            message formats over mTLS (TLS
+                            1.3), through an HTTP proxy if one
+                            is configured (ADR 0007, decided
+                            by the user 2026-12-28; replaces
+                            gRPC + Protocol Buffers).
                             Enrollment on a separate port.
     Host ruleset delivery   Canonical fixed-format records
                             with a generation number, signed
                             by the controller and verified by
                             the Firewall Helper. Never
-                            nftables text; rules are not
-                            encoded as protobuf messages.
+                            nftables text.
     Forward compatibility   Rulesets carry required feature
                             bits. Agents reject what they
                             cannot apply exactly.
@@ -283,6 +288,30 @@ spec overlap, the spec governs the agent implementation.
        which still checks the CA and the validity (Section 10.4).
        A host is shown as compliant only if the digest of its ruleset
        matches too (Section 9.3).
+
+### 0.5 Changes of 2026-12-28
+
+    The user decided to drop gRPC for an own small protocol that can
+    pass through HTTP proxies, under five security conditions, and to
+    keep Go for the controller (ADR 0007, U1 to U4; ADR 0008). The
+    details are proposed. Changed with it:
+
+    1. Transport, message types and versions (Sections 9.1 to 9.3).
+       Item 12 of Section 0.2 and item 2 of Section 0.3
+       describe the time before.
+    2. A dead connection is noticed after 45 seconds (Section 8.4).
+    3. An optional HTTP proxy, and what it does to the
+       self-preservation rules and to the check of source addresses
+       (Sections 8.3, 9.1, 10.2, 25.1).
+    4. The agent resolves no names: it connects to the configured
+       addresses, or to the proxy.
+
+    Open: the agent's TLS library, and with it Ed25519 instead of
+    ECDSA P-256 for the agent's key (ADR 0007, D11).
+
+    The repository still contains the .proto files of the former
+    contract, the Go code generated from them and the tools for it.
+    Nothing uses them to connect. ADR 0007, step 2, removes them.
 
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -954,7 +983,7 @@ authoritative and most precise enforcement point.
     │  └──────┬───────────────────────────────────┘            │
     └─────────┼────────────────────────────────────────────────┘
               │
-              │  gRPC / mTLS              NETCONF / SSH
+              │  own protocol / mTLS      NETCONF / SSH
               │  (agent-initiated)        (controller-initiated)
               │
     ┌─────────▼──────────────────┐    ┌───────────────────────┐
@@ -981,13 +1010,15 @@ authoritative and most precise enforcement point.
 ### 7.2 API Server
 
     Language:       Go
-    Contract:       .proto files shared with the Rust agents
+    Contract:       fixed message formats, with test messages
+                    shared with the Rust agents (Section 9)
     Auth:           OIDC / LDAP group mapping for UI/API users
     Agent auth:     mTLS client certificates (controller CA)
     RBAC:           Platform Admin, Tenant Admin, Team Member,
                     Auditor
     Transport:      HTTPS (REST for humans/UI)
-                    gRPC (for agents, agent-initiated)
+                    own protocol over mTLS (for agents,
+                    agent-initiated)
 
 ### 7.3 Policy Compiler
 
@@ -1094,7 +1125,8 @@ missing. The programs must not be shipped before the steps of spec
     Network Agent:
     - Enroll with the controller using a bootstrap token and a
       locally generated key (Section 10.2).
-    - Maintain a persistent outbound mTLS gRPC stream.
+    - Maintain a persistent outbound mTLS connection, the
+      stream (Section 9).
     - Receive signed rulesets, check them, and pass their
       records to the helper unchanged.
     - Save the last committed ruleset for restore at boot.
@@ -1169,6 +1201,16 @@ Properties:
     - The same addresses feed the IPAddressAllow= list of
       surma-agent.service (spec §39).
 
+If an HTTP proxy is configured (Section 25.1), the rules name the
+proxy's address and port instead of the controller's, and the
+IPAddressAllow= list, which knows no ports, the proxy's address. The
+agent then never connects to the controller directly. A hijacked
+Network Agent can reach through the proxy whatever the proxy allows,
+and other services on the proxy's machine unless the host's policy
+forbids it. The proxy should therefore allow Surma's hosts only the
+controller's names and ports, and its machine should offer them no
+other port (ADR 0007, D8).
+
 ### 8.4 Lifecycle
 
     1. ENROLLMENT (first start)
@@ -1184,7 +1226,8 @@ Properties:
        user).
        If it has credentials, even expired ones, it does not
        enroll, whatever the token file says.
-       Generates an ECDSA P-256 key pair in /var/lib/surma/,
+       Generates an ECDSA P-256 key pair (perhaps Ed25519
+       instead; open, ADR 0007, D11) in /var/lib/surma/,
        once it has read the host ID, and saves it before the
        first request. Every further attempt uses the same key.
        The private key never leaves the host.
@@ -1213,7 +1256,9 @@ Properties:
              the connection's source address must be one of
              the host's addresses (disable where NAT sits
              between hosts and the controller; tokens must
-             then name their host);
+             then name their host. For a host behind an HTTP
+             proxy there is a token of its own kind, Section
+             10.2);
            - records the host ID with the inventory record;
            - issues a certificate for the CSR (Section 10);
            - marks the token used, and revokes other unused
@@ -1281,8 +1326,9 @@ Properties:
        more); the user accepted both (ADR 0005, U10).
 
     3. CONNECT
-       Agent opens the mTLS gRPC stream (the agent is the TCP
-       client). The controller validates the certificate
+       Agent opens the mTLS stream (the agent is the TCP
+       client), through the proxy if one is configured, and
+       never directly instead. The controller validates the certificate
        against its CA and its validity in the handshake, and
        against its certificate table when the stream opens
        (Section 10.4).
@@ -1334,10 +1380,15 @@ Properties:
        Invalid input never makes the agent exit.
 
     5. HEARTBEAT
-       gRPC keepalives detect dead connections within seconds.
+       The agent sends a keepalive every 15 seconds, which the
+       controller answers. A side that has received nothing for
+       45 seconds closes the connection (ADR 0007, D6, has the
+       reasons for this figure).
        Every 60 seconds (configurable) the agent sends a
        Heartbeat with its active generation. The controller
-       marks the host unreachable after 3 missed heartbeats.
+       shows a host without a connection as disconnected at
+       once, and marks it unreachable after 3 missed
+       heartbeats.
 
     6. DRIFT AND SELF-HEALING
        The helper subscribes to nftables change events and
@@ -1371,11 +1422,16 @@ Properties:
        counters, handles and dynamic set elements.
 
     7. RECONNECTION
-       Exponential backoff with jitter, from 1 second up to 60
-       seconds. The backoff resets when the agent sees a link
-       or route change, so an agent that started before the
-       network was up (or before the clock was synchronized)
-       connects promptly once it is. During disconnection the
+       Before each attempt the agent waits a random time between
+       0 and a limit. The limit starts at 2 seconds and doubles
+       up to 60 seconds (ADR 0007, D6). It starts again at 2
+       seconds once a connection has lasted 60 seconds, and when
+       the agent sees a link or route change, so an agent that
+       started before the network was up connects promptly once
+       it is. One that started before the clock was synchronized
+       may refuse the controller's certificate until then, and
+       connects at the latest about a minute after. During
+       disconnection the
        last committed ruleset stays in effect. The agent closes a
        stream before it opens another. After a refusal it waits
        about 60 seconds (ADR 0006, D4).
@@ -1476,48 +1532,82 @@ Properties:
 
 ### 9.1 Transport
 
-    Protocol:   gRPC over HTTP/2 with TLS
+    Protocol:   own framed messages over TLS 1.3 (ADR 0007)
     Direction:  Agent initiates ALL connections outbound.
                 Controller NEVER connects to agents.
     Ports:      9443  agent stream, mTLS required
                 9444  enrollment, TLS without client
                       certificate
-    Contract:   proto/surma/agent/v1/*.proto, shared by the
-                Go controller and the Rust agents.
+    Contract:   docs/agent-protocol.md (to be written: ADR
+                0007, step 1), with test messages shared by
+                the Go controller and the Rust agents.
+    Versions:   agreed by ALPN: surma-stream/1 and
+                surma-enroll/1. Both sides close the
+                connection if no expected name was agreed.
+    Proxy:      optional HTTP proxy, reached with CONNECT,
+                without login (below).
+
+The user decided on this protocol instead of gRPC, with fixed
+message formats, under five conditions (ADR 0007, U1 to U3):
+certificates before anything else, fixed limits checked before
+memory is reserved, a test for each published gRPC or HTTP/2 fault
+that could apply, continuous fuzzing and shared test messages, and an
+audit before the release that answers whether it is at least as secure
+as gRPC. None of it is written yet.
+
+Every message has a header of 8 bytes: its type, three zero bytes and
+the length of its payload. The receiver checks the type and the length
+against fixed limits before it reserves memory. Anything unexpected
+closes the connection.
 
 Enrollment has its own listener because Go's TLS client
 authentication setting applies to a whole listener. On a shared
 port, the listener would have to accept connections without a
-client certificate, and every stream RPC would have to check for
-a verified certificate itself, which is an easy check to forget.
+client certificate, and the code for the stream would have to check
+for a verified certificate itself, which is an easy check to forget.
 A separate port can also be rate-limited and firewalled
 independently, for example opened only to provisioning networks.
 
 Stream settings:
 
-    - The controller's keepalive enforcement policy allows
-      pings at the agent's keepalive interval. Otherwise the
-      server closes the connection (GOAWAY, "too_many_pings").
+    - Keepalive every 15 seconds; a side that has received
+      nothing for 45 seconds closes the connection.
     - The stream port requires TLS 1.3 and issues no session
       tickets, so every connection presents its certificate. It
       refuses clients without a certificate that is signed by
       the controller's CA and within its validity (Go's
       RequireAndVerifyClientCert); what only the database knows
       is checked when the stream opens (Section 10.4).
-    - A connection to the stream port that carries no open stream
-      10 seconds after it was accepted is closed. A connection
-      carries one stream only, and is closed when that has ended
-      (ADR 0006, Load and limits).
-    - Both sides set explicit maximum message sizes derived
-      from the helper's limits, instead of the 4 MiB default.
+    - A TLS handshake that is not complete 10 seconds after the
+      connection was accepted ends it. One connection is one
+      stream: this document says "stream" for a connection to the
+      stream port.
+    - Every message type has a maximum size. The largest is a
+      ruleset, 863,350 bytes with its signature; all others are at
+      most 16 KiB. Time limits and the numbers of handshakes and
+      connections are in ADR 0007, D5 and D6.
     - Load balancers in front of the controller work at layer
-      4 only, so that no proxy idle timeout cuts the stream
-      (Open Question 15).
+      4 only, because TLS must end at the controller, which
+      checks the agent's certificate (Open Question 15).
 
-There is no HTTPS long-polling fallback. gRPC runs over standard
-HTTP/2 and passes most proxies; a fallback would double the
-protocol surface to secure and test. It can be reconsidered if a
-real deployment needs it.
+HTTP proxies. In a closed network, an HTTP proxy can be the only way
+out. If one is configured (Section 25.1), the agent asks it with
+CONNECT for a tunnel to the controller, and TLS runs through the
+tunnel with the same checks as without a proxy (ADR 0007, D8, D9):
+
+    - The proxy is given as an address and a port. Login at the
+      proxy is not supported (the user's decision, ADR 0007, U4).
+    - The agent never falls back to a direct connection.
+    - A proxy that opens TLS cannot work: the agent refuses its
+      certificate. The controller's names must be exempt there.
+    - Many proxies allow port 443 only. Both ports can then be 443,
+      with a second name and address of the controller for
+      enrollment (enrollment_endpoint, Section 25.1).
+    - The controller sees the proxy's address instead of the
+      host's (Section 10.2).
+
+There is no HTTPS long-polling fallback. It would double the
+protocol surface to secure and test.
 
 ### 9.2 Connection Model
 
@@ -1529,8 +1619,8 @@ real deployment needs it.
         │   (agent validates controller cert     │
         │    against pinned CA)                  │
         │                                        │
-        │   AgentService.Connect stream opened   │
-        │   (controller checks its certificate   │
+        │   (both check the agreed version;      │
+        │    controller checks its certificate   │
         │    table)                              │
         │                                        │
         │◄────────────────────── ContinuityQuery │
@@ -1549,9 +1639,9 @@ real deployment needs it.
         │◄────────────── PolicySnapshot (gen 43) │
         │   AgentStatus (applied gen 43) ──────► │
         │                                        │
-        │   (periodic keepalive)                 │
-        │   Heartbeat ────────────────────────►  │
-        │◄──────────────────────── Heartbeat     │
+        │   Keepalive (every 15 s) ───────────►  │
+        │◄───────────────────── KeepaliveAck     │
+        │   Heartbeat (every 60 s) ───────────►  │
         │                                        │
 
     The agent NEVER listens on any port.
@@ -1569,7 +1659,10 @@ added later if measurements justify it.
 
 ### 9.3 Message Types
 
-    Enrollment (unary RPC on the enrollment port):
+The content of each message. The exact bytes will be in
+docs/agent-protocol.md; ADR 0007, D4 has the maximum sizes.
+
+    Enrollment (one request and one answer on the enrollment port):
 
     EnrollRequest (agent → controller):
         bootstrap_token     string
@@ -1587,12 +1680,20 @@ added later if measurements justify it.
         host_id             bytes (16; the one from the request)
         certificate         bytes (DER)
         ca_chain            []bytes (DER)
+        expires_at          timestamp of the certificate (new,
+                            the architect's proposal: ADR 0007, D4)
 
-    Errors, on both ports (ADR 0006, D4): UNAVAILABLE for "try
-    again later"; PERMISSION_DENIED for every refusal, with a
-    reference number under which the audit log has the reason.
+    Errors, on both ports (ADR 0006, D4; ADR 0007, D4), after which
+    the controller closes the connection:
 
-    Stream (bidirectional RPC on the stream port, mTLS):
+    RetryLater (controller → agent):
+        (no fields; "try again later")
+
+    Refused (controller → agent; every refusal):
+        reference           8 bytes, under which the audit log has
+                            the reason
+
+    Stream (messages in both directions on the stream port, mTLS):
 
     ContinuityQuery (controller → agent; first on every stream):
         (no fields)
@@ -1638,9 +1739,10 @@ added later if measurements justify it.
         active_ruleset_digest bytes (32, or empty)
 
     What a status says about the helper is current only while
-    helper_state is CONNECTED. Otherwise, and also if the field is
-    not set, the controller treats the host's protection as unknown
-    and sends no ruleset.
+    helper_state is CONNECTED. Otherwise the controller treats the
+    host's protection as unknown and sends no ruleset. The field
+    always has one of the three values; a status with any other is
+    malformed and closes the connection.
 
     A host is compliant only if both the active generation and the
     digest are those of the desired ruleset. A higher generation
@@ -1648,9 +1750,18 @@ added later if measurements justify it.
     an alert: the controller's database was set back (Section
     10.9), or the report is false.
 
-    Heartbeat (bidirectional):
+    Heartbeat (agent → controller):
         timestamp           int64
         active_generation   uint64
+
+    Keepalive (agent → controller), KeepaliveAck (controller →
+    agent):
+        (no fields)
+
+    Ping (controller → agent), Pong (agent → controller), to ask at
+    a chosen moment whether the host is reachable (Section 16.2):
+        nonce               uint64
+        active_generation   uint64 (Pong only)
 
     CertRenewalRequest (agent → controller):
         csr                 bytes (PKCS#10, DER)
@@ -1658,9 +1769,12 @@ added later if measurements justify it.
     CertRenewalResponse (controller → agent):
         certificate         bytes (DER); empty: declined for now
         ca_chain            []bytes (DER)
+        expires_at          timestamp of the certificate (new, as
+                            above)
         retry_after_seconds uint32 (if declined)
 
-The canonical ruleset. The ruleset is not a protobuf structure.
+The canonical ruleset. The ruleset has a format of its own, which
+does not depend on the version of the protocol that carries it.
 It is the exact byte sequence the helper verifies and applies,
 defined in spec §19 and §20:
 
@@ -1677,11 +1791,11 @@ This is deliberate:
 
     - The controller signs exactly the bytes the helper
       verifies. Nothing is re-encoded between them.
-    - Protobuf decoders silently skip fields they do not know.
+    - Many formats let a decoder skip fields it does not know.
       For firewall rules that is dangerous: a new match
       condition (for example an interface) dropped by an older
       agent turns a narrow rule into a broad one. Fixed-format
-      records have no such rule. New match conditions come
+      records skip nothing. New match conditions come
       with a new format version or a required feature bit, and
       an agent that does not implement it rejects the whole
       ruleset and reports it (fail closed).
@@ -1692,9 +1806,12 @@ agent has not reported; it marks the host pending instead.
 Feature bits and record space are reserved for interface-scoped
 matches, TCP flags and conntrack marks (Open Question 17).
 
-The remaining protobuf messages follow one compatibility rule:
-fields may only be added if an agent that ignores them stays
-safe. Anything that changes enforcement goes in the ruleset.
+The other messages have fixed formats too. A change of any of them,
+also a new type or field, is a new version of the protocol with a new
+ALPN name, and nothing unknown is ever skipped. The controller is
+updated first and speaks every version that a host still uses, so old
+agents keep running (ADR 0007, D3). Anything that changes enforcement
+goes in the ruleset.
 
 Stream messages carry no host_id. The controller takes the host's
 identity from the client certificate, never from message content.
@@ -1801,6 +1918,14 @@ Rules:
          of the host's inventory addresses.
        - (Optional) The source address is within an expected
          range.
+       Behind an HTTP proxy the controller sees the proxy's
+       address. For such a host the token is created with
+       --via-proxy, which requires --host. It is accepted only
+       from an address in the controller's list of proxies (empty
+       by default), and there without the check of the source
+       address. From a listed address no other token is accepted,
+       also where that check is switched off. A proxy that is not
+       listed looks like any other address (ADR 0007, D9).
 
     5. The controller signs the agent's CSR with the issuing
        CA (Section 10.1). Only the public key in the CSR is
@@ -1871,9 +1996,10 @@ first use.
 
 Because of the checks in step 4, a leaked token alone does not let an
 attacker enroll as an arbitrary host: the identity must match the
-inventory, and the
-addresses used for policy and anti-spoofing come from the
-inventory, not from the agent.
+inventory, and the addresses used for policy and anti-spoofing come
+from the inventory, not from the agent. A token created with
+--via-proxy can be used by anyone behind a listed proxy, but only for
+the host it names.
 
 Why the token must name its host where the source address is not
 checked (the user's decision of 2026-12-23, ADR 0005 U7): the
@@ -1913,14 +2039,14 @@ so put its host into AUDIT without an administrator.
        cheap.
     5. When the new stream has passed the continuity check, the
        controller revokes the previous certificate.
-    6. When the first message of the controller arrives on the
-       new stream, the agent renames the file to
-       credentials.pem, which replaces the old key and
-       certificate in one step. The end of its own TLS handshake
-       does not prove that the controller has accepted the
-       certificate. Until then it keeps the old ones, and uses
-       them if the controller answers the new certificate with a
-       refusal.
+    6. When the ContinuityQuery arrives on the new stream, the
+       agent renames the file to credentials.pem, which replaces
+       the old key and certificate in one step. Only this message
+       proves that the controller has accepted the certificate:
+       not the end of the agent's own TLS handshake, not Refused
+       and not RetryLater. Until then it keeps the old ones, and
+       uses them if the controller answers the new certificate
+       with Refused (ADR 0006, D15).
 
 A host has one stream. Every action on it that changes something
 for the host, or gives it something, checks in the same transaction
@@ -3447,7 +3573,7 @@ From the agent's perspective inside the VM, a migration is
 invisible. The agent:
     - Does not know it migrated.
     - Does not need to know.
-    - Keeps its gRPC stream (the TCP connection survives
+    - Keeps its stream (the TCP connection survives
       vMotion).
     - Keeps enforcing the same ruleset and sending heartbeats.
 
@@ -3631,9 +3757,6 @@ firewall-administrator access.
         continuity_confirmed_at TIMESTAMP
         continuity_unsaved_since TIMESTAMP
                         (the host reports that it cannot save)
-        continuity_unfinished INTEGER NOT NULL DEFAULT 0
-                        (streams in a row without a show or a
-                         result; an alert at 3)
         continuity_overtaken INTEGER NOT NULL DEFAULT 0
         continuity_overtaken_since TIMESTAMP
                         (overtaken shows of another value within
@@ -3887,6 +4010,10 @@ firewall-administrator access.
                          again when the token is used, which then
                          works only for a host whose agent_host_id
                          is NULL, Section 10.2)
+        via_proxy       BOOLEAN NOT NULL DEFAULT FALSE
+                        (accepted only from a listed proxy, Section
+                         10.2; only with a host_id, enforced by a
+                         CHECK)
         created_by      VARCHAR NOT NULL
         created_at      TIMESTAMP NOT NULL
         expires_at      TIMESTAMP NOT NULL
@@ -3984,16 +4111,18 @@ firewall-administrator access.
                              'settled_certificate',
                              'enforce_to_audit',
                              'ruleset_mismatch',
+                             'rulesets_waiting',
                              'needs_attention')
                         ('expired_certificate' is unproven,
                          Section 10.4; 'expired_unchecked' (more of
                          these than are looked up) is one for the
                          controller; 'enforce_to_audit' is raised
                          by an enrollment, Section 4.4;
-                         'refused_hosts' and
-                         'unknown_hosts' stand for all hosts
+                         'refused_hosts', 'unknown_hosts' and
+                         'rulesets_waiting' stand for all hosts
                          together;
-                         'needs_attention' is that of
+                         'rulesets_waiting' and
+                         'needs_attention' are those of
                          docs/controller-recovery-design.md)
         host_id         UUID REFERENCES hosts(id)
         token_id        UUID REFERENCES bootstrap_tokens(id)
@@ -4210,12 +4339,11 @@ firewall-administrator access.
         GET     /api/v1/audit-log
         GET     /api/v1/audit-log?entity_type=X&entity_id=Y
 
-    Agent (gRPC, agent-initiated; not part of the REST API):
-        surma.agent.v1.EnrollmentService/Enroll
-                                  (unary; enrollment port,
-                                   TLS without client cert)
-        surma.agent.v1.AgentService/Connect
-                                  (bidirectional stream; mTLS)
+    Agent (own protocol, agent-initiated; not part of the REST
+    API; Section 9):
+        surma-enroll/1            (enrollment port, TLS without
+                                   client certificate)
+        surma-stream/1            (stream port, mTLS)
 
 
 ## 22. Security Considerations
@@ -4270,8 +4398,13 @@ firewall-administrator access.
     - Changes to Layer 0 policies and platform objects require
       approval by a second platform admin.
     - Rate limiting on API endpoints.
-    - The enrollment endpoint is rate-limited and optionally
-      restricted by source address.
+    - The enrollment port has 256 places for connections, each
+      for one request, and handles 16 requests at a time. If the
+      places are taken, a newcomer takes one of the source
+      address that holds the most; connections older than a
+      second give way before all others. A host can pass 10
+      continuity checks per minute from one address (ADR 0007,
+      D6). Enrollment can be restricted by source address.
 
 ### 22.3 Network Device Security
 
@@ -4284,7 +4417,9 @@ firewall-administrator access.
       will not block OSPF/BGP/IS-IS adjacencies.
     - Agent connectivity protection: compiler verifies
       it will not block agent-to-controller traffic for
-      hosts behind the device.
+      hosts behind the device. For a host that uses an HTTP
+      proxy this is the traffic to the proxy; how the
+      compiler learns of it is open (ADR 0007, O4).
 
 ### 22.4 Controller Compromise
 
@@ -4405,9 +4540,9 @@ service separate from the controller (Open Question 14).
     Target:     First milestone. A thin, complete slice.
 
     Deliverables:
-        - .proto contract (enrollment and agent stream) and
-          the canonical ruleset format, with test vectors
-          shared by Go and Rust
+        - The agent protocol (enrollment and agent stream; ADR
+          0007) and the canonical ruleset format, both with
+          test vectors shared by Go and Rust
         - Controller (Go):
             * PostgreSQL schema: hosts, tokens, certificates,
               policies, rules, objects, compile jobs, signing
@@ -4431,7 +4566,8 @@ service separate from the controller (Open Question 14).
               with separate users (ADR 0005), with seccomp
               enforcing and Landlock enabled; surma-host-id
             * Enrollment, stream with the continuity check,
-              reconnection, renewal
+              reconnection, renewal; an optional HTTP proxy
+              (ADR 0007, D8)
             * Typed IPC, signature verification, atomic
               netlink apply (spec §25, ADR 0002)
             * Saved ruleset and restore at boot; the helper's
@@ -4676,10 +4812,18 @@ exists (issue #55). A configuration management tool may put
 /etc/surma and everything in it in place before the first start:
 
     - after the package was installed: fill the directories, then
-      start surma.target. Installing does not start Surma;
+      start Surma (below). Installing does not start it;
     - before it is installed: create the groups surma, surma-agent
       and surma-helper first, then the directories and files as
-      above.
+      above, install the package, and start Surma.
+
+The first start is done with a command of the package that writes the
+IPAddressAllow= list of surma-agent.service from surma.conf, has
+systemd read it, and starts surma.target (issue #55; ADR 0007, D8).
+Starting surma.target alone does not write the list, and without it
+the Network Agent cannot reach the controller. The list stays over a
+reboot. The command does not exist yet, and until issue #41 nothing
+needs it.
 
 surma-host-id then only adds identity/host-id. It does not create
 identity/, and creates no ID if that directory is missing or fails
@@ -4737,10 +4881,15 @@ settings that both services use:
     [controller]
     stream_port      = 9443
     enrollment_port  = 9444
-    # Addresses for the self-preservation rules and the
-    # IPAddressAllow= list of surma-agent.service. Must cover
-    # every address the endpoint in agent.conf resolves to.
+    # The controller's addresses. The agent connects to these and
+    # resolves no names. Also for the self-preservation rules and
+    # the IPAddressAllow= list of surma-agent.service.
     addresses        = 10.46.10.5, 10.46.10.6, 2001:db8:46:10::5
+    # Optional HTTP proxy, both keys or neither. The agent then
+    # connects only through it, to the endpoint in agent.conf, and
+    # the rules and the list name the proxy instead (ADR 0007, D8).
+    # proxy_address  = 10.0.0.8
+    # proxy_port     = 3128
 
 agent.conf holds the settings of the Network Agent. Only endpoint
 is required; the other values shown are the defaults:
@@ -4748,7 +4897,12 @@ is required; the other values shown are the defaults:
     # /etc/surma/agent.conf
 
     [controller]
+    # The name in the controller's certificate, and the one a
+    # proxy is asked for.
     endpoint              = surma.example.com
+    # Only for a proxy that allows a single port: another name of
+    # the controller for enrollment. Default: endpoint.
+    # enrollment_endpoint = surma-enroll.example.com
     ca_cert               = /etc/surma/ca.pem
 
     [bootstrap]
@@ -4791,8 +4945,11 @@ the right file:
 
     Key                                      Belongs in
     ─────────────────────────────────────────────────────────
-    addresses, stream_port, enrollment_port  surma.conf
-    endpoint, ca_cert, token_file,           agent.conf
+    addresses, stream_port,                  surma.conf
+    enrollment_port, proxy_address,
+    proxy_port
+    endpoint, enrollment_endpoint,           agent.conf
+    ca_cert, token_file,
     heartbeat_interval, level,
     status_poll_interval, failsafe_timeout,
     reconnect_max_backoff
@@ -4821,7 +4978,9 @@ The code on main does this too, except for what needs code that is
 still missing. There is no Landlock yet (issue #31), so
 landlock_required has no effect and is accepted with any value.
 Nothing contacts the controller or enters the failsafe yet, with
-or without a usable agent.conf (issue #41).
+or without a usable agent.conf (issue #41). The keys proxy_address,
+proxy_port and enrollment_endpoint are planned only: today they are
+unknown keys, so a file that contains one is rejected.
 
 After a change, also of an owner, a group or permissions, restart
 the services that read the file: a mistake then shows at once, and
@@ -4829,9 +4988,18 @@ the rules stay in the kernel, although nobody repairs them until
 the helper runs again. Otherwise it shows at the next boot, where a
 helper that does not start leaves the host without Surma's rules
 until the mistake is corrected, and the network does not wait for it
-(spec §4). systemd repeats the start every 5 seconds. A host with another
-token_file needs a drop-in for surma-host-id.service, whose
-condition names the default path (ADR 0005, A10).
+(spec §4). systemd repeats the start every 5 seconds.
+
+After a change of addresses, proxy_address or proxy_port a restart is
+not enough: the IPAddressAllow= list of surma-agent.service must be
+written anew too, or systemd keeps the agent from the new address. The
+command for the first start (Section 24.1) will do both. It does not
+exist yet, and neither does the list. If the host then does not
+connect, see spec §42, Changed addresses.
+
+A host with another token_file needs a drop-in for
+surma-host-id.service, whose condition names the default path
+(ADR 0005, A10).
 
 ### 25.2 Enforcement Scoping (Controller-Side, Per Layer)
 
@@ -4936,7 +5104,7 @@ but are anticipated as possible future work.
       (service accounts and WFP access rights instead of
       Linux capabilities).
     - New compiler backend: wfp.
-    - Same agent-controller protocol (gRPC, mTLS).
+    - Same agent-controller protocol (Section 9).
 
 ### 26.3 Additional Network Vendor Backends
 
@@ -5148,9 +5316,10 @@ but are anticipated as possible future work.
     Proxmox VE Firewall
         https://pve.proxmox.com/wiki/Firewall
 
-    gRPC bidirectional streaming
-        https://grpc.io/docs/what-is-grpc/core-concepts/
-        #bidirectional-streaming-rpc
+    TLS 1.3 (RFC 8446), ALPN (RFC 7301), HTTP CONNECT (RFC 9110)
+        https://www.rfc-editor.org/rfc/rfc8446.html
+        https://www.rfc-editor.org/rfc/rfc7301.html
+        https://www.rfc-editor.org/rfc/rfc9110.html
 
     Smallstep step-ca
         https://smallstep.com/docs/step-ca/
