@@ -1082,8 +1082,12 @@ other than inet surma. The spec defines the capability, seccomp,
 Landlock and systemd requirements.
 
 This describes the target. The code on main has the two services and
-surma-host-id as programs, without their systemd units, Landlock or
-seccomp. They must not be shipped before those are done (spec §57).
+surma-host-id as programs, and their systemd units as files that no
+package installs yet. They have run together by hand in two virtual
+machines, with systemd 249 and 255 (ADR 0005, Virtual machine
+results so far). Landlock and the services' seccomp filters are
+missing. The programs must not be shipped before the steps of spec
+§57 are done.
 
 ### 8.2 Responsibilities
 
@@ -4651,7 +4655,9 @@ extra group.
                                               probe needs (spec §39)
 
 No status files are written: systemctl status surma-helper shows the
-host's state, and so does the controller.
+host's state, and so does the controller. If a service does not
+start, journalctl -u surma-helper or journalctl -u surma-agent shows
+why; systemctl status may show only the exit status.
 
 In /etc/surma, owner, group and mode must be those above. A stricter
 mode is accepted if the group keeps what it needs: read (r) for a
@@ -4686,9 +4692,15 @@ beside it, and writes nothing else. The helper reads surma.conf,
 helper.conf, failsafe.conf, ruleset-keys/ and identity/host-id. The
 Network Agent reads only surma.conf, agent.conf and ruleset.bin so
 far, and writes none of the files above; it will read host-id with
-issue #37. Still missing are the systemd units with the users and
-groups (issue #30), and the package (issue #55). Until then nothing starts
-surma-host-id on a host, so no host gets a host-id.
+issue #37. The systemd units and the files for the users and groups,
+/run/surma and the kernel modules exist in agent/packaging/. Still
+missing is the package that installs them (issue #55), and with it
+ip-allow.conf. Until then nothing starts the programs on a host, so
+no host gets a host-id.
+
+/etc/surma and /var must not be on a network file system: the
+network waits for the helper at boot, and the helper would wait for
+the network (spec §4, Risks at boot).
 
 There are no nftables ruleset files: the helper builds rules
 through netlink from memory, and restores come from ruleset.bin.

@@ -1,7 +1,8 @@
 # ADR 0005: Two services: separate users, a systemd socket, independent life cycles
 
 - Status: Proposed, with the user's decisions made ("User decisions").
-  No question is open here. Q1, Q2, Q3 and Q5 were answered on 2026-12-23
+  No question of the design is open here; the value of a memory limit is still
+  to be decided (O10). Q1, Q2, Q3 and Q5 were answered on 2026-12-23
   and are now U9 to U12; U13 followed the same day. Q4 (a certificate lost at enrollment) and O3
   (clones) are answered by ADR 0006.
 - Date: 2026-12-23
@@ -30,6 +31,20 @@
   it means for the host (D2, D7, D8, the interfaces, the test plan, A27); a
   service has exactly one group besides its own (D7); and who creates the
   directories (D2, O9).
+- Amended the same day for the unit files (#30): their complete text, the
+  limits, what they cost at boot (D3), what `surma-host-id` does under its unit
+  when `identity/` is missing (D7, D8), their test (D11, the test plan), what
+  the questions behind U17 were, and A28.
+- Amended 2026-12-28 for the run of the real programs under systemd 249 and 255:
+  its results and the memory of the Helper's unit ("Virtual machine results so
+  far", sixth run), what they confirm (D3, D7, D8, A28, O5, O10, "Not
+  verified"), what `systemctl status` does not show (D3, D7), and the user's
+  approval of the packages (U17). No decision changed.
+- Amended the same day for U18: the Helper's unit has `Wants=` on its socket
+  instead of `Requires=`, so that systemd keeps trying when the socket fails (D3,
+  the test plan, the sixth run, A28, O5, Sources, "Not verified"); and for the
+  last run, with the final units: the memory was measured again (D3, O10, the
+  sixth run).
 - Issue: einot/surma#29
 - Builds on: ADR 0001 (IPC wire format), ADR 0002 (nftables backend),
   ADR 0003 (Rust fuzzing), ADR 0004 (agent process)
@@ -41,7 +56,9 @@
 This ADR describes the target. "Implementation steps" says how the code gets
 there. From step 4 on, the code on `main` is the two services instead of the
 single process of ADR 0004, and from step 5 on it has `surma-host-id` too. The
-units (#30), Landlock (#31) and seccomp (#32) are still missing then.
+unit files (#30) are in `agent/packaging/` (D3, D11), but no package installs
+them yet (#55), so nothing starts the programs on a host. Landlock (#31) and
+seccomp for the two services (#32) are still missing.
 
 ## Context
 
@@ -85,9 +102,10 @@ is no `unsafe`.
 
 The users `surma-agent` and `surma-helper` each have a primary group of the
 same name. `surma` is a supplementary group of both and owns nothing.
+`agent/packaging/sysusers.d/surma.conf` creates them. Its whole text:
 
 ```
-# sysusers.d/surma.conf
+# docs/linux-agent-security-spec.md §3, §4; ADR 0005 D2.
 g surma -
 u surma-agent - "Surma Network Agent"
 u surma-helper - "Surma Firewall Helper"
@@ -226,19 +244,49 @@ D7 says what a missing or faulty file does.
 
 ### D3. The units
 
+This is the whole text of each file in `agent/packaging/` that systemd reads,
+except `sysusers.d/surma.conf` (D2) and `modules-load.d/surma.conf` (spec §39),
+with one abbreviation. The line `<SHARED>` in the three services
+stands for these 16 lines, which each file has in full at that place and in
+this order. They are the list of spec §39, `LimitCORE=0` (D7) included:
+
 ```
-# surma.target
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitCORE=0
+```
+
+`systemd/surma.target`:
+
+```
+# docs/linux-agent-security-spec.md §4; ADR 0005 D3.
 [Unit]
 Description=Surma
 DefaultDependencies=no
 Conflicts=shutdown.target
 Before=shutdown.target
+
 [Install]
 WantedBy=sysinit.target
 ```
 
+`systemd/surma-helper.socket`:
+
 ```
-# surma-helper.socket
+# docs/linux-agent-security-spec.md §4, §16; ADR 0005 D3, D4.
 [Unit]
 Description=Surma Firewall Helper socket
 DefaultDependencies=no
@@ -247,6 +295,7 @@ After=systemd-sysusers.service
 Conflicts=shutdown.target
 Before=shutdown.target
 StartLimitIntervalSec=0
+
 [Socket]
 ListenSequentialPacket=/run/surma/helper.sock
 SocketUser=surma-agent
@@ -258,20 +307,22 @@ Backlog=8
 TriggerLimitIntervalSec=0
 ```
 
+`systemd/surma-helper.service`:
+
 ```
-# surma-helper.service
+# docs/linux-agent-security-spec.md §4, §39, §40; ADR 0005 D3.
 [Unit]
 Description=Surma Firewall Helper
 DefaultDependencies=no
 PartOf=surma.target
-Requires=surma-helper.socket
-Wants=surma-host-id.service network-pre.target
+Wants=surma-helper.socket surma-host-id.service network-pre.target
 After=surma-helper.socket surma-host-id.service local-fs.target
 After=systemd-sysusers.service systemd-modules-load.service nftables.service
 Before=network-pre.target shutdown.target
 Conflicts=shutdown.target
 RequiresMountsFor=/etc/surma
 StartLimitIntervalSec=0
+
 [Service]
 Type=notify
 NotifyAccess=main
@@ -295,12 +346,18 @@ IPAddressDeny=any
 InaccessiblePaths=-/var/lib/surma
 ProtectProc=invisible
 ProcSubset=pid
+<SHARED>
+LimitNOFILE=64
+TasksMax=4
+
 [Install]
 WantedBy=surma.target
 ```
 
+`systemd/surma-agent.service`:
+
 ```
-# surma-agent.service
+# docs/linux-agent-security-spec.md §4, §39, §40; ADR 0005 D3.
 [Unit]
 Description=Surma Network Agent
 DefaultDependencies=no
@@ -311,6 +368,7 @@ Before=shutdown.target
 Conflicts=shutdown.target
 RequiresMountsFor=/etc/surma /var/lib/surma
 StartLimitIntervalSec=0
+
 [Service]
 Type=exec
 NotifyAccess=none
@@ -333,12 +391,18 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 IPAddressDeny=any
 SocketBindDeny=any
 ProtectProc=invisible
+<SHARED>
+LimitNOFILE=64
+TasksMax=8
+
 [Install]
 WantedBy=surma.target
 ```
 
+`systemd/surma-host-id.service`:
+
 ```
-# surma-host-id.service
+# docs/linux-agent-security-spec.md §4, §9 Host ID, §39; ADR 0005 D3, D8.
 [Unit]
 Description=Create the Surma host ID (first start only)
 DefaultDependencies=no
@@ -349,6 +413,7 @@ RequiresMountsFor=/etc/surma /var/lib/surma
 ConditionPathExists=!/etc/surma/identity/host-id
 ConditionPathExists=/etc/surma/bootstrap-token
 ConditionDirectoryNotEmpty=!/var/lib/surma
+
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/surma/surma-host-id
@@ -368,10 +433,13 @@ ProcSubset=pid
 SystemCallFilter=@system-service
 SystemCallFilter=~@network-io @aio kill tkill tgkill rt_sigqueueinfo rt_tgsigqueueinfo pidfd_open pidfd_send_signal
 SystemCallErrorNumber=EPERM
+<SHARED>
 ```
 
+`tmpfiles.d/surma.conf`:
+
 ```
-# tmpfiles.d/surma.conf
+# docs/linux-agent-security-spec.md §4; ADR 0005 D3.
 d /run/surma 0755 root root -
 ```
 
@@ -391,11 +459,10 @@ d /run/surma 0755 root root -
   - A read-only mount does not prevent connecting to a socket in it.
   - Its standard error still reaches the journal: systemd opens that
     connection before it starts the program.
-- The three services also carry the list of spec §39, from
-  `ProtectSystem=strict` to `SystemCallArchitectures=native`, and
-  `LimitCORE=0` (D7).
 - The package generates the Network Agent's `IPAddressAllow=` from
-  `surma.conf` as a drop-in (spec §39).
+  `surma.conf` as a drop-in (spec §39, #55). There is none yet. Until #41 the
+  Network Agent contacts nothing over IP, so `IPAddressDeny=any` alone is right
+  until then.
 - `SystemCallFilter=` for the two long-running services follows from
   measurement (spec §29) and is not part of this ADR. #32 SHALL deny them
   io_uring (`io_uring_setup`, `io_uring_enter`, `io_uring_register`): a
@@ -420,15 +487,33 @@ Why the units are arranged like this:
 
 - **The socket is `PartOf=` the Helper.** Stopping `surma-helper` therefore
   stops the socket too, and no later connection can start the Helper again.
-  While that stop is pending, systemd accepts no connection. The Helper has
-  `Requires=` on the socket, so starting the Helper starts both. The socket
+  While that stop is pending, systemd accepts no connection. The socket
   is created anew at every restart of the Helper, automatic ones included,
   and connections waiting on it are closed.
+- **The Helper has `Wants=` on the socket, not `Requires=`** (U18). Starting the
+  Helper starts both either way. The difference shows when the socket cannot be
+  created:
+  - With `Requires=`, systemd gave up the Helper's start job, and `Restart=` does
+    not cover that, because no process of the Helper was started. The Helper then
+    stayed down, also after the fault was gone (sixth run, V12).
+  - With `Wants=`, systemd goes on to start the Helper and fails, because
+    `StandardInput=socket` has no socket. (The journal then says "Got no
+    socket.", but on systemd 255 not for every try, V17.) That is a failed
+    start of the service, so `Restart=always` applies: about every 5 s systemd
+    tries again, the socket included. No process of the Helper runs without the
+    socket (V17, V18).
+  - Stopping only the socket no longer stops the Helper. It keeps the listening
+    socket that it has, and the Network Agent can still connect. A restart of the
+    Helper starts the socket unit again (V17). Whether `systemctl start
+    surma.target` does so while the Helper runs was not tried. By its source,
+    systemd refuses to start a socket whose service is running.
+  - No unit may have `Requires=`, `Requisite=` or `BindsTo=`, so that systemd gives
+    up none of them because of another unit. What remains are the mounts that `RequiresMountsFor=` and `PrivateTmp=yes`
+    need (spec §4, Risks at boot).
 - **`StopPropagatedFrom=` is not used,** although its description fits.
-  According to the source of systemd 249 it also acts when the Helper ends
-  unexpectedly: it stops the socket, that stop reaches the Helper through
-  `Requires=`, and cancels its automatic restart. I inferred this from the
-  source; it was not tried.
+  `PartOf=` already stops the socket when the Helper is stopped. According to
+  the source of systemd 249, `StopPropagatedFrom=` also acts when the Helper
+  ends unexpectedly. This was not tried.
 - **The Network Agent has only an ordering on the socket.** With `Wants=` or
   `Requires=`, a restart of the Network Agent would start a Helper that was
   stopped on purpose, or stopping the Helper would stop the Network Agent.
@@ -437,18 +522,66 @@ Why the units are arranged like this:
   ruleset, so each would wait for the other.
 - **The two services have no dependency on each other** (D5).
 
+**Limits.** The user approved the values, no CPU limit, and no memory limit
+until it is measured (U17). The counts are read from the code, and the reasons
+are mine (A28). The run of 2026-12-27 and 2026-12-28 confirmed the counts of
+running services on systemd 249 and 255: 8 descriptors and 1 task in the Helper,
+4 descriptors and 2 tasks in the Network Agent (sixth run, V6). It did not
+measure the most at once. Both services also started, connected and restored a
+small ruleset with stricter limits: 16 open files each, and 1 and 2 tasks (V14).
+
+| | Helper | Network Agent |
+|---|---|---|
+| Descriptors: standard input, output and error | 3 | 3 |
+| Descriptors kept open | 5: a duplicate of the listening socket, the notify socket, two netlink sockets, one connection | 1: the connection |
+| Descriptors open for a moment | up to 10 that a peer sent with one message, closed at once | the same |
+| Most descriptors at once | 18 | 14 |
+| `LimitNOFILE=` | 64 | 64 |
+| Threads | 1 | 2: the loop and its watchdog |
+| `TasksMax=` | 4 | 8 |
+
+- The programs also open files, but only while they hold fewer descriptors than
+  this: the Helper before it opens its netlink sockets, the Network Agent while
+  it has no connection.
+- How many descriptors arrive with a message depends on the space for them, not
+  on the limit: from 8 to 10 (ADR 0004, A30). The kernel drops the rest.
+- *Why limits.* They leave room above the count, and they bound what a hijacked
+  service can open or start: `TasksMax=` stops a fork bomb.
+- *Too low* would be worse than none. A service might not start, and systemd
+  would try again every 5 s; a Helper that cannot start leaves a host without
+  Surma's rules after a boot. A Helper that runs out of descriptors later
+  cannot accept a connection, logs `accept_failed`, tries again every second
+  (D4), and keeps its rules.
+- *No `LimitNPROC=`:* it counts all threads of the user, not those of the unit
+  (Sources). `TasksMax=` counts the unit's.
+- *No `CPUQuota=`:* it would stretch a large commit, during which the Helper
+  answers no heartbeat and feeds no watchdog.
+- *No `MemoryMax=`:* the Helper's unit is measured now, with 41.4 MiB as the
+  highest peak (sixth run). The value is the user's decision and still open
+  (O10). A value that is too low would end the Helper in the middle of a restore, again at each
+  new start, and at a boot the host would stay without rules. For the Network
+  Agent it also waits for #41, with which its need changes.
+- `surma-host-id` has none of these limits. It lives for a moment and has a time
+  limit of 30 s, and spec §40 speaks of the two services only.
+- #41 SHALL count the Network Agent's descriptors and threads again.
+
+**What can go wrong at boot** is in spec §4, Risks at boot: `/etc/surma` or `/var`
+on a network file system, and a mount that fails, above all.
+
 What the administrator sees:
 
 | Command | Effect |
 |---|---|
 | `systemctl stop surma-helper` | The Helper and its socket stop and stay stopped. The rules stay in the kernel and are not repaired. |
 | `systemctl start surma-helper` | The socket and the Helper start. The Network Agent reconnects. |
+| `systemctl stop surma-helper.socket` | Only the socket unit. The Helper keeps running and can still be reached. `systemctl restart surma-helper` starts the socket unit again. |
 | `systemctl stop`, `start` or `restart surma-agent` | Only the Network Agent. |
 | `systemctl stop surma.target` | Both services and the socket. |
 | `systemctl start` or `restart surma.target` | Both services, also one that was stopped on purpose. |
 | `systemctl status surma-helper` | The service, with a status text that also says whether the Network Agent is connected (D6). |
-| `systemctl status surma-agent` | Only that the program runs, and its last log lines. It has no status text. |
+| `systemctl status surma-agent` | Only whether the program runs, and while it does its last log lines. It has no status text. |
 | `systemctl status surma.target` | Only that the target is active, not whether the services are. |
+| `journalctl -u surma-helper`, `journalctl -u surma-agent` | The service's log. While systemd waits to restart a service that failed, `systemctl status` shows none of our log lines, only the exit status; the reason is here (seen on systemd 255). |
 
 A stop lasts until the next boot; `systemctl disable` lasts longer. After
 an upgrade the package runs `systemctl try-restart surma-helper.service
@@ -827,8 +960,8 @@ its status text shows whether the Network Agent is connected.
   verified", 12). Landlock can shut out
   abstract sockets from Linux 6.12 on; #31 decides whether to use that where
   it exists;
-- `CPUQuota=` and `TasksMax=` (spec §40) still make sense for these, but are
-  not what protects systemd.
+- `TasksMax=` (D3, Limits) bounds how many threads can do this, but is not what
+  protects systemd. The units set no `CPUQuota=`.
 
 *Name resolution.* Often `/etc/resolv.conf` points into `/run`
 (`/run/systemd/resolve`, `/run/NetworkManager`, `/run/resolvconf`), and
@@ -1087,8 +1220,10 @@ administrator restarts `surma-agent.service`.
 - For `surma.conf`, `helper.conf`, `failsafe.conf` and the keys this is the
   same as with a mistake in their content. For `host-id` it is not: a
   malformed one leaves the Helper running without an ID (D8).
-- `systemctl status` shows the failed start and the last lines of the log. The
-  log names the path, what was found and what is expected ("Log lines").
+- `systemctl status` shows the failed start and the exit status, 11, but while
+  systemd waits for the next try none of our log lines (seen on systemd 255).
+  `journalctl -u surma-helper` or `journalctl -u surma-agent` shows the reason:
+  the path, what was found and what is expected ("Log lines").
 
 **The Network Agent without a usable `agent.conf`** (U13; from step 4 of
 "Implementation steps" on). It is not enough that the Helper runs. At a boot,
@@ -1147,6 +1282,16 @@ codes, and code 1 stays with the Rust runtime.
 | 3 | built for another operating system |
 | 10 | core dumps could not be disabled, or its GID is 0 |
 | 14 | the ID could not be created: a directory failed its check, no random bytes, another instance is at work, or a file operation failed |
+
+These are the program's own codes. If `identity/` is missing, systemd does not
+get as far as starting the program: the unit's `ReadWritePaths=` names the
+directory without a leading `-`, so preparing its view of the file system fails,
+with systemd's status 226 (`NAMESPACE`; Sources; tested on systemd 249 and 255,
+sixth run, V5). For a missing
+`identity/`, the lines `input_error file=identity kind=missing` and
+`host_id_not_created errno=2` and the code 14 therefore appear only if someone
+starts the program by hand. If `/etc/surma` itself is missing, so is the token
+in it, and the unit's conditions skip the start without an error. In both cases the Helper's own log names the directory.
 
 It does not check its own user or capabilities. Its unit confines it (D8), and
 run by hand it can do no more than the user who runs it. It does check that its
@@ -1314,9 +1459,10 @@ those are an `input_error` and end the Helper.
 The last four lines are `surma-host-id`'s. The exit line with code 10 follows
 `group_unexpected`. In `host_id_not_created`, `errno` is that of the call that
 failed, or 0 if there is none. It is 2 if `/etc/surma` or `identity/` is
-missing, 11 if another instance holds the lock (D8), 13 if the program cannot
-enter one of the two directories to look for the name, and 0 if it could look
-and one of them is there but fails its check. If one of them is missing or
+missing (under its unit the program does not run then, "Exit codes"), 11 if
+another instance holds the lock (D8), 13 if the program cannot enter one of the
+two directories to look for the name, and 0 if it could look and one of them is
+there but fails its check. If one of them is missing or
 fails its check, the program first logs the reason as the services do:
 `input_error` with `file=config_dir` or `file=identity`, and
 `wrong_permissions` before it where it applies. The usual exit line follows
@@ -1411,8 +1557,12 @@ above.
 
 - `identity/` must exist with the owner, group and mode of D2. If it is
   missing, a symlink, or has a wrong owner, group or mode, the creation fails
-  and nothing is created. The package creates the directory if it is missing,
-  and never changes one that the tool has made (D2).
+  and nothing is created. If it is missing, the unit fails with systemd's status
+  226 before the program runs (D7, "Exit codes"); the Helper starts all the same
+  and logs `host_id_unusable file=identity kind=missing errno=0` (both tested on
+  systemd 249 and 255: sixth run, V5). The package
+  creates the directory if it is missing, and never changes one that the tool
+  has made (D2).
 - A `host-id` supplied in advance is kept. It must be a different one on every
   host: the controller refuses an ID that another host has or has had.
 
@@ -1757,8 +1907,10 @@ The unit files are in `agent/packaging/systemd/`, the others in
 `agent/packaging/sysusers.d/surma.conf` and
 `agent/packaging/tmpfiles.d/surma.conf`, beside
 `agent/packaging/modules-load.d/surma.conf`. #30 writes them, because its
-tests need them; #55 puts them into the package. A Tier 1 test in
-`surma-helper` reads them with `include_str!` and compares them with D3.
+tests need them; #55 puts them into the package. A Tier 1 test,
+`agent/crates/surma-helper/tests/units.rs`, reads them with `include_str!` and
+compares them with the texts of D2 and D3, comments and empty lines aside
+("Test plan"). Whoever changes a unit changes D3, spec §4 and that test with it.
 
 ## What the relaxed rules cost
 
@@ -2617,7 +2769,50 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     `surma-agent-core` and `surma-agent-io`, and everything it reaches is on
     a fixed list: that of `surma-helper` without `surma-helper` and
     `surma-nlsock`, and with `surma-host-id`; from step 5 on;
-  - the unit files, once they exist (#30): values this ADR pins.
+  - the unit files (#30), in `surma-helper/tests/units.rs`, on any system and
+    without systemd:
+    - each unit has exactly the settings of D3, in the same order and sections,
+      and `sysusers.d` and `tmpfiles.d` exactly the lines of D2 and D3;
+    - apart from that, so that a mistake in the pinned text shows too: each
+      service has the list of spec §39, each key once. No unit has
+      `Requires=`, `Requisite=` or `BindsTo=` (D3, U18), `RuntimeDirectory=`,
+      `PrivatePIDs=`, `PrivateUsers=` or `StopPropagatedFrom=` (D3, spec §39), a setting that would pass a program
+      a further descriptor (`Sockets=`, `OpenFile=`, `FileDescriptorStoreMax=`),
+      `SupplementaryGroups=`, `EnvironmentFile=`, `ExecStartPre=` or
+      `ExecStartPost=`. The two services have no `PrivateNetwork=` and, until the
+      user has decided its value (O10), no `MemoryMax=`. The Network Agent does not depend on the Helper
+      and is not ordered after it. No line of `tmpfiles.d` names a path in
+      `/etc`;
+    - `TimeoutStartSec=` and `WatchdogSec=` of the Helper fit
+      `BOOT_WAIT_DEFAULT`, `START_MARGIN` and `WATCHDOG_INTERVAL` in the code,
+      and, on Linux only, the socket's path fits `SOCKET_PATH`;
+  - in Go, the largest ruleset (`internal/ruleset/largest_ruleset_test.go`): one
+    at every limit of spec §20 is encoded, decoded and verified, and one more
+    ICMP type is refused. With the flag `-saved-ruleset-dir` the test also
+    writes the files that the virtual machine run needs to measure the memory.
+    They are signed with the public test key and must never be on a real host.
+    The Rust tests cannot sign, and a signer there would be a new dependency.
+- **In a virtual machine, by hand** (#30): the real programs under the real
+  units, on systemd 255 and, in the second machine that the user approved (U17),
+  on systemd 249. First made on 2026-12-27 and 2026-12-28; the results are below
+  (sixth run), and `docs/development.md` has all steps (systemd tests by hand).
+  It covers:
+  - `systemd-analyze verify` on the five units;
+  - both orders of configuring and installing (D2), with the package's work done
+    by hand, and that nothing resets an existing directory;
+  - the creation of the ID under the unit's filter, a held lock, a missing
+    `identity/` (status 226) and an ID supplied in advance;
+  - users, groups, capabilities, limits, threads and descriptors of the running
+    services (spec §15), and who can read each file of D2 and reach the socket;
+  - a restore; the commands of D3; a hang of the Helper and a kill of each
+    service; wrong permissions (U17);
+  - boots with everything in place, without the Network Agent, with a mistake in
+    `surma.conf`, and with `nftables.service` enabled;
+  - a socket that cannot be created (spec §4, Risks at boot), at a first start,
+    after a kill of the Helper and at a boot: systemd keeps trying, and a Helper
+    stopped on purpose stays stopped; a stop of the socket alone;
+  - core dumps, and whether tighter limits than those of D3 still suffice;
+  - the memory of the Helper's unit (spec §40).
 - **Tier 2** (Linux, as in `docs/development.md`):
   - From step 3 on, a new or moved test is marked `#[ignore]` only if it needs
     a capability, a network namespace or root. One that needs nothing but
@@ -2857,7 +3052,11 @@ pub fn create(identity_dir: &std::path::Path, id: &[u8; 16])
     generator, and exit 14 when no random bytes can be had; and the line
     `host_id_not_created errno=11` from the built program (only `create`'s
     errno 11 is tested).
-- **Tier 3** (systemd in virtual machines, #57): the units themselves; boot
+- **Tier 3** (systemd in virtual machines, #57), automated, and also on what the
+  run of #30 leaves out: systemd 252, RHEL 9, hostile programs, clones, and boot
+  wait limits other than the default. Until then nothing in CI starts a unit or
+  runs `systemd-analyze verify` (U17), so a unit that is written as planned but
+  does not work shows only in a run by hand. It covers: the units themselves; boot
   order; the commands of D3; both watchdogs; each stop alone; the
   boot wait limit: with 10, 30 and 60 s and no Network Agent, the network
   starts at that time; with 60 s and a Helper stopped after its message, at
@@ -2909,9 +3108,10 @@ these differences: `host-id` directly in `/etc/surma` with
 | T9 | `try-restart` left a stopped Agent stopped. |
 
 A second run by the session on 2026-12-23, on the same machine, used the
-units exactly as in D3 with the list of spec §39, but without `@aio` in the
-oneshot's filter, which was added afterwards. The oneshot and one Helper
-stand-in were small Rust programs (rustc 1.98.1), the rest Python.
+units as in D3 with the list of spec §39, but without what was added
+afterwards: `@aio` in the oneshot's filter, `LimitCORE=0`, `LimitNOFILE=`,
+`TasksMax=` and the changes of U11 to the Network Agent's unit. The oneshot and
+one Helper stand-in were small Rust programs (rustc 1.98.1), the rest Python.
 
 | | Result |
 |---|---|
@@ -2939,8 +3139,9 @@ hostile Rust program ran as `surma-agent.service`.
 | F6 | `surma-helper` could read `failsafe.conf` and not `ca.pem`; `surma-agent` the reverse. |
 
 A fourth run by the session on 2026-12-23, on the same machine, used the
-units and the `tmpfiles.d` file exactly as in D3, except `LimitCORE=0`, which
-was added afterwards because of G6. All stand-ins were Rust programs.
+units and the `tmpfiles.d` file as in D3, except what was added afterwards:
+`LimitCORE=0`, because of G6, and `LimitNOFILE=` and `TasksMax=`. All
+stand-ins were Rust programs.
 
 | | Result |
 |---|---|
@@ -2967,16 +3168,125 @@ The code of step 3 was tested without systemd. The session reported on
 2026-12-24, for Linux on aarch64 in a virtual machine and the code before the
 changes that followed the audit and the review: the ordinary tests, the
 Tier 2 tests and the six `whole_program_` tests of that time pass, and `setpriv` gives
-exactly the capability sets that the Helper expects. The unit is meant to give
-the same sets; that is for #30 and #57 to test.
+exactly the capability sets that the Helper expects. The unit gives it the same
+sets (V6 of the sixth run).
+
+A sixth run by the session on 2026-12-27 and 2026-12-28 was the first with
+**Surma's own programs under the unit files of D3**, on two virtual machines with
+aarch64, 4 CPUs and 6 GiB:
+
+| | `surma-test` | `surma-test-22` |
+|---|---|---|
+| Ubuntu | 24.04 | 22.04.5 |
+| systemd | 255 | 249 (249.11-0ubuntu3.23) |
+| Linux | 6.8 | 5.15.0-208 |
+| nftables | 1.0.9 | 1.0.2-1ubuntu3.1 |
+
+The steps are in `docs/development.md` (systemd tests by hand), in blocks whose
+names have the numbers below. V1 to V18 here are not the V1 to V10 of the second
+run. Every block up to V15 passed on both machines: on 22.04 in one run, on 24.04
+in two. In the first of these the memory block, `b-m`, stopped with a mistake of
+the script: it read the Helper's process ID too early. After the correction the
+setup blocks and `b-m` ran again and passed. The scripts had other mistakes
+before, which the session corrected too; no program of Surma had to be changed.
+
+One unit was changed afterwards, because of V12: `surma-helper.service` has
+`Wants=` on its socket instead of `Requires=` (D3, U18). Before the user decided,
+the session tried the unit that D3 now shows in a copy, on 2026-12-28, with one
+run on each machine: every block but V12, which V17 and V18 replace, and `b-m`.
+All passed.
+
+**The last run,** on the same day, was made after the change, with the final units
+and code: all blocks as they stand in `docs/development.md`, in that order, `b-m`
+included, once on each machine. All passed. The clean-up left nothing of Surma
+behind.
+
+| | Result, the same on both unless it says otherwise |
+|---|---|
+| Before V1 | With the groups and `/etc/surma` made first, the package's work, done by hand, kept both and added only the missing directories. The other order, the package first, worked too (D2). |
+| V1 | `systemd-analyze verify` reported no unknown setting and no wrong value in the five units. It did report one put in on purpose. |
+| V2 | The directories had the owners, groups and modes of D2. Nothing reset an `identity/` whose owner and mode had been changed by hand. |
+| V3 | Configured, without a token: both services ran, `surma-host-id` was not started, the Helper logged `host_id_unusable file=host-id kind=missing`. |
+| V4 | With a token and an empty state directory, the ID was created under the unit's filter: a version 4 UUID, 0640 root:surma, one name, before the Helper started. |
+| V5 | Lock held by another process: `host_id_not_created errno=11`, status 14. **`identity/` missing: status 226.** Both times the Helper started and logged that it had no ID. An ID supplied in advance was kept and used. |
+| V6 | Both services had their user, their group and `surma` and no other group. The Helper had `CAP_NET_ADMIN` in the effective, permitted and bounding set and nothing in the other two, the Agent nothing in any. Helper: 8 descriptors, all sockets, and 1 task; Agent: 4 and 2. The Helper answered a message that carried 8 descriptors with an error and closed them. It kept running after that connection had ended. |
+| V7 | Each service user could read exactly the files meant for it, `nobody` none. Only `surma-agent` could connect to the socket. None of the three could remove it. |
+| V8 | A saved ruleset was restored and in the kernel. The rules named the Agent's UID. |
+| V9 | `systemctl stop`, `start`, `restart` and `try-restart` did what D3 says. The rules stayed in the kernel while the Helper was stopped. The three `systemctl status` rows of the table in D3 were not checked here. V15 ran `systemctl status` for both services, but only while they were failing, and looked only for the exit status. V6, V8 and others read the Helper's status text, with `systemctl show`. Nothing checked the row of `surma.target`. |
+| V10 | A frozen Helper was ended by the watchdog and started again. After that and after a kill, the Agent, still the same process, reloaded the rules. A killed Agent was started again and connected to the same Helper. |
+| V11 | Four boots. a) Everything in place: rules restored and the Helper active before `network-pre.target`, without waiting for the limit. b) Without the Agent: **the network waited 30 s.** c) A mistake in `surma.conf`: exit 11, a new try again and again, no rules; once corrected, the rules came back by themselves. d) With `nftables.service`: it ran first; after its reload the Helper repaired the table. No boot had an ordering cycle or another failed unit than before the run. |
+| V12 | *With `Requires=` on the socket, as D3 had it then.* **The socket could not be created** (a user that does not exist): the socket failed, the Helper stayed inactive with 0 restarts, and systemd did not try again in the 60 s watched. On 24.04 the same happened after a kill of a running Helper: it stayed down, also in the 30 s after the fault was gone, until `systemctl start surma.target`. D3 was changed because of this; V17 and V18 replace the block. |
+| V13 | Ended with SIGABRT, neither service left a file in `/var/crash` (apport). A control without the measures of D7 did. |
+| V14 | Both started and restored a small ruleset with 16 open files each and with 1 and 2 tasks. No task was refused and nothing restarted. |
+| V15 | Each case of wrong permissions tried (`/etc/surma`, `surma.conf`, `helper.conf`, a key, `identity/`, `host-id`) ended the services that D7 names with 11 and a line with path, found and expected values; the rules stayed in the kernel, and after the correction Surma started by itself. `agent.conf` with 0644: the Agent logged it and reloaded the rules, which were still in the kernel. |
+| V16 | Added on 2026-12-28: `agent.conf` with 0644 and no table in the kernel. The Agent logged the error and `no_controller_contact`, and restored the rules (`phase=restore`). Not tried at a boot. |
+| V17 | *With `Wants=` on the socket.* While the socket could not be created, systemd made 11 new tries in 60 s, both at a first start and after a kill. The journal and the result were recorded for the part with the first start only. There the result was `protocol` on 24.04 and `resources` on 22.04. On 22.04 all 13 recorded starts logged "Got no socket.", on 24.04 only 7 of 13; the other 6 have only "Failed with result 'protocol'". The last run showed the same numbers. No process of the Helper ran, and the rules stayed in the kernel. Once the fault was gone, the Helper came back by itself. A Helper stopped during the fault stayed stopped, also after the repair. Stopping only the socket left the Helper running and reachable, and a restart of the Helper started the socket again. |
+| V18 | The same fault at a boot: the network came up without rules and did not wait for the Helper (`network-pre.target` after 3.7 s on 24.04 and 5.3 s on 22.04; in the last run after 2.7 s and 2.9 s). systemd kept trying, and once the fault was gone the rules were restored by themselves. |
+
+*Seen on 24.04:* while systemd waits to restart a failed service, `systemctl
+status` shows the exit status and none of our log lines. A check for one was
+therefore taken out of V15; `journalctl -u` shows them. Nobody looked at this on
+22.04.
+
+**Memory of the Helper's unit,** with the largest ruleset (863,278 bytes, 863,342
+with its signature) and the largest host configuration. It was measured twice on
+each machine, first with the unit as it was before U18, then in the last run with
+the final one. Each measurement had three runs without and three with another
+program that listened to nf_tables events. In each run one Helper process made
+three steps:
+
+- M1: the first commit, sent by the real Network Agent;
+- M2: a ruleset of the next generation replaced the one it held. **It was sent by
+  a test client, `replace.py`,** because the Network Agent cannot replace a
+  ruleset yet (spec §40);
+- M3: the Helper repaired a change to its table.
+
+Where the two measurements differ, both figures stand, "first / second":
+
+| MiB | 24.04, `memory.peak` | 22.04, highest sample of `memory.current` |
+|---|---|---|
+| Before the first commit | 2.6 to 2.7 | 2.4 |
+| M1 | 27.5 | at least 15.1 |
+| M2 | 41.2 to 41.3 | at least 16.7 |
+| M3 | at most 0.1 above M2 | at least 16.7 |
+| Highest of all steps | 41.3 / **41.4** | at least 16.7 |
+| After M2: the program's own (anonymous) memory | 14.7 | 14.7 |
+| After M2: memory of the kernel charged to the unit | 13.4 | 0.6 (slab only) |
+| A small ruleset, for comparison | 2.8 / 2.9 | 2.4 (one reading each time) |
+| Host: largest drop of `MemAvailable`, no listener | 34 / 44 | 51 / 48 |
+| Host: the same with a listener | 487 / 480 | 478 / 494 |
+
+- The change of the unit made no difference that can be seen.
+- A listener made no difference to the unit, only to the host. Its cost is the
+  kernel's and is not charged to the unit, as spec §40 says.
+- Linux 5.15 has no `memory.peak`. There a sample was taken about every 20 ms,
+  in the second measurement about every 24 ms, so a shorter peak can be missed:
+  "at least". The two columns cannot be compared.
+- Why the older kernel charges so little of its memory to the unit was not
+  examined.
+- The highest peak of both measurements is **41.4 MiB** (43,433,984 bytes; in the
+  first it was 43,356,160). It is the figure to build `MemoryMax=` on. The value is
+  the user's decision (O10).
+- Not measured: x86_64, a host with little memory, and the replacement by the
+  Network Agent itself, which spec §40 requires once #41 makes it possible.
+
+On 2026-12-28 the session also ran the Rust tests of the final code in
+`surma-test`: 936 tests in a plain run, 1001 in the Tier 2 run and the 15
+`whole_program_` tests, without a failure. Of 18 faults planted to test
+`units.rs` before U18, it caught 18. For U18, with the old unit, exactly
+`surma_helper_service_is_the_pinned_one` and `no_unit_requires_another_unit`
+failed, and the other 17 tests of `units.rs` that ran passed. One more exists for
+Linux only.
 
 **Not tested:** that systemd ends a Helper that hangs after
-`EXTEND_TIMEOUT_USEC=`, and when; a boot with a limit other than the default;
-each of the two measures against core dumps alone, and both with
-systemd-coredump; the watchdog thread
-under a seccomp filter; a flood longer than 50 s with the 100 ms retry;
-systemd 249 and 252; RHEL 9 with SELinux; the real programs under systemd; an `/etc` that
-is read-only as a whole.
+`EXTEND_TIMEOUT_USEC=`, and when; the real Helper hanging before it is ready; a
+boot with a limit other than the default; the restore with an unusable
+`agent.conf` at a boot; a start of `surma.target` while the Helper runs and its
+socket unit is stopped; a mount that fails; each of the two measures against
+core dumps alone, and both with systemd-coredump; the watchdog thread under a
+seccomp filter; a flood longer than 50 s with the 100 ms retry;
+systemd 252; RHEL 9 with SELinux; an `/etc` that is read-only as a whole; the
+real programs under systemd on x86_64.
 
 ### Implementation steps
 
@@ -3030,8 +3340,12 @@ is read-only as a whole.
 5. `surma-host-id`. This completes #29.
 
 Steps 1 to 5 are done. This completes #29. The checks of owner, group and mode
-(U17, A27) follow in a pull request of their own, and after it the units in
-#30 (spec §57 step 6).
+(U17, A27) followed in a pull request of their own. After them come the units in
+#30 (spec §57 step 6), in two pull requests: the first has the files of
+`agent/packaging/` with the list of spec §39, the limits but `MemoryMax=`, and
+their test; the second has what the user decides from the measured memory. The
+measurement was made on 2026-12-27 and 2026-12-28 ("Virtual machine results so
+far", sixth run); the user has not decided yet (O10).
 
 On 2026-12-23 the user approved five points with "yes to all five". (The
 first speaks of five pull requests. Splitting step 2 makes them six, which the
@@ -3095,8 +3409,9 @@ tests that is written in it ("Test plan").
     keys and what a missing or faulty one does (D7), and the location, owner
     and reasoning of `host-id`. `[timers] boot_wait_limit` is new. The line
     grammar stays. U4 (unknown sections and keys are rejected) now holds for
-    each file by itself. Of the file checks, those of owner and mode are
-    stricter in `/etc/surma`, and the group is checked too (D2). That a problem
+    each file by itself. Of the file checks, that of the mode is stricter in
+    `/etc/surma`, and the group is checked too (D2); the exact owner was
+    required before. That a problem
     with `host-id` never stops the Helper no longer holds for wrong
     permissions (D8).
   - D5: where the loop returns an `Exit` for the channel or the heartbeat,
@@ -3316,9 +3631,42 @@ On 2026-12-25 and 2026-12-27, before #30:
     rules, letting the package create only the missing folders at
     installation, and a separate pull request for the permission checks?" *The
     user answered:* "yes to all three".
+  - *What the points of 2026-12-25 were,* in the session's list:
+    1. *Scope.* #30 includes the full hardening list of spec §39 and comes in two
+       pull requests, the second with the memory limit once it is measured.
+       Trying further options stays in #34. *Approved.*
+    2. *Folders.* Surma's `tmpfiles.d` file creates `/etc/surma`, `identity/` and
+       `ruleset-keys/`. *Not approved;* the answer of 2026-12-27 takes its
+       place: the package creates only the missing ones, at installation (D2).
+    3. *Limits.* At most 64 open files for each service, 4 threads for the
+       Helper and 8 for the Network Agent, no CPU limit, and no memory limit
+       until it is measured (D3). *Approved.* The user is asked for the value of
+       the memory limit then, and whether Surma states how much memory a host
+       needs at least (ADR 0002, V1). It is measured since 2026-12-28; both
+       answers are still open (O10).
+    4. *An older system.* A second virtual machine with Ubuntu 22.04. *Approved.*
+       The user sees the exact versions of the compiler and `nft` packages
+       first, and they are installed only after a separate yes. *Given on
+       2026-12-28:* the session asked for two things, of which one was to install
+       the 24 packages, rustup 1.29.3 and Rust 1.98.1 in that machine and to run
+       the same systemd checks there. The user answered: "Yes to both. Carry on".
+       The other thing did not concern this ADR. The 15 tests as root (U16) are
+       not part of it and were not run there.
+    5. *CI.* No systemd in CI for now: until #57, CI compares the unit files as
+       text and never starts them, `systemd-analyze verify` runs only in the
+       virtual machines, and there are no new tests as root. *Approved.*
 
-  The exact rules are mine. They are in A27, with what the session had told the
-  user before the second answer.
+  The exact rules for owner, group and mode are mine. They are in A27, with what
+  the session had told the user before the second answer. What I added to the
+  units is in A28.
+
+On 2026-12-28, for #30:
+
+- **U18. systemd keeps trying when the socket fails.** The session asked: "Do you
+  approve changing the Helper's unit, in this pull request, so that systemd
+  keeps trying when the socket fails?" The user answered: "yes to both". The
+  other question, and the rest of the answer, did not concern this ADR. How the
+  unit does it is mine (D3, A28).
 
 Everything else in this ADR is a design decision of its author, not the
 user's.
@@ -3527,6 +3875,27 @@ the spec or an earlier ADR.
     the package creates only the missing folders at installation.
   - *The interface and the tests.* No test covers ACLs, SELinux or the
     package's script (#55).
+- **A28.** For the unit files, everything that U17 does not say:
+  - the comment line at the top of each file; that the shared list and then the
+    limits come last in `[Service]`; no `IPAddressAllow=` before #41;
+  - the reasons for the limits, and the counts they rest on (D3), which I read
+    from the code. The sixth run confirmed the counts of running services, not
+    the most at once; no `LimitNPROC=`; no limits for `surma-host-id`;
+  - that `identity/` has no `-` in `ReadWritePaths=`, so that a missing one
+    fails the unit before the program runs (D7);
+  - that the programs do not look for further open descriptors at their start.
+    It would mean reading `/proc` in the privileged program, to guard against
+    something that only root can cause (spec §15);
+  - that a network file system for `/etc/surma` or `/var` is not supported (spec
+    §4, Risks at boot);
+  - what `units.rs` forbids besides comparing the text, and what the run in the
+    virtual machine covers;
+  - that a test client replaces the ruleset when the memory is measured (spec
+    §40); the three steps of that measurement; that the highest peak of all of
+    them is the figure for `MemoryMax=`; and the stricter limits of V14;
+  - for U18: `Wants=` as the way to do it, its cost that a stop of the socket
+    alone no longer stops the Helper, the rule against `Requires=`, `Requisite=`
+    and `BindsTo=` in every unit, and that the mounts stay an exception.
 
 ## Consequences
 
@@ -3552,6 +3921,8 @@ the spec or an earlier ADR.
 - The Helper gains the code that accepts and drops connections. I estimate
   100 to 150 lines in the loop and the listener and about 10 in
   `surma-ipc`, from reading the present code.
+- `/etc/surma` and `/var` must not be on a network file system (spec §4, Risks
+  at boot).
 - Until #29-#34 are complete, neither service must be shipped (spec §57).
 
 ## Open items
@@ -3564,8 +3935,9 @@ the spec or an earlier ADR.
 - **O4.** Whether the programs in `/usr/lib/surma` get the right SELinux
   label on RHEL 9, and which domain the services run in.
 - **O5.** The remaining virtual machine tests ("Not tested" above), on
-  systemd 249 and 252 first: automatic restarts and the socket's `PartOf=`
-  depend on the version.
+  systemd 252 first: automatic restarts, the socket's `PartOf=` and the new tries
+  after the socket failed depend on the version. On 249 and 255 they work (sixth
+  run, V9, V10, V17 and V18).
 - **O6.** A saved ruleset that stays stale because the Network Agent
   restarted before it could repair the copy (D9). The controller could send
   the ruleset again for saving only. Nothing is designed for this.
@@ -3580,6 +3952,11 @@ the spec or an earlier ADR.
 - **O9.** Closed: the package creates `/etc/surma`, `identity/` and
   `ruleset-keys/` once, at its installation, each only if it is missing, and
   never changes an existing one (U17, D2). The script is part of #55.
+- **O10.** The value of the Helper's `MemoryMax=`, and whether Surma states how
+  much memory a host needs at least (ADR 0002, V1). The user decides both (U17).
+  The unit is measured: the highest peak was 41.4 MiB, and with a listener the
+  host's available memory fell by up to 494 MiB for a moment ("Virtual machine
+  results so far", sixth run; spec §40).
 
 ## Sources
 
@@ -3684,6 +4061,49 @@ checked and whole files were not:
   existing `StateDirectory=` has another owner or group, systemd changes both
   for it and everything below it, and it adjusts the mode of the directory
   itself (A27).
+- For the unit files:
+  - `systemd.exec`, v249,
+    https://raw.githubusercontent.com/systemd/systemd/v249/man/systemd.exec.xml:
+    a path in `ReadWritePaths=` with a leading `-` is ignored if it does not
+    exist; status 226 means "Failed to set up mount, UTS, or IPC namespacing";
+    `PrivateTmp=` brings requirements for the mounts of `/tmp` and `/var/tmp`
+    and the order after `systemd-tmpfiles-setup.service`. In
+    `src/core/unit.c` of the same version, only `/var/tmp` is a requirement; for
+    `/tmp` there is a weaker dependency on `tmp.mount`;
+  - `systemd.mount`, v249,
+    https://raw.githubusercontent.com/systemd/systemd/v249/man/systemd.mount.xml:
+    network mounts are ordered after `network.target` and
+    `network-online.target`. `systemd.special`, in the same place: "All network
+    management software orders itself after" `network-pre.target`;
+  - `systemd.resource-control`, v249, in the same place: `TasksMax=` is "the
+    maximum number of tasks that may be created in the unit";
+  - setrlimit(2), https://man7.org/linux/man-pages/man2/setrlimit.2.html:
+    `RLIMIT_NPROC` counts the threads "for the real user ID of the calling
+    process";
+  - Linux v5.15,
+    https://raw.githubusercontent.com/torvalds/linux/v5.15/net/core/scm.c: the
+    kernel delivers as many descriptors as fit the receiver's buffer;
+  - Linux v6.8,
+    https://raw.githubusercontent.com/torvalds/linux/v6.8/net/netfilter/nf_tables_api.c:
+    tables, chains and rules are allocated with `GFP_KERNEL_ACCOUNT`, which
+    charges them to the memory cgroup of the process. In the same file of v5.15
+    the rule has plain `GFP_KERNEL`. The part with sets and elements was cut off
+    by the tool in both versions (spec §40).
+- For `Wants=` on the socket (D3, U18), systemd v249, v252 and v255,
+  https://raw.githubusercontent.com/systemd/systemd/ and then the version. The
+  tool cut off parts of the longer files:
+  - `src/core/unit-dependency-atom.c`: the failure of a unit's start reaches a
+    unit that has `Requires=` on it, not one that has `Wants=`; a stop likewise;
+  - `src/core/execute.c`, in v255 `src/core/exec-invoke.c`: a service with
+    `StandardInput=socket` is refused without a socket, "Got no socket.";
+  - `src/core/service.c`: `Restart=always` covers a start that failed in this way;
+  - `src/core/socket.c`: a socket does not start while its service runs. In v249,
+    stopping it closes only systemd's own descriptor and leaves the file; this
+    was not read for the other two;
+  - `man/systemd.unit.xml`, v255: with `Requires=` and `After=`, a unit is not
+    started if the other one fails;
+  - `man/systemd.socket.xml`, v249: it advises `Requires=` for a service that
+    must not start without its socket. Here `StandardInput=socket` prevents that.
 - The Rust standard library: `File::try_lock`, stable since 1.89.0, is `flock`
   without waiting, https://doc.rust-lang.org/std/fs/struct.File.html. Neither
   that page nor https://doc.rust-lang.org/std/fs/enum.TryLockError.html says
@@ -3705,7 +4125,8 @@ checked and whole files were not:
 ## Not verified
 
 1. Everything listed as not tested above.
-2. That `StopPropagatedFrom=` cancels the automatic restart (D3).
+2. That `StopPropagatedFrom=` also acts when the Helper ends unexpectedly (D3). It
+   is read from the source of systemd 249 only.
 3. How the Helper's retry every 100 ms fares under a flood that is longer or
    stronger than G5. That the order in which systemd serves its queues is the reason for F1 is my
    reading of its source, not a measurement, and so is the opinion that CPU
@@ -3714,11 +4135,11 @@ checked and whole files were not:
    S3 show that it works for `SOCK_SEQPACKET`.
 5. What systemd does with `SocketBindDeny=` on a kernel without support for
    it.
-6. That the real Helper runs with `ProcSubset=pid`; a small Rust program did
-   (V6).
+6. Settled by the sixth run: the real Helper runs with `ProcSubset=pid`.
 7. That connecting to a socket through a read-only bind mount, and connecting
-   again after the Helper was restarted, work on the baseline kernels and
-   systemd versions as they did in G1 and G2.
+   again after the Helper was restarted, work on RHEL 9's kernel and on systemd
+   252. On Linux 5.15 with systemd 249 and on 6.8 with 255 they do (sixth run,
+   V8 to V10).
 8. That Landlock does not restrict connecting to a socket by its pathname on
    the baseline kernels, which the Network Agent does after its lock-down.
 9. How long blocking `getrandom()` takes at early boot (ADR 0004, Not
@@ -3746,18 +4167,33 @@ checked and whole files were not:
     `boot_wait_limit` exceeds, for example a file system on a device that
     appears only with the network. An administrator who sets more than the
     default should test a boot in which nothing is restored.
-17. That systemd gives the services exactly the groups that D7 accepts. For
-    v249 I take it from the source, which I read through a tool that
-    summarises pages; no test looked at the groups. For #30 and #57. Since U17
-    more depends on it: a service that is not given `surma` does not start.
+17. That systemd gives the services exactly the groups that D7 accepts, on
+    versions other than 249 and 255. On these two it does (sixth run, V6). That
+    `SupplementaryGroups=surma` in a drop-in lists the group twice was not tried
+    (D7).
 18. That kernels other than 5.15 set the saved and filesystem IDs at
     `execve()` in the same way. execve(2) says it in general for the saved
     ones only.
 19. That the filter of `surma-host-id.service` allows `flock` in versions of
-    systemd other than 249.
-20. `surma-host-id` under its unit, which does not exist yet. The runs with
-    systemd above used stand-ins from before the lock was part of the design.
-    For #30 and #57.
+    systemd other than 249 and 255. On these two it does (sixth run, V4 and V5).
+20. Settled by the sixth run for systemd 249 and 255: `surma-host-id` works under
+    its unit (V3 to V5). That a hostile program in its place is confined was
+    tried only with the units of the earlier runs (second run, V1; F5, G7).
 21. What D2 says about ACLs. It follows from acl(5); nothing was tried.
-22. The two orders for a configuration management tool in D2, and what a
-    package's script can do on each distribution. For #55.
+22. What a package's script can do on each distribution. For #55. The two orders
+    for a configuration management tool in D2 worked on Ubuntu 22.04 and 24.04
+    with the package's work done by hand (sixth run).
+23. The unit files with the real programs on systemd 252 and on RHEL 9; the most
+    descriptors at once in D3 (18 and 14), which are still only counted from the
+    code; and the limits of 1 and 2 tasks with a large ruleset (V14 used a small
+    one).
+24. What spec §4, Risks at boot, marks as not tried.
+25. Whether `systemctl status` on systemd 249 hides our log lines while it waits
+    for a restart, as 255 does; and why Linux 5.15 charges so little kernel
+    memory to the Helper's unit (sixth run).
+26. For `Wants=` on the socket (D3): that systemd 252 refuses the Helper without
+    its socket and keeps trying, which is read from its source; that `systemctl
+    start surma.target` does not bring the socket unit back while the Helper
+    runs, also from the source; that systemd gives up a service whose mount
+    fails, as it did with the socket before; and why on systemd 255 some tries
+    do not log "Got no socket." (V17).

@@ -35,7 +35,8 @@
   job's first successful run on a GitHub runner, the same day, are recorded
   in D4, N1, T5, V1, Sources and Not verified. Amended on 2026-12-24: by a
   new decision of the user's, one step of the Tier 2 job runs tests as root
-  (D2).
+  (D2). Notes of 2026-12-28 in V1 and "Not verified": the memory of the
+  helper's own unit is measured. No decision changed.
 - **Partly superseded on 2026-12-23 by ADR 0005** (two services). The text
   below is unchanged. No decision about the backend, the encoding or the
   limits changes. What differs since step 4 of ADR 0005:
@@ -1369,6 +1370,16 @@ list the choices. None needs a new dependency or dependency feature.
     with Linux 7.0, which is newer than the baseline (D4). That shows the
     kernel accepted the largest ruleset there; it is not a measurement,
     because the job records neither time nor memory. x86_64 stays open.
+    *Note of 2026-12-28:* the memory of the helper's own unit is measured,
+    twice six runs each on Linux 6.8 and 5.15, both arm64 with 6 GiB (ADR
+    0005, Virtual machine results so far, sixth run; spec §40). The highest
+    peak was 41.4 MiB, on 6.8. Linux 5.15 has no `memory.peak`, so its
+    figures are samples and lower bounds. The largest drop of the host's
+    `MemAvailable` was up to 44 and 51 MiB without another listener, and 487
+    and 494 MiB with one. Still open: x86_64; the commit times on 5.15; RHEL
+    9's 5.14; a host with little memory; and the value of `MemoryMax=`, which
+    the user decides (ADR 0005, O10). The release condition in (a) below is
+    therefore not met yet.
   - *Another listener.* The roughly 530 MiB are the kernel's, and Surma can
     neither prevent nor limit them beyond the limits of C (U5). They are
     needed for a moment at every batch of this size, re-applies included. On
@@ -2785,6 +2796,8 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   with little memory. V1 measured it once, on arm64 with Linux 6.8 and 6
   GiB. On 2026-12-16 the worst-case tests passed on x86_64 with Linux 7.0
   on a GitHub runner, but the job measures neither time nor memory (D4).
+  Since 2026-12-28 the memory on Linux 5.15, on arm64, is measured, but not
+  the times (V1, note of that day).
 - The scenario of V2 on a real kernel: how often another tool's commits make
   four reads in a row inconsistent was not measured.
 - That leaving the group takes effect before the batch is sent, on 5.15.
@@ -2804,4 +2817,9 @@ rustix's `Errno` as a positive number, or 0 if it does not fit in `u16`.
   `icmpv6_type` 29 are still unconfirmed, as before.
 - Whether the kernel charges a netlink batch's buffer and the nf_tables
   objects it creates to the unit's memory cgroup (R6, spec §40); the §44
-  resource measurement settles what `MemoryMax=` must allow.
+  resource measurement settles what `MemoryMax=` must allow. *Note of
+  2026-12-28:* the unit is measured on Linux 6.8 and 5.15 (V1, note of that
+  day). After the largest ruleset was replaced, the unit was charged 13.4 MiB
+  of kernel memory on 6.8 and 0.6 MiB (slab) on 5.15. Still open: how much of
+  that is the batch's buffer and how much the objects, and why the two kernels
+  differ.

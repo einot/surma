@@ -36,10 +36,23 @@ them may be shipped yet:
   that its GID is not 0.
 
 The two services read their files in `/etc/surma` (ARCHITECTURE.md §25.1). All
-three programs use the libraries `surma-agent-core` and `surma-agent-io`. No
-unit starts any of them yet: only the tests do. Still to come: each shipped
-program is built by itself (`cargo build -p <crate>`), so that a feature one of
-them needs is not switched on in another.
+three programs use the libraries `surma-agent-core` and `surma-agent-io`. Only
+tests start them so far, those by hand under systemd included (systemd tests by
+hand, below).
+
+Their systemd units are in `agent/packaging/systemd/`, and the files for the
+users and groups, `/run/surma` and the kernel modules beside them in
+`sysusers.d/`, `tmpfiles.d/` and `modules-load.d/`. No package installs them yet
+(#55). `agent/crates/surma-helper/tests/units.rs`, an ordinary test, compares
+the units, `sysusers.d` and `tmpfiles.d` with the texts of ADR 0005, D2 and D3.
+Nothing in CI starts a unit or runs `systemd-analyze verify` (ADR 0005, U17). A
+unit that is written as planned but does not work therefore passes CI. After a
+change to a unit, or to what a program does under one, run the systemd tests by
+hand.
+
+Still to come: each shipped program is built by itself
+(`cargo build -p <crate>`), so that a feature one of them needs is not switched
+on in another.
 
 ## Pinned toolchains and dependencies
 
@@ -846,6 +859,1395 @@ V1). To see the times they print, add `--nocapture` after `--include-ignored`.
   structures, so a kernel built differently can start with another value.
   GitHub's `ubuntu-24.04` runner starts with 1048576, for a reason not yet
   known (ADR 0002, D4).
+
+## systemd tests by hand
+
+These tests install the built programs and their units in a virtual machine,
+start them under systemd, reboot five times, measure the memory of the Helper's
+unit and remove everything again. CI does not run them (ADR 0005, U17); #57 will
+automate such tests. ADR 0005 has the results so far ("Virtual machine results so
+far", sixth run). The blocks below stand in the form in which they last passed,
+except for `SRC` in `lib.sh`: all of them, in this order, on both machines on
+2026-12-28, with the final units. There is no `b-v12` any more: `b-v17` and
+`b-v18` replace it.
+
+### The two machines
+
+| | `surma-test` | `surma-test-22` |
+|---|---|---|
+| Ubuntu | 24.04 | 22.04 |
+| systemd | 255 | 249 |
+| Linux | 6.8 | 5.15 |
+| `nft` | 1.0.9 | 1.0.2 |
+
+`surma-test` is the machine of "The virtual machine", above. The user approved
+`surma-test-22` on 2026-12-25, and what is installed in it on 2026-12-28. It is
+for these tests only. The whole-program tests, which run as root, belong to
+`surma-test` and CI (ADR 0005, U16).
+
+To create `surma-test-22`:
+
+1. Use the Lima file of "The virtual machine" with this image. Its SHA-256 is
+   that of the published `SHA256SUMS`; the signature of that file was not
+   verified:
+
+   ```yaml
+   images:
+     - location: "https://cloud-images.ubuntu.com/releases/jammy/release-20261213/ubuntu-22.04-server-cloudimg-arm64.img"
+       arch: aarch64
+       digest: "sha256:da58081ede3524e4807735659f93c34e5ca15a329a382f720bbc4ea0b7d3b0fb"
+   ```
+
+   ```bash
+   limactl start --name=surma-test-22 /path/to/surma-test-22.yaml
+   ```
+
+2. In the virtual machine, take the packages from Ubuntu's archive snapshot of
+   2026-12-14, so that the versions cannot drift. `apt --snapshot` does not work
+   here, because the image uses `ports.ubuntu.com`, which does not support it.
+   Instead, `/etc/apt/sources.list` names the snapshot itself, with nothing else
+   in the file:
+
+   ```
+   deb https://snapshot.ubuntu.com/ubuntu/20261214T000000Z jammy main universe
+   deb https://snapshot.ubuntu.com/ubuntu/20261214T000000Z jammy-updates main universe
+   deb https://snapshot.ubuntu.com/ubuntu/20261214T000000Z jammy-security main universe
+   ```
+
+   So that cloud-init does not write the old list again at a start,
+   `/etc/cloud/cloud.cfg.d/99-surma-test-apt.cfg` holds:
+
+   ```yaml
+   apt: {preserve_sources_list: true}
+   ```
+
+   Automatic upgrades are off:
+
+   ```bash
+   sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service
+   ```
+
+3. Install the packages. `nftables`, `libnftables1`, `libnftnl11` and `binutils`
+   are in the image already, at the versions that the command names for three of
+   them; 24 packages are new. If apt offers to change any other package, answer
+   no:
+
+   ```bash
+   sudo apt update
+   ```
+
+   ```bash
+   sudo apt install --no-install-recommends \
+     gcc=4:11.2.0-1ubuntu1 gcc-11=11.4.0-1ubuntu1~22.04.4 \
+     libc6-dev=2.35-0ubuntu3.19 binutils=2.38-4ubuntu2.14 \
+     nftables=1.0.2-1ubuntu3.1 libnftnl11=1.2.1-1build1
+   ```
+
+4. Install rustup and Rust with step 4 of "The virtual machine".
+
+The packages are verified by apt's archive signatures only.
+
+### Rules
+
+- Tell the user before starting a virtual machine, and why. Stop it afterwards.
+- **Every `sudo` below runs inside one of the two virtual machines and nowhere
+  else.** On the host nothing runs as root.
+- The rulesets are signed with a test key whose private half is public. They
+  must never be on a real host. All are in audit mode, so they do not cut the
+  connection to the machine.
+- Run the blocks in the order in which they stand here. The order is not that of
+  their numbers: `b-v8` comes before `b-v6`, and `b-v15` and `b-v16` before the
+  reboots.
+- **A block has passed only if its last line is `END OF BLOCK <name>` and no
+  line begins with `FAIL`.** Anything else is a failure, also if no `FAIL` is
+  printed. Lines that begin with `NOTE` only help to find the place; alone they
+  are not failures.
+- After a failure, keep the output and go on with "Clean-up". Do not repair and
+  repeat silently. A new attempt starts at "Prepare", with a new `~/e6`.
+- Whatever happens, finish with "Clean-up".
+- Keep all output. Do not publish host names or paths from it.
+
+### Prepare
+
+On the host, in the checkout, with `bash -eu`. If `mkdir` fails, `~/e6` exists
+already: stop and find out why. For the second machine, write `surma-test-22`
+instead of `surma-test`, here and below.
+
+```bash
+FIX=$(mktemp -d)
+go test ./internal/ruleset -run '^TestLargestRuleset$' -count=1 -saved-ruleset-dir="$FIX"
+limactl start surma-test
+limactl shell surma-test sh -c 'mkdir -m 700 "$HOME/e6"'
+limactl copy "$FIX"/ruleset-1.bin "$FIX"/ruleset-2.bin "$FIX"/audit.bin "$FIX"/1.pub "$FIX"/host-id "$FIX"/digests surma-test:e6/
+```
+
+Then open a shell with `limactl shell surma-test`. Save each block below in the
+virtual machine under the name in its heading, for example `~/e6/b-v3`, and
+`lib.sh` as `~/e6/lib.sh`. Block `b-1` builds the programs without a network, so
+fetch the crates first, in `agent/` of the checkout:
+
+```bash
+. ~/.cargo/env
+cargo fetch --locked
+```
+
+Run each block in a shell that has read `~/.cargo/env`. `b-1` does not find
+`cargo` otherwise:
+
+```bash
+. ~/.cargo/env
+bash -eu ~/e6/b-v3 > ~/e6/b-v3.out 2>&1; cat ~/e6/b-v3.out
+```
+
+### `lib.sh`: what the blocks share
+
+Fill in `SRC`, the checkout as the virtual machine sees it. In the first run it
+was a copy of the checkout in the home directory of the virtual machine.
+
+```bash
+set -Eeuo pipefail
+shopt -s inherit_errexit
+export LC_ALL=C
+SRC=/path/to/Surma
+E=$HOME/e6
+P=$SRC/agent/packaging
+BLOCK=$(basename "$0")
+DONE=0
+UNITS="surma.target surma-helper.socket surma-helper.service surma-agent.service surma-host-id.service"
+HS=surma-helper.service; AS=surma-agent.service; IS=surma-host-id.service
+RESTORED='answer phase=restore operation=SYNC_COMMIT status=0 reason=0 detail=0'
+RELOADED='answer phase=reload operation=SYNC_COMMIT status=0 reason=0 detail=0'
+
+# ---- failing: never call fail or wait_for inside $( ), it would end only the subshell
+trap 'echo "NOTE: $BLOCK line $LINENO (called from ${BASH_LINENO[*]}): $BASH_COMMAND" >&2' ERR
+trap 'rc=$?; if [ "$DONE" != 1 ]; then echo "FAIL: $BLOCK stopped before its end, status $rc"; [ "$rc" != 0 ] || exit 1; fi' EXIT
+end() { DONE=1; echo "END OF BLOCK $BLOCK"; }
+fail() { echo "FAIL: $BLOCK: $*"; exit 1; }
+same() { [ "$1" = "$2" ] || fail "$3: '$1', expected '$2'"; }
+differ() { { [ -n "$1" ] && [ "$1" != "$2" ]; } || fail "$3 did not change: '$1'"; }
+rc_is() { # expected exit status, then a command
+  local want=$1 r=0; shift
+  "$@" >/dev/null 2>&1 || r=$?
+  [ "$r" = "$want" ] || fail "status $r, expected $want: $*"
+}
+
+# ---- waiting
+try_for() { # seconds, then a command
+  local left=$(($1 * 4)); shift
+  until "$@" >/dev/null 2>&1; do
+    left=$((left - 1)); [ "$left" -gt 0 ] || return 1
+    sleep 0.25
+  done
+}
+wait_for() { local s=$1; shift; try_for "$s" "$@" || fail "not within $s s: $*"; }
+
+# ---- files
+absent() {
+  same "$(sudo sh -c 'if [ -e "$1" ] || [ -L "$1" ]; then echo yes; else echo no; fi' sh "$1")" no "$1 exists"
+}
+is() { same "$(sudo stat -c '%U:%G %a' "$1")" "$2" "$1"; }
+
+# ---- units
+prop() { systemctl show "$1" -p "$2" --value; }
+prop_is() { [ "$(prop "$1" "$2")" = "$3" ]; }
+inactive() { case "$(prop "$1" ActiveState)" in inactive | failed) return 0 ;; *) return 1 ;; esac; }
+pid_of() { local p; p=$(prop "$1" MainPID) && [ "$p" -gt 0 ] && echo "$p"; }
+cgdir() { local g; g=$(prop "$1" ControlGroup) && [ -n "$g" ] && echo "/sys/fs/cgroup$g"; }
+failed_units() { systemctl --failed --no-legend --plain | awk '{print $1}' | sort; }
+failed_as_before() { local f; f=$(failed_units) && [ "$f" = "$(cat "$E/failed-before")" ]; }
+stop_all() {
+  local u
+  sudo systemctl stop surma.target
+  for u in surma-helper.socket $HS $AS; do wait_for 20 inactive "$u"; done
+}
+
+# ---- journal: cur writes a line of its own and prints its cursor
+cur() {
+  local id out i
+  sleep 1
+  id=$(cat /proc/sys/kernel/random/uuid)
+  logger -t e6 -- "$id"
+  for i in $(seq 40); do
+    out=$(sudo journalctl -b -t e6 -n 1 -o cat --show-cursor --no-pager)
+    case "$out" in "$id"*) sed -n 's/^-- cursor: //p' <<<"$out"; return 0 ;; esac
+    sleep 0.25
+  done
+  return 1
+}
+lines() { sudo journalctl --cursor="$1" -u "$2" -o cat --no-pager; }
+has() { local l; l=$(lines "$1" "$2") && grep -Fx -- "$3" <<<"$l"; }
+has_part() { local l; l=$(lines "$1" "$2") && grep -F -- "$3" <<<"$l"; }
+hasnt() {
+  local l
+  sudo journalctl --sync
+  l=$(lines "$1" "$2") || fail "cannot read the journal of $2"
+  if grep -F -- "$3" <<<"$l"; then fail "$2 logged: $3"; fi
+}
+boot_log() { sudo journalctl -b -u "$1" -o cat --no-pager; }
+boot_has() { local l; l=$(boot_log "$1") && grep -Fx -- "$2" <<<"$l"; }
+boot_has_part() { local l; l=$(boot_log "$1") && grep -F -- "$2" <<<"$l"; }
+
+# ---- the table
+table() { sudo nft list table inet surma; }
+no_table() {
+  local t
+  t=$(sudo nft list tables) || return 1
+  case "$t" in *'table inet surma'*) return 1 ;; *) return 0 ;; esac
+}
+drop_table() { no_table || sudo nft delete table inet surma; no_table || fail "table still there"; }
+marker() { table | grep -o 'surma1 g=[0-9]* s=[0-9]* m=[ae] f=[01] d=[0-9a-f]*' | sort -u; }
+gen_of() { awk -v f="$1" '$1 == f {print $2}' "$E/digests"; }
+digest_of() { awk -v f="$1" '$1 == f {print $3}' "$E/digests"; }
+want() { awk -v f="$1" '$1 == f {print "surma1 g=" $2 " s=1 m=a f=0 d=" $3}' "$E/digests"; }
+marker_is() { local w; w=$(want "$1") && [ -n "$w" ] && [ "$(marker)" = "$w" ]; }
+handle() {
+  sudo nft -j list tables | python3 -I -c 'import json, sys
+for o in json.load(sys.stdin)["nftables"]:
+    t = o.get("table", {})
+    if (t.get("family"), t.get("name")) == ("inet", "surma"): print(t["handle"])'
+}
+new_handle() { local h; h=$(handle) && [ -n "$h" ] && [ "$h" != "$1" ]; }
+put() {
+  sudo install -o surma-agent -g surma-agent -m 0600 "$E/$1" /var/lib/surma/ruleset.bin.e6
+  sudo mv -T /var/lib/surma/ruleset.bin.e6 /var/lib/surma/ruleset.bin
+}
+
+# ---- nothing of ours is there
+nothing_there() {
+  local p u n l
+  for p in /etc/surma /run/surma /var/lib/surma /usr/lib/surma /usr/lib/sysusers.d/surma.conf \
+           /usr/lib/tmpfiles.d/surma.conf /usr/lib/modules-load.d/surma.conf; do absent "$p"; done
+  for u in $UNITS; do absent "/usr/lib/systemd/system/$u"; done
+  l=$(sudo find /etc/systemd/system -name '*surma*')
+  same "$l" "" "in /etc/systemd/system"
+  for n in surma-agent surma-helper; do rc_is 2 getent passwd "$n"; done
+  for n in surma surma-agent surma-helper; do rc_is 2 getent group "$n"; done
+  for n in surma-agent surma-helper surma-host-id; do rc_is 1 pgrep -x "$n"; done
+  no_table || fail "table inet surma exists, or the tables cannot be listed"
+}
+
+# ---- crash files
+crash_new() { { ls -A /var/crash 2>/dev/null || true; } | sort | comm -13 "$E/crash-before" -; }
+remove_control_crash() {
+  local f l
+  l=$(crash_new) || return 1
+  while IFS= read -r f; do
+    if [[ "$f" =~ ^_usr_bin_sleep\.[0-9]+\.crash$ ]]; then
+      sudo rm -- "/var/crash/$f" </dev/null || return 1
+    fi
+  done <<<"$l"
+}
+
+# ---- boots
+reboot_now() { cat /proc/sys/kernel/random/boot_id > "$E/boot"; end; sync; sudo systemctl reboot; }
+rebooted() {
+  [ -s "$E/boot" ] || fail "no boot ID from before"
+  differ "$(cat /proc/sys/kernel/random/boot_id)" "$(cat "$E/boot")" "the boot ID"
+}
+booted() {
+  local j
+  rebooted
+  timeout 120 systemctl is-system-running --wait || true
+  wait_for 90 prop_is network-pre.target ActiveState active
+  j=$(sudo journalctl -b -o cat --no-pager)
+  [ -n "$j" ] || fail "no journal of this boot"
+  if grep -i 'ordering cycle' <<<"$j"; then fail "ordering cycle"; fi
+  try_for 10 failed_as_before || { failed_units; fail "failed units differ from those before the run"; }
+}
+
+# ---- the folders, as the package will make them: each only if it is missing
+missing_dir() {
+  if sudo test -e "$1" || sudo test -L "$1"; then return 0; fi
+  sudo install -d -o root -g "$2" -m 0750 "$1"
+}
+make_missing() {
+  missing_dir /etc/surma surma
+  missing_dir /etc/surma/identity surma
+  missing_dir /etc/surma/ruleset-keys surma-helper
+}
+```
+
+### `b-0`: nothing of Surma is there
+
+If this block fails, something on the machine is not the run's own. The clean-up
+then removes nothing.
+
+```bash
+. "$HOME/e6/lib.sh"
+[ ! -e "$E/block0-passed" ] || fail "an earlier run was not cleaned up"
+[ -d "$P/systemd" ] || fail "SRC is wrong"
+nothing_there
+{ systemctl is-enabled nftables.service || true; } > "$E/nftables-before"
+{ ls -A /var/crash 2>/dev/null || true; } | sort > "$E/crash-before"
+failed_units > "$E/failed-before"; cat "$E/failed-before"
+{ uname -rm; systemctl --version; cat /proc/sys/kernel/core_pattern; free -m; nft --version; python3 --version; } > "$E/system"
+cat "$E/system"
+touch "$E/block0-passed"      # last: the clean-up acts only if this exists
+end
+```
+
+### `b-pre`: configured before the installation
+
+The first of the two orders of ADR 0005, D2: the groups and `/etc/surma` exist
+before the package does its work. The block removes them again.
+
+```bash
+. "$HOME/e6/lib.sh"
+[ -e "$E/block0-passed" ] || fail "block 0 has not passed"
+gids() { getent group surma surma-agent surma-helper | cut -d: -f1,3; }
+for n in surma surma-agent surma-helper; do sudo groupadd --system $n; done
+sudo install -d -o root -g surma -m 0750 /etc/surma
+printf 'e6 kept\n' | sudo tee /etc/surma/surma.conf
+sudo chown root:surma /etc/surma/surma.conf
+sudo chmod 0640 /etc/surma/surma.conf
+g=$(gids); d=$(sudo stat -c '%i %U:%G %a' /etc/surma)
+sudo systemd-sysusers "$P/sysusers.d/surma.conf"
+same "$(gids)" "$g" "the groups"
+for n in surma-agent surma-helper; do same "$(id -gn $n)" $n "main group of $n"; done
+make_missing
+same "$(sudo stat -c '%i %U:%G %a' /etc/surma)" "$d" /etc/surma
+same "$(sudo cat /etc/surma/surma.conf)" 'e6 kept' surma.conf
+is /etc/surma/identity 'root:surma 750'
+is /etc/surma/ruleset-keys 'root:surma-helper 750'
+sudo rm -rf /etc/surma
+for n in surma-agent surma-helper; do sudo userdel $n; done
+for n in surma-agent surma-helper surma; do if getent group $n >/dev/null; then sudo groupdel $n; fi; done
+nothing_there
+end
+```
+
+### `b-1`: build and install
+
+The second order: the package first. No package exists yet (#55), so the block
+does its work by hand.
+
+```bash
+. "$HOME/e6/lib.sh"
+[ -e "$E/block0-passed" ] || fail "block 0 has not passed"
+export CARGO_TARGET_DIR="$HOME/surma-target"
+cd "$SRC/agent"
+cargo build --locked --offline --release -p surma-agent -p surma-helper -p surma-host-id
+B=$CARGO_TARGET_DIR/release
+sudo install -d -o root -g root -m 0755 /usr/lib/surma
+sudo install -o root -g root -m 0755 "$B/surma-agent" "$B/surma-helper" "$B/surma-host-id" /usr/lib/surma/
+for u in $UNITS; do sudo install -o root -g root -m 0644 "$P/systemd/$u" "/usr/lib/systemd/system/$u"; done
+sudo install -o root -g root -m 0644 "$P/sysusers.d/surma.conf" /usr/lib/sysusers.d/surma.conf
+sudo install -o root -g root -m 0644 "$P/tmpfiles.d/surma.conf" /usr/lib/tmpfiles.d/surma.conf
+sudo install -o root -g root -m 0644 "$P/modules-load.d/surma.conf" /usr/lib/modules-load.d/surma.conf
+sudo systemd-sysusers /usr/lib/sysusers.d/surma.conf
+sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/surma.conf
+make_missing
+sudo systemctl daemon-reload
+sudo systemctl enable surma.target surma-helper.service surma-agent.service
+for u in $UNITS; do
+  cmp "$P/systemd/$u" "/usr/lib/systemd/system/$u"
+  same "$(prop "$u" NeedDaemonReload)" no "$u NeedDaemonReload"
+done
+for u in surma.target $HS $AS; do same "$(systemctl is-enabled "$u")" enabled "$u"; done
+id surma-agent; id surma-helper
+end
+```
+
+### `b-v1`: systemd understands the units
+
+A control with an unknown setting shows that `verify` would report one. On
+22.04 it also reports Ubuntu's own `snapd.service`, which uses a setting that
+systemd 249 does not know. That file is left out.
+
+```bash
+. "$HOME/e6/lib.sh"
+files=""; for u in $UNITS; do files="$files /usr/lib/systemd/system/$u"; done
+r=0; systemd-analyze verify $files > "$E/v1-verify" 2>&1 || r=$?
+cat "$E/v1-verify"; echo "verify: status $r"          # record
+mkdir "$E/bad"
+sed 's/^\[Service\]$/&\nE6Unknown=1/' "$P/systemd/$AS" > "$E/bad/$AS"
+o=$(systemd-analyze verify "$E/bad/$AS" 2>&1 || true)
+grep -F E6Unknown <<<"$o" || fail "the control was not reported"
+r=0; grep -v '/snapd\.service:' "$E/v1-verify" > "$E/v1-ours" || r=$?   # Ubuntu's own unit, 22.04
+[ "$r" -le 1 ] || fail "grep status $r"
+rc_is 1 grep -Ei 'unknown (key|section|lvalue)|failed to parse|invalid' "$E/v1-ours"
+end
+```
+
+### `b-v2`: the directories, and that nothing resets them
+
+```bash
+. "$HOME/e6/lib.sh"
+is /etc/surma 'root:surma 750'
+is /etc/surma/identity 'root:surma 750'
+is /etc/surma/ruleset-keys 'root:surma-helper 750'
+is /run/surma 'root:root 755'
+# nothing resets a folder that exists
+sudo chown root:root /etc/surma/identity
+sudo chmod 0777 /etc/surma/identity
+sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/surma.conf
+make_missing
+is /etc/surma/identity 'root:root 777'
+sudo chown root:surma /etc/surma/identity
+sudo chmod 0750 /etc/surma/identity
+is /etc/surma/identity 'root:surma 750'
+end
+```
+
+### `b-v3`: configured, without a token
+
+```bash
+. "$HOME/e6/lib.sh"
+mkdir "$E/conf"; cd "$E/conf"
+printf '[controller]\naddresses = 10.46.10.5, 2001:db8:46:10::5\nstream_port = 9443\nenrollment_port = 9444\n' > surma.conf
+printf '[controller]\nendpoint = surma.example.com\n' > agent.conf
+printf '[timers]\nboot_wait_limit = 30\n' > helper.conf
+printf '[failsafe]\nallow_ssh_from = 10.46.99.0/24\n' > failsafe.conf
+printf 'e6 dummy\n' > ca.pem; printf 'e6 dummy\n' > bootstrap-token
+sudo install -o root -g surma -m 0640 surma.conf /etc/surma/surma.conf
+sudo install -o root -g surma-agent -m 0640 agent.conf /etc/surma/agent.conf
+sudo install -o root -g surma-agent -m 0640 ca.pem /etc/surma/ca.pem
+sudo install -o root -g surma-helper -m 0640 helper.conf /etc/surma/helper.conf
+sudo install -o root -g surma-helper -m 0640 failsafe.conf /etc/surma/failsafe.conf
+sudo install -o root -g surma-helper -m 0640 "$E/1.pub" /etc/surma/ruleset-keys/1.pub
+c=$(cur)
+sudo systemctl start surma.target
+wait_for 30 has "$c" $AS 'answer phase=startup_complete:no_ruleset operation=STARTUP_COMPLETE status=0 reason=0 detail=0'
+wait_for 10 has "$c" $HS 'host_id_unusable file=host-id kind=missing errno=0'
+wait_for 10 prop_is $HS ActiveState active
+wait_for 10 prop_is $AS ActiveState active
+[ "$(prop $IS ConditionTimestampMonotonic)" -gt 0 ] || fail "the condition was not looked at"
+same "$(prop $IS ConditionResult)" no ConditionResult
+same "$(prop $IS ExecMainStartTimestampMonotonic)" 0 "surma-host-id ran"
+absent /etc/surma/identity/host-id
+is /var/lib/surma 'surma-agent:surma-agent 700'
+end
+```
+
+### `b-v4`: the host ID is created
+
+```bash
+. "$HOME/e6/lib.sh"
+stop_all
+l=$(sudo find /var/lib/surma -mindepth 1)
+same "$l" "" "in /var/lib/surma"
+sudo install -o root -g surma-agent -m 0640 "$E/conf/bootstrap-token" /etc/surma/bootstrap-token
+c=$(cur)
+sudo systemctl start surma.target
+wait_for 40 has "$c" $IS 'host_id_created'
+wait_for 40 prop_is $HS ActiveState active
+same "$(prop $IS Result)" success Result
+same "$(prop $IS ExecMainStatus)" 0 ExecMainStatus
+f=$(prop $IS SystemCallFilter); echo "filter: $f"; [ -n "$f" ] || fail "no filter"
+is /etc/surma/identity/host-id 'root:surma 640'
+same "$(sudo stat -c '%s %h' /etc/surma/identity/host-id)" '37 1' "size and links"
+sudo grep -Ex '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}' /etc/surma/identity/host-id || fail "not a version 4 UUID"
+absent /etc/surma/identity/.host-id.new
+[ "$(prop $HS ExecMainStartTimestampMonotonic)" -gt "$(prop $IS ExecMainExitTimestampMonotonic)" ] || fail "the Helper started first"
+wait_for 20 has "$c" $HS 'connected'
+hasnt "$c" $HS 'host_id_unusable'
+end
+```
+
+### `b-v5`: the lock, a missing `identity/`, a supplied ID
+
+```bash
+. "$HOME/e6/lib.sh"
+stop_all
+sudo rm /etc/surma/identity/host-id
+sudo systemctl reset-failed $IS || true
+sudo systemd-run --unit=e6-lock flock /etc/surma/identity sleep 120
+held() { local r=0; sudo flock -n -E 75 /etc/surma/identity true || r=$?; [ "$r" = 75 ]; }
+wait_for 5 held
+c=$(cur)
+sudo systemctl start surma.target
+wait_for 30 has "$c" $IS 'host_id_not_created errno=11'
+wait_for 10 prop_is $IS ExecMainStatus 14
+wait_for 30 has "$c" $HS 'host_id_unusable file=host-id kind=missing errno=0'
+wait_for 30 prop_is $HS ActiveState active
+absent /etc/surma/identity/host-id
+held || fail "the lock was not held to the end"
+sudo systemctl stop e6-lock.service
+
+stop_all
+sudo systemctl reset-failed $IS
+sudo mv /etc/surma/identity /etc/surma/identity.e6
+c=$(cur)
+sudo systemctl start surma.target
+wait_for 30 prop_is $IS ExecMainStatus 226
+wait_for 30 has "$c" $HS 'host_id_unusable file=identity kind=missing errno=0'
+wait_for 30 prop_is $HS ActiveState active
+stop_all
+sudo mv /etc/surma/identity.e6 /etc/surma/identity
+sudo systemctl reset-failed $IS
+
+sudo install -o root -g surma -m 0640 "$E/host-id" /etc/surma/identity/host-id
+before=$(prop $IS ConditionTimestampMonotonic)
+c=$(cur)
+sudo systemctl start surma.target
+wait_for 30 has "$c" $HS 'connected'
+[ "$(prop $IS ConditionTimestampMonotonic)" -gt "$before" ] || fail "the condition was not looked at again"
+same "$(prop $IS ConditionResult)" no ConditionResult
+hasnt "$c" $HS 'host_id_unusable'
+sudo cmp "$E/host-id" /etc/surma/identity/host-id
+end
+```
+
+### `b-v8`: a saved ruleset is restored
+
+`b-v6` and `b-v7` need the restored ruleset, so this block comes before them.
+
+```bash
+. "$HOME/e6/lib.sh"
+stop_all
+drop_table
+put audit.bin
+c=$(cur)
+sudo systemctl start surma.target
+wait_for 30 has "$c" $AS "$RESTORED"
+wait_for 10 marker_is audit.bin
+t=$(table); u=$(id -u surma-agent)
+grep -E "skuid $u( |\$)" <<<"$t" || fail "the Agent's UID is not in the rules"
+wait_for 10 prop_is $HS StatusText 'protected, surma-agent connected'
+end
+```
+
+### `b-v6`: identity, privileges, limits, descriptors
+
+```bash
+. "$HOME/e6/lib.sh"
+H=$(pid_of $HS); A=$(pid_of $AS)
+field() { sudo sed -n "s/^$2:[[:space:]]*//p" "/proc/$1/status" | tr -s '\t ' ' ' | sed 's/ $//'; }
+fds() { sudo ls "/proc/$1/fd" | wc -l; }
+check() { # pid, user, permitted sets
+  local u g extra gs s
+  u=$(id -u "$2"); g=$(id -g "$2"); extra=$(getent group surma | cut -d: -f3)
+  gs=$(printf '%s\n' "$g" "$extra" | sort -n | xargs)
+  same "$(field "$1" Uid)" "$u $u $u $u" "$2 Uid"
+  same "$(field "$1" Gid)" "$g $g $g $g" "$2 Gid"
+  same "$(field "$1" Groups)" "$gs" "$2 Groups"
+  same "$(field "$1" NoNewPrivs)" 1 "$2 NoNewPrivs"
+  for s in CapEff CapPrm CapBnd; do same "$(field "$1" $s)" "$3" "$2 $s"; done
+  for s in CapInh CapAmb; do same "$(field "$1" $s)" 0000000000000000 "$2 $s"; done
+  sudo grep -E '^Max open files +64 +64 ' "/proc/$1/limits" || fail "$2: open files"
+  sudo grep -E '^Max core file size +0 +0 ' "/proc/$1/limits" || fail "$2: core size"
+  sudo ls -l "/proc/$1/fd"
+}
+check "$H" surma-helper 0000000000001000
+check "$A" surma-agent 0000000000000000
+hd=$(cgdir $HS); ad=$(cgdir $AS)
+same "$(cat "$hd/pids.max") $(cat "$hd/pids.current")" '4 1' "Helper tasks"
+same "$(cat "$ad/pids.max") $(cat "$ad/pids.current")" '8 2' "Agent tasks"
+same "$(fds "$H")" 8 "Helper descriptors"
+same "$(fds "$A")" 4 "Agent descriptors"
+l=$(sudo ls "/proc/$H/fd")
+for f in $l; do
+  case "$(sudo readlink "/proc/$H/fd/$f")" in socket:*) ;; *) fail "Helper descriptor $f" ;; esac
+done
+same "$(sudo readlink "/proc/$A/fd/0")" /dev/null "Agent standard input"
+
+sudo systemctl stop $AS
+wait_for 10 prop_is $HS StatusText 'protected, waiting for surma-agent'
+cat > "$E/fds.py" <<'EOF'
+import array, os, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+s.settimeout(5)
+s.connect("/run/surma/helper.sock")
+fds = array.array("i", [os.open("/dev/null", os.O_RDONLY) for _ in range(8)])
+s.sendmsg([bytes(30)], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
+r = s.recv(512)
+if len(r) < 34 or r[30] == 0:
+    sys.exit("unexpected answer: " + r.hex())
+print("refused with status", r[30])
+EOF
+c=$(cur)
+sudo runuser -u surma-agent -- python3 -I - < "$E/fds.py"
+wait_for 10 has_part "$c" $HS 'connection_ended reason='
+same "$(fds "$H")" 7 "Helper descriptors without a connection"
+same "$(pid_of $HS)" "$H" "Helper process"
+hasnt "$c" $HS 'accept_failed'
+sudo systemctl start $AS
+wait_for 30 prop_is $HS StatusText 'protected, surma-agent connected'
+end
+```
+
+### `b-v7`: who can read and connect
+
+```bash
+. "$HOME/e6/lib.sh"
+S=/run/surma/helper.sock
+is /run/surma 'root:root 755'; is $S 'surma-agent:surma-agent 600'
+reads() { # user, yes or no, files
+  local u=$1 w=$2 f out got; shift 2
+  for f in "$@"; do
+    sudo test -s "$f" || fail "$f is missing or empty"
+    if out=$(sudo runuser -u "$u" -- cat "$f" 2>&1 >/dev/null); then got=yes; else got=no; fi
+    same "$got" "$w" "$u reads $f"
+    if [ "$w" = no ]; then case "$out" in *'Permission denied'*) ;; *) fail "$u $f: $out" ;; esac; fi
+  done
+}
+C=/etc/surma
+BOTH="$C/surma.conf $C/identity/host-id"
+AG="$C/agent.conf $C/ca.pem $C/bootstrap-token /var/lib/surma/ruleset.bin"
+HE="$C/helper.conf $C/failsafe.conf $C/ruleset-keys/1.pub"
+reads surma-agent yes $BOTH $AG;  reads surma-agent no $HE
+reads surma-helper yes $BOTH $HE; reads surma-helper no $AG
+reads nobody no $BOTH $AG $HE
+conn='import socket; s=socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); s.connect("/run/surma/helper.sock"); print("connected")'
+o=$(sudo runuser -u surma-agent -- python3 -I -c "$conn")
+same "$o" connected "surma-agent connects"
+for n in surma-helper nobody; do
+  o=$(sudo runuser -u $n -- python3 -I -c "$conn" 2>&1 || true)
+  grep -F PermissionError <<<"$o" || fail "$n was not refused: $o"
+done
+i=$(sudo stat -c %i $S)
+for n in surma-agent surma-helper nobody; do
+  o=$(sudo runuser -u $n -- unlink $S 2>&1 || true)
+  grep -F 'Permission denied' <<<"$o" || fail "$n: unlink: $o"
+done
+same "$(sudo stat -c %i $S)" "$i" "the socket"
+end
+```
+
+### `b-v9`: the commands of ADR 0005, D3
+
+```bash
+. "$HOME/e6/lib.sh"
+inv() { prop "$1" InvocationID; }
+m=$(marker); [ -n "$m" ] || fail "no table"
+
+c=$(cur); sudo systemctl stop surma-helper.service; sleep 30
+for u in $HS surma-helper.socket; do inactive $u || fail "$u runs"; done
+has_part "$c" $AS 'connect_failed errno=' || fail "the Agent did not try"
+same "$(marker)" "$m" "rules after the stop"
+c=$(cur); sudo systemctl start surma-helper.service
+wait_for 30 has "$c" $AS "$RELOADED"
+
+h=$(inv $HS); a=$(inv $AS); c=$(cur); sudo systemctl restart surma-agent.service
+wait_for 30 has "$c" $HS 'connected'
+same "$(inv $HS)" "$h" "Helper"; differ "$(inv $AS)" "$a" "Agent"
+
+sudo systemctl stop surma-agent.service; sleep 10
+inactive $AS || fail "the Agent runs"; same "$(inv $HS)" "$h" "Helper"
+c=$(cur); sudo systemctl start surma-agent.service; wait_for 30 has "$c" $HS 'connected'
+same "$(inv $HS)" "$h" "Helper"
+
+stop_all; same "$(marker)" "$m" "rules after the stop of the target"
+c=$(cur); sudo systemctl start surma.target; wait_for 30 has "$c" $AS "$RELOADED"
+sudo systemctl stop surma-helper.service
+c=$(cur); sudo systemctl start surma.target; wait_for 30 has "$c" $AS "$RELOADED"
+h=$(inv $HS); a=$(inv $AS); c=$(cur); sudo systemctl restart surma.target
+wait_for 30 has "$c" $AS "$RELOADED"
+differ "$(inv $HS)" "$h" "Helper"; differ "$(inv $AS)" "$a" "Agent"
+
+sudo systemctl stop surma-agent.service; h=$(inv $HS)
+sudo systemctl try-restart surma-helper.service surma-agent.service; sleep 10
+differ "$(inv $HS)" "$h" "Helper"; inactive $AS || fail "try-restart started the Agent"
+c=$(cur); sudo systemctl start surma-agent.service; wait_for 30 has "$c" $AS "$RELOADED"
+end
+```
+
+### `b-v10`: hang and crash
+
+```bash
+. "$HOME/e6/lib.sh"
+new_pid() { local p; p=$(pid_of "$1") && [ "$p" != "$2" ]; }
+frozen() { sudo grep -E '^State:[[:space:]]+T' "/proc/$1/status"; }
+
+H=$(pid_of $HS); A=$(pid_of $AS); c=$(cur)
+sudo kill -STOP "$H"
+wait_for 2 frozen "$H"
+wait_for 60 has_part "$c" $HS 'Watchdog timeout'
+wait_for 30 new_pid $HS "$H"
+wait_for 30 has "$c" $AS "$RELOADED"
+same "$(pid_of $AS)" "$A" "Agent after the Helper's hang"
+
+H=$(pid_of $HS); rh=$(prop $HS NRestarts); c=$(cur)
+sudo kill -KILL "$H"
+wait_for 20 new_pid $HS "$H"
+wait_for 30 has "$c" $AS "$RELOADED"
+same "$(prop $HS NRestarts)" $((rh + 1)) "Helper restarts"
+same "$(pid_of $AS)" "$A" "Agent"
+
+H=$(pid_of $HS); ra=$(prop $AS NRestarts); c=$(cur)
+sudo kill -KILL "$A"
+wait_for 20 new_pid $AS "$A"
+wait_for 30 has "$c" $HS 'connected'
+same "$(prop $AS NRestarts)" $((ra + 1)) "Agent restarts"
+same "$(pid_of $HS)" "$H" "Helper"
+end
+```
+
+### `b-v15`: wrong owner, group or permissions
+
+The rule of ADR 0005, D2. The comment "VARIANT A" near the end is from the plan of
+the run. It means the exception for `agent.conf`, which the user approved (U17).
+
+```bash
+. "$HOME/e6/lib.sh"
+C=/etc/surma
+SG=$(getent group surma | cut -d: -f3)
+HG=$(getent group surma-helper | cut -d: -f3)
+AG=$(getent group surma-agent | cut -d: -f3)
+m=$(marker); [ -n "$m" ] || fail "no table"
+more_restarts() { [ "$(prop "$1" NRestarts)" -gt "$2" ]; }
+status_shows() { local s; s=$(sudo systemctl status --no-pager -l -n 20 "$1" || true); grep -F -- "$2" <<<"$s"; }
+refuses() { # path, found, expected, units, then the fault
+  local p=$1 found=$2 want=$3 units=$4 own mode c u n; shift 4
+  own=$(sudo stat -c '%U:%G' "$p"); mode=$(sudo stat -c '%a' "$p")
+  stop_all
+  sudo "$@" "$p"
+  c=$(cur)
+  sudo systemctl start surma.target || true
+  for u in $units; do
+    wait_for 30 has "$c" "$u" "wrong_permissions path=$p $found $want"
+    wait_for 10 has "$c" "$u" 'exit name=Configuration code=11'
+    wait_for 10 status_shows "$u" 'status=11'
+    n=$(prop "$u" NRestarts); wait_for 20 more_restarts "$u" "$n"
+  done
+  same "$(marker)" "$m" "the rules in the kernel"
+  sudo chown "$own" "$p"
+  sudo chmod "$mode" "$p"
+  wait_for 40 has "$c" $AS "$RELOADED"
+  echo "CASE DONE $p"
+}
+like_root='chown root:root "$1" && chmod 0600 "$1"'
+refuses $C "owner=0 group=$SG mode=0755" "expected_owner=0 expected_group=$SG expected_mode=0750" "$HS $AS" chmod 0755
+refuses $C/surma.conf "owner=0 group=0 mode=0600" "expected_owner=0 expected_group=$SG expected_mode=0640" "$HS $AS" sh -c "$like_root" sh
+refuses $C/helper.conf "owner=0 group=$HG mode=0600" "expected_owner=0 expected_group=$HG expected_mode=0640" $HS chmod 0600
+refuses $C/ruleset-keys/1.pub "owner=0 group=$HG mode=0644" "expected_owner=0 expected_group=$HG expected_mode=0640" $HS chmod 0644
+refuses $C/identity "owner=0 group=$SG mode=0770" "expected_owner=0 expected_group=$SG expected_mode=0750" $HS chmod 0770
+refuses $C/identity/host-id "owner=0 group=0 mode=0640" "expected_owner=0 expected_group=$SG expected_mode=0640" $HS chown root:root
+
+# VARIANT A (question 1 is yes): agent.conf does not stop the Network Agent
+stop_all
+sudo chmod 0644 $C/agent.conf
+c=$(cur); sudo systemctl start surma.target
+wait_for 30 has "$c" $AS "wrong_permissions path=$C/agent.conf owner=0 group=$AG mode=0644 expected_owner=0 expected_group=$AG expected_mode=0640"
+wait_for 10 has "$c" $AS 'no_controller_contact'
+wait_for 30 has "$c" $AS "$RELOADED"
+sudo chmod 0640 $C/agent.conf
+sudo systemctl restart surma-agent.service
+wait_for 30 prop_is $HS StatusText 'protected, surma-agent connected'
+end
+```
+
+### `b-v16`: rules restored without a usable `agent.conf`
+
+`b-v15` leaves the rules in the kernel, so there the Network Agent only reloads
+them. Here the table is deleted first, and the Network Agent must restore it.
+
+```bash
+. "$HOME/e6/lib.sh"
+C=/etc/surma
+AG=$(getent group surma-agent | cut -d: -f3)
+stop_all; drop_table
+sudo chmod 0644 $C/agent.conf
+c=$(cur); sudo systemctl start surma.target
+wait_for 30 has "$c" $AS "wrong_permissions path=$C/agent.conf owner=0 group=$AG mode=0644 expected_owner=0 expected_group=$AG expected_mode=0640"
+wait_for 10 has "$c" $AS 'no_controller_contact'
+wait_for 30 has "$c" $AS "$RESTORED"
+[ -n "$(marker)" ] || fail "no table"
+sudo chmod 0640 $C/agent.conf
+sudo systemctl restart surma-agent.service
+wait_for 30 prop_is $HS StatusText 'protected, surma-agent connected'
+end
+```
+
+### `b-v11a1` to `b-v11d2`: four boots
+
+Each boot has two blocks: one before it, one after it. After a boot, open a new
+shell with `limactl shell surma-test`. If Lima does not reconnect, run
+`limactl stop surma-test` and `limactl start surma-test` on the host; that is a
+boot as well.
+
+`booted` compares the failed units with those before the run. In all four boots
+the list must be the same. In boot c the two services are not in it: they wait
+for their next restart.
+
+**`b-v11a1`, everything in place**
+
+```bash
+. "$HOME/e6/lib.sh"
+reboot_now
+```
+
+**`b-v11a2`**
+
+```bash
+. "$HOME/e6/lib.sh"
+booted
+wait_for 40 boot_has $AS "$RESTORED"
+wait_for 10 prop_is $HS ActiveState active
+marker_is audit.bin || fail "the rules are not those of audit.bin"
+l=$(boot_log $HS)
+grep -Fx connected <<<"$l" || fail "the Helper's journal is not complete"
+if grep -F boot_wait_limit_reached <<<"$l"; then fail "the boot waited for its limit"; fi
+t=$(prop $HS ActiveEnterTimestampMonotonic)
+[ "$t" -gt 0 ] || fail "the Helper was never active"
+[ "$t" -lt "$(prop network-pre.target ActiveEnterTimestampMonotonic)" ] || fail "the network came first"
+[ "$(prop systemd-modules-load.service ExecMainExitTimestampMonotonic)" -gt 0 ] || fail "the modules were not loaded"
+[ "$(prop systemd-modules-load.service ExecMainExitTimestampMonotonic)" -lt "$(prop $HS ExecMainStartTimestampMonotonic)" ] || fail "the modules came later"
+end
+```
+
+**`b-v11b1`, without the Network Agent**
+
+```bash
+. "$HOME/e6/lib.sh"
+sudo systemctl disable surma-agent.service
+reboot_now
+```
+
+**`b-v11b2`**
+
+```bash
+. "$HOME/e6/lib.sh"
+booted
+same "$(prop $AS ExecMainStartTimestampMonotonic)" 0 "the Agent ran"
+wait_for 60 boot_has $HS 'boot_wait_limit_reached protected=0'
+n=$(prop network-pre.target ActiveEnterTimestampMonotonic); s=$(prop $HS ExecMainStartTimestampMonotonic)
+[ "$s" -gt 0 ] || fail "the Helper did not start"
+d=$(((n - s) / 1000000)); echo "the network waited $d s"
+{ [ "$d" -ge 29 ] && [ "$d" -le 40 ]; } || fail "delay"
+no_table || fail "there is a table"
+sudo systemctl enable surma-agent.service
+end
+```
+
+**`b-v11c1`, a mistake in `surma.conf`**
+
+```bash
+. "$HOME/e6/lib.sh"
+echo 'e6_wrong = 1' | sudo tee -a /etc/surma/surma.conf
+reboot_now
+```
+
+**`b-v11c2`**
+
+```bash
+. "$HOME/e6/lib.sh"
+booted
+wait_for 20 boot_has_part $HS 'input_error file=surma.conf kind=unknown_key'
+wait_for 20 boot_has $HS 'exit name=Configuration code=11'
+n=$(prop $HS NRestarts); sleep 15
+[ "$(prop $HS NRestarts)" -gt "$n" ] || fail "no retries"
+no_table || fail "there is a table"
+c=$(cur)
+sudo install -o root -g surma -m 0640 "$E/conf/surma.conf" /etc/surma/surma.conf
+wait_for 40 has "$c" $AS "$RESTORED"
+end
+```
+
+**`b-v11d1`, with `nftables.service`**
+
+```bash
+. "$HOME/e6/lib.sh"
+grep -E '^flush ruleset' /etc/nftables.conf || fail "no flush in the file"
+rc_is 1 grep -w drop /etc/nftables.conf
+if [ "$(cat "$E/nftables-before")" != enabled ]; then touch "$E/nftables-enabled-by-run"; fi
+sudo systemctl enable nftables.service
+reboot_now
+```
+
+**`b-v11d2`**
+
+```bash
+. "$HOME/e6/lib.sh"
+booted
+same "$(prop nftables.service Result)" success nftables
+[ "$(prop nftables.service ExecMainStartTimestampMonotonic)" -gt 0 ] || fail "nftables did not run"
+[ "$(prop nftables.service ActiveEnterTimestampMonotonic)" -lt "$(prop $HS ExecMainStartTimestampMonotonic)" ] || fail "order"
+wait_for 40 marker_is audit.bin
+old=$(handle); [ -n "$old" ] || fail "no handle"
+sudo systemctl reload nftables.service
+wait_for 20 new_handle "$old"
+marker_is audit.bin || fail "not repaired"
+if [ -e "$E/nftables-enabled-by-run" ]; then
+  sudo systemctl disable nftables.service
+  rm "$E/nftables-enabled-by-run"
+fi
+end
+```
+
+### `b-v17`: the socket cannot be created, on a running system
+
+A drop-in gives the socket a user that does not exist, and is removed again.
+systemd must keep trying to start the Helper, and must leave one alone that was
+stopped on purpose. The lines marked "record" are for comparison with ADR 0005.
+
+```bash
+. "$HOME/e6/lib.sh"
+S=surma-helper.socket
+D=/etc/systemd/system/$S.d
+more() { [ "$(prop $HS NRestarts)" -gt "$1" ]; }
+break_socket() {
+  local l
+  sudo install -d -o root -g root -m 0755 $D
+  printf '[Socket]\nSocketUser=e6nosuchuser\n' | sudo tee $D/e6.conf
+  sudo systemctl daemon-reload
+  l=$(prop $S DropInPaths)
+  grep -F "$D/e6.conf" <<<"$l" || fail "drop-in not loaded"
+}
+mend_socket() { sudo rm $D/e6.conf; sudo rmdir $D; sudo systemctl daemon-reload; }
+tries_go_on() { # about one in 5 s
+  local n d
+  n=$(prop $HS NRestarts); sleep 60
+  d=$(($(prop $HS NRestarts) - n)); echo "new tries in 60 s: $d"
+  { [ "$d" -ge 6 ] && [ "$d" -le 13 ]; } || fail "tries in 60 s: $d"
+  rc_is 1 pgrep -x surma-helper
+}
+m=$(marker); [ -n "$m" ] || fail "no table"
+
+# 1. a first start
+stop_all; break_socket
+c=$(cur); sudo systemctl start surma.target || echo "start: status $?"
+wait_for 20 prop_is $S ActiveState failed
+n=$(prop $HS NRestarts); wait_for 30 more "$n"
+tries_go_on
+echo "Helper: $(prop $HS ActiveState)/$(prop $HS SubState), result $(prop $HS Result)"   # record
+lines "$c" $HS                                                                          # record
+same "$(marker)" "$m" "the rules in the kernel"
+c=$(cur); mend_socket
+wait_for 30 has "$c" $AS "$RELOADED"
+wait_for 30 prop_is $HS StatusText 'protected, surma-agent connected'
+
+# 2. a restart after a crash
+A=$(pid_of $AS); H=$(pid_of $HS); break_socket
+n=$(prop $HS NRestarts); sudo kill -KILL "$H"
+wait_for 30 more $((n + 1))
+tries_go_on
+same "$(marker)" "$m" "the rules in the kernel"
+same "$(pid_of $AS)" "$A" "Agent"
+
+# 3. a stop on purpose stays a stop, also when the fault is gone
+sudo systemctl stop $HS
+n=$(prop $HS NRestarts); sleep 30
+for u in $HS $S; do inactive $u || fail "$u runs"; done
+same "$(prop $HS NRestarts)" "$n" "tries after the stop"
+mend_socket; sleep 15
+inactive $HS || fail "the Helper was started"
+c=$(cur); sudo systemctl start surma.target
+wait_for 30 has "$c" $AS "$RELOADED"
+wait_for 30 prop_is $HS StatusText 'protected, surma-agent connected'
+
+# 4. only the socket is stopped: the Helper goes on and can still be reached
+H=$(pid_of $HS); sudo systemctl stop $S; sleep 10
+same "$(pid_of $HS)" "$H" "Helper after the stop of the socket"
+c=$(cur); sudo systemctl restart $AS
+wait_for 30 has "$c" $HS 'connected'
+c=$(cur); sudo systemctl restart $HS
+wait_for 30 has "$c" $AS "$RELOADED"
+wait_for 10 prop_is $S ActiveState active
+end
+```
+
+### `b-v18a` and `b-v18b`: the same fault at a boot
+
+**`b-v18a`**
+
+```bash
+. "$HOME/e6/lib.sh"
+D=/etc/systemd/system/surma-helper.socket.d
+sudo install -d -o root -g root -m 0755 $D
+printf '[Socket]\nSocketUser=e6nosuchuser\n' | sudo tee $D/e6.conf
+sudo systemctl daemon-reload
+reboot_now
+```
+
+**`b-v18b`**
+
+It does not use `booted`, because the socket is a failed unit here.
+
+```bash
+. "$HOME/e6/lib.sh"
+S=surma-helper.socket
+D=/etc/systemd/system/$S.d
+more() { [ "$(prop $HS NRestarts)" -gt "$1" ]; }
+rebooted
+timeout 120 systemctl is-system-running --wait || true
+wait_for 90 prop_is network-pre.target ActiveState active
+j=$(sudo journalctl -b -o cat --no-pager)
+[ -n "$j" ] || fail "no journal of this boot"
+if grep -i 'ordering cycle' <<<"$j"; then fail "ordering cycle"; fi
+echo "network-pre.target: $(prop network-pre.target ActiveEnterTimestampMonotonic) us"   # record
+wait_for 20 prop_is $S ActiveState failed
+f=$(failed_units | sed '/^surma-helper\.socket$/d')
+same "$f" "$(cat "$E/failed-before")" "other failed units"
+no_table || fail "there is a table"
+n=$(prop $HS NRestarts); wait_for 30 more "$n"
+c=$(cur)
+sudo rm $D/e6.conf; sudo rmdir $D; sudo systemctl daemon-reload
+wait_for 40 has "$c" $AS "$RESTORED"
+wait_for 10 marker_is audit.bin
+wait_for 10 prop_is $HS StatusText 'protected, surma-agent connected'
+try_for 10 failed_as_before || { failed_units; fail "failed units differ from those before the run"; }
+end
+```
+
+### `b-v13`: no core dumps
+
+"V13 SHOWS NOTHING" is not a pass, even with the `END` line: the control left no
+dump, so the block proves nothing about the services. If a file is left in
+`/var/crash`, note its name and delete nothing by guess.
+
+```bash
+. "$HOME/e6/lib.sh"
+sleeps() { local p; p=$(pid_of e6-abort.service) && [ "$(cat "/proc/$p/comm")" = sleep ]; }
+touch "$E/crash-control-made"
+sudo systemd-run --unit=e6-abort --property=LimitCORE=infinity /usr/bin/sleep 300
+wait_for 10 sleeps
+sudo systemctl kill -s SIGABRT e6-abort.service
+wait_for 20 prop_is e6-abort.service ActiveState failed
+sleep 15; crash_new > "$E/crash-control"; cat "$E/crash-control"
+[ -s "$E/crash-control" ] || echo "V13 SHOWS NOTHING: the control left no file"
+for u in $HS $AS; do
+  p=$(pid_of $u); c=$(cur)
+  sudo kill -ABRT "$p"
+  wait_for 20 has_part "$c" $u 'status=6/ABRT'
+done
+sleep 15
+same "$(crash_new)" "$(cat "$E/crash-control")" "new files in /var/crash"
+sudo systemctl reset-failed e6-abort.service || true
+remove_control_crash
+rm "$E/crash-control-made"
+same "$(crash_new)" "" "left in /var/crash"
+wait_for 30 prop_is $HS StatusText 'protected, surma-agent connected'
+end
+```
+
+### `b-v14`: do the limits leave a reserve
+
+A test with **stricter** limits than the shipped ones, undone at the end.
+`RESERVE: NOT enough` is a result, not a failure of the block. The block fails if
+the stricter limits were not in force.
+
+```bash
+. "$HOME/e6/lib.sh"
+HD=/etc/systemd/system/$HS.d; AD=/etc/systemd/system/$AS.d
+stop_all; drop_table
+sudo install -d -o root -g root -m 0755 $HD $AD
+printf '[Service]\nLimitNOFILE=16\nTasksMax=1\n' | sudo tee $HD/e6.conf
+printf '[Service]\nLimitNOFILE=16\nTasksMax=2\n' | sudo tee $AD/e6.conf
+sudo systemctl daemon-reload
+for u in $HS $AS; do
+  same "$(prop $u LimitNOFILE) $(prop $u LimitNOFILESoft)" '16 16' "$u open files"
+  same "$(prop $u NeedDaemonReload)" no "$u NeedDaemonReload"
+done
+same "$(prop $HS TasksMax) $(prop $AS TasksMax)" '1 2' "TasksMax"
+
+c=$(cur); sudo systemctl start surma.target || echo "start: status $?"
+if try_for 40 has "$c" $AS "$RESTORED"; then
+  for u in $HS $AS; do
+    p=$(pid_of $u)
+    sudo grep -E '^Max open files +16 +16 ' "/proc/$p/limits" || fail "$u: the limit of 16 files is not in force"
+  done
+  hd=$(cgdir $HS); ad=$(cgdir $AS)
+  same "$(cat "$hd/pids.max") $(cat "$ad/pids.max")" '1 2' "limits of tasks in force"
+  refused=$(cat "$hd/pids.events" "$ad/pids.events" | awk '$1 == "max" {s += $2} END {print s + 0}')
+  restarts="$(prop $HS NRestarts) $(prop $AS NRestarts)"
+  if [ "$refused" = 0 ] && [ "$restarts" = '0 0' ]; then echo "RESERVE: enough"
+  else echo "RESERVE: NOT enough, $refused tasks were refused, restarts of Helper and Agent: $restarts"; fi
+else
+  echo "RESERVE: NOT enough, the rules were not restored"
+fi
+lines "$c" $HS; lines "$c" $AS
+
+stop_all
+sudo rm $HD/e6.conf $AD/e6.conf
+sudo rmdir $HD $AD
+sudo systemctl daemon-reload
+for u in $HS $AS; do same "$(prop $u LimitNOFILE)" 64 "$u back to normal"; done
+same "$(prop $HS TasksMax) $(prop $AS TasksMax)" '4 8' "TasksMax back to normal"
+end
+```
+
+### `b-m`: the memory of the Helper's unit
+
+Six runs with the largest ruleset (spec §40), three without and three with
+another program that listens to nf_tables events. Each has three steps in one
+Helper process:
+
+- M1: the first commit, generation 7, by the real Network Agent;
+- M2: generation 8 replaces the held generation 7, by the test client;
+- M3: the Helper repairs its table after a change by root.
+
+What to report:
+
+- For each step, `memory.peak` after the step if it is higher than before it.
+  Otherwise "no higher than" the value before, and the highest sample.
+- Without `memory.peak`, as on Linux 5.15, only the samples of `memory.current`
+  remain. A sample can miss a short peak, so report them as "at least".
+- For the host, the largest drop of `MemAvailable` in each step. In M2 it includes
+  the client.
+- The highest peak of all steps. The value of `MemoryMax=` is the user's decision.
+
+The samples are in `~/e6/m-<listener>-<run>-M<step>`: time, `memory.current` in
+bytes, `MemAvailable` in KiB.
+
+The client `replace.py` stands in for the Network Agent in this test only; it is not part of Surma and is never installed.
+
+```bash
+. "$HOME/e6/lib.sh"
+mkdir "$E/big"; cd "$E/big"
+{ printf '[controller]\naddresses = '
+  for i in 1 2 3 4 5 6 7 8; do [ $i = 1 ] || printf ', '; printf '10.46.10.%s, 2001:db8:46:10::%s' $i $i; done
+  printf '\nstream_port = 9443\nenrollment_port = 9444\n'; } > surma.conf
+{ printf '[failsafe]\nallow_ssh_from = '
+  for i in $(seq 1 32); do [ $i = 1 ] || printf ', '; printf '10.47.%s.0/24, fd00:%s::/48' $i $i; done
+  printf '\n'; } > failsafe.conf
+rc_is 1 awk 'length > 1024 {f=1} END {exit !f}' surma.conf failsafe.conf
+
+cat > "$E/replace.py" <<'EOF'
+# A stand-in for the Network Agent: replaces the ruleset a running Helper holds.
+# Arguments: old generation, old digest, new generation, new digest.
+# Standard input: the new saved ruleset (ruleset, then signature).
+import os, socket, struct, sys
+
+old = (int(sys.argv[1]), bytes.fromhex(sys.argv[2]))
+new = (int(sys.argv[3]), bytes.fromhex(sys.argv[4]))
+if len(old[1]) != 32 or len(new[1]) != 32:
+    sys.exit("a digest has the wrong length")
+data = sys.stdin.buffer.read()
+if len(data) != 863342:
+    sys.exit("the file has %d bytes" % len(data))
+
+HELLO, GET_STATUS, SYNC_BEGIN, SYNC_COMMIT = 0x01, 0x03, 0x10, 0x14
+messages = [(SYNC_BEGIN, data[:46])]
+at = 46
+for op, count, size in ((0x11, 1024, 35), (0x12, 16384, 20), (0x13, 4096, 122)):
+    for _ in range(count):
+        messages.append((op, data[at:at + size]))
+        at += size
+signature = data[at:]
+if len(signature) != 64:
+    sys.exit("the signature has the wrong length")
+
+HEAD = struct.Struct("<BBH16sQH")
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+sock.settimeout(60)
+sock.connect("/run/surma/helper.sock")
+session = os.urandom(16)
+last_id = 0
+
+def call(op, payload, body_size, sent_session):
+    global last_id
+    last_id += 1
+    sock.send(HEAD.pack(1, op, 0, sent_session, last_id, len(payload)) + payload)
+    r = sock.recv(512)
+    if len(r) < 34:
+        sys.exit("operation %#x: answer of %d bytes" % (op, len(r)))
+    version, r_op, flags, r_session, r_id, size = HEAD.unpack_from(r)
+    if r[30] != 0:
+        sys.exit("operation %#x, request %d: status %d reason %d" % (op, last_id, r[30], r[31]))
+    if (version, r_op, flags, r_session, r_id) != (1, op | 0x80, 0, session, last_id):
+        sys.exit("operation %#x: wrong header %s" % (op, r[:30].hex()))
+    if size != 4 + body_size or len(r) != 34 + body_size:
+        sys.exit("operation %#x: wrong length" % op)
+    return r[34:]
+
+def held():
+    body = call(GET_STATUS, b"", 81, session)
+    return struct.unpack_from("<Q", body)[0], body[23:55]
+
+call(HELLO, struct.pack("<H", 1) + session, 0, bytes(16))
+if held() != old:
+    sys.exit("the Helper does not hold the old ruleset")
+for op, payload in messages:
+    call(op, payload, 0, session)
+result = call(SYNC_COMMIT, signature, 40, session)
+if (struct.unpack_from("<Q", result)[0], result[8:40]) != new:
+    sys.exit("the commit's answer names another ruleset")
+if held() != new:
+    sys.exit("the Helper does not hold the new ruleset")
+print("replaced %d by %d" % (old[0], new[0]))
+EOF
+
+inode() { local d; d=$(cgdir $HS) && stat -c %i "$d"; }
+mem() { # label
+  local d f
+  d=$(cgdir $HS); echo "== $1 inode=$(stat -c %i "$d") pid=$(pid_of $HS)"
+  for f in memory.peak memory.current memory.events memory.stat; do
+    if [ -e "$d/$f" ]; then echo "$f:"; cat "$d/$f"; else echo "$f: none"; fi
+  done
+}
+sample() { # file; ends by itself after 300 s
+  local d; d=$(cgdir $HS); F=$1; touch "$E/sampling"
+  ( stop=$((SECONDS + 300))
+    while [ -e "$E/sampling" ] && [ "$SECONDS" -lt "$stop" ]; do
+      echo "$(date +%s.%N) $(cat "$d/memory.current") $(awk '/MemAvailable/ {print $2}' /proc/meminfo)"
+      sleep 0.02
+    done ) > "$F" 2>&1 &
+  S=$!
+}
+stop_sample() { rm "$E/sampling"; wait "$S"; [ -s "$F" ] || fail "no samples in $F"; }
+listens() { sudo nft add table inet e6probe && sudo nft delete table inet e6probe && grep -F e6probe "$1"; }
+gone() {
+  local l
+  l=$(sudo nft list chains inet) || return 1
+  case "$l" in *e6probe*) return 1 ;; *'table inet surma'*) return 0 ;; *) return 1 ;; esac
+}
+
+runs() {
+  local L R T N c i t H old out prev="" g1 d1 g2 d2
+  g1=$(gen_of ruleset-1.bin); d1=$(digest_of ruleset-1.bin)
+  g2=$(gen_of ruleset-2.bin); d2=$(digest_of ruleset-2.bin)
+  same "$g1 $g2" "7 8" "generations"
+  for L in 0 1; do for R in 1 2 3; do
+    T="listener=$L run=$R"; N="$E/m-$L-$R"
+    stop_all; drop_table; put ruleset-1.bin
+    rc_is 1 pgrep -x nft
+    if [ $L = 1 ]; then
+      sudo systemd-run --unit=e6-monitor -p "StandardOutput=file:$N-monitor" -p StandardError=inherit \
+        stdbuf -oL nft monitor
+      wait_for 10 listens "$N-monitor"
+    fi
+
+    # M1: first commit, by the real Network Agent
+    c=$(cur); sudo systemctl start --no-block surma-helper.service
+    wait_for 20 pid_of $HS
+    wait_for 20 prop_is $HS StatusText 'UNPROTECTED, the rules are missing or cannot be confirmed'
+    H=$(pid_of $HS); i=$(inode)
+    differ "$i" "$prev" "the inode of the Helper's cgroup"; prev=$i
+    mem "$T M1 before"; sample "$N-M1"
+    sudo systemctl start surma-agent.service
+    wait_for 40 has "$c" $AS "$RESTORED"
+    sleep 5; stop_sample; mem "$T M1 after"
+    marker_is ruleset-1.bin || fail "generation 7 is not in the kernel"
+    t=$(table); grep -F 10.46.10.8 <<<"$t" >/dev/null || fail "not the largest host configuration"
+
+    # M2: generation 8 replaces generation 7 in the same process, by the stand-in client
+    sudo systemctl stop surma-agent.service
+    wait_for 10 prop_is $HS StatusText 'protected, waiting for surma-agent'
+    old=$(handle); [ -n "$old" ] || fail "no handle"
+    mem "$T M2 before"; sample "$N-M2"
+    out=$(sudo runuser -u surma-agent -- python3 -I -c "$(cat "$E/replace.py")" \
+      "$g1" "$d1" "$g2" "$d2" < "$E/ruleset-2.bin")
+    same "$out" "replaced 7 by 8" "the client"
+    sleep 5; stop_sample; mem "$T M2 after"
+    marker_is ruleset-2.bin || fail "generation 8 is not in the kernel"
+    new_handle "$old" || fail "the table was not replaced"
+    same "$(pid_of $HS) $(inode)" "$H $i" "Helper process and cgroup"
+
+    # M3: the same process repairs its table
+    old=$(handle); mem "$T M3 before"; sample "$N-M3"
+    sudo nft add chain inet surma e6probe
+    wait_for 20 gone
+    sleep 5; stop_sample; mem "$T M3 after"
+    marker_is ruleset-2.bin || fail "generation 8 was not repaired"
+    new_handle "$old" || fail "the table was not sent again"
+    same "$(pid_of $HS) $(inode)" "$H $i" "Helper process and cgroup"
+
+    if [ $L = 1 ]; then
+      same "$(prop e6-monitor.service ActiveState)" active "the listener"
+      grep -w surma "$N-monitor" >/dev/null || fail "the listener saw nothing"
+      sudo systemctl stop e6-monitor.service
+      wait_for 10 prop_is e6-monitor.service LoadState not-found
+    fi
+    echo "RUN COMPLETE $T"
+  done; done
+}
+
+stop_all
+sudo install -o root -g surma -m 0640 surma.conf /etc/surma/surma.conf
+sudo install -o root -g surma-helper -m 0640 failsafe.conf /etc/surma/failsafe.conf
+runs 2>&1 | tee "$E/m-figures"
+same "$(grep -c '^RUN COMPLETE ' "$E/m-figures")" 6 "finished runs"
+
+# for comparison, a small ruleset
+stop_all; drop_table; put audit.bin
+c=$(cur); sudo systemctl start surma.target
+wait_for 40 has "$c" $AS "$RESTORED"
+wait_for 10 marker_is audit.bin
+sleep 5; mem "small ruleset"
+end
+```
+
+### Clean-up
+
+Run `b-clean` always, also after an abort. It acts only if `b-0` passed, because
+only then is everything it removes the run's own. If a `PROBLEM` line appears,
+it does not reboot and can be run again.
+
+**`b-clean`**
+
+```bash
+. "$HOME/e6/lib.sh"
+if [ ! -e "$E/block0-passed" ]; then
+  echo "block 0 did not pass, or this run is already cleaned up: nothing is removed"
+  end; exit 0
+fi
+BAD=0
+problem() { echo "PROBLEM: $*"; BAD=1; }
+try() { "$@" || problem "$*"; }
+rm -f "$E/sampling"
+for u in e6-lock e6-monitor e6-abort surma.target $AS $HS surma-helper.socket $IS; do
+  case "$u" in e6-*) u=$u.service ;; esac
+  if [ "$(prop "$u" LoadState)" = loaded ]; then try sudo systemctl stop "$u"; fi
+done
+sudo systemctl reset-failed e6-abort.service || true
+for u in surma.target $HS $AS; do
+  if [ -e "/usr/lib/systemd/system/$u" ]; then try sudo systemctl disable "$u"; fi
+done
+for n in surma-agent surma-helper surma-host-id; do
+  r=0; pgrep -x "$n" || r=$?
+  [ "$r" = 1 ] || problem "$n still runs, or cannot be looked for"
+done
+if l=$(sudo nft list tables); then
+  for t in e6probe surma; do
+    if grep -Fx "table inet $t" <<<"$l"; then try sudo nft delete table inet "$t"; fi
+  done
+else problem "the tables cannot be listed"; fi
+for d in surma-helper.socket.d surma-helper.service.d surma-agent.service.d; do
+  if [ -d "/etc/systemd/system/$d" ]; then
+    try sudo rm -f "/etc/systemd/system/$d/e6.conf"
+    try sudo rmdir "/etc/systemd/system/$d"
+  fi
+done
+for u in $UNITS; do
+  try sudo rm -f "/usr/lib/systemd/system/$u"
+  sudo systemctl reset-failed "$u" 2>/dev/null || true
+done
+try sudo rm -f /usr/lib/sysusers.d/surma.conf /usr/lib/tmpfiles.d/surma.conf /usr/lib/modules-load.d/surma.conf
+try sudo systemctl daemon-reload
+try sudo rm -f /usr/lib/surma/surma-agent /usr/lib/surma/surma-helper /usr/lib/surma/surma-host-id
+if [ -d /usr/lib/surma ]; then try sudo rmdir /usr/lib/surma; fi
+try sudo rm -rf /etc/surma /var/lib/surma
+try sudo rm -f /run/surma/helper.sock
+if [ -d /run/surma ]; then try sudo rmdir /run/surma; fi
+for n in surma-agent surma-helper; do if getent passwd $n >/dev/null; then try sudo userdel $n; fi; done
+for n in surma-agent surma-helper surma; do if getent group $n >/dev/null; then try sudo groupdel $n; fi; done
+if [ -e "$E/nftables-enabled-by-run" ]; then
+  if sudo systemctl disable nftables.service; then rm "$E/nftables-enabled-by-run"
+  else problem "nftables.service is still enabled"; fi
+fi
+if [ -e "$E/crash-control-made" ]; then
+  if remove_control_crash; then rm "$E/crash-control-made"
+  else problem "the control's crash file is still there"; fi
+fi
+[ "$BAD" = 0 ] || fail "see the PROBLEM lines"
+rm "$E/block0-passed"
+reboot_now
+```
+
+If `b-clean` printed that block 0 did not pass, there is no reboot, and `b-final`
+does not apply. Otherwise, after the reboot:
+
+**`b-final`**
+
+```bash
+. "$HOME/e6/lib.sh"
+rebooted
+nothing_there
+same "$(systemctl is-enabled nftables.service || true)" "$(cat "$E/nftables-before")" "nftables.service"
+try_for 60 failed_as_before || { failed_units; fail "failed units differ from those before the run"; }
+same "$(crash_new)" "" "left in /var/crash"
+end
+```
+
+If it names a file in `/var/crash`, note the name and delete nothing by guess.
+Then:
+
+1. In `surma-test`, run the whole-program tests ("Run the tests", above). They
+   refuse to run if the clean-up left one of Surma's directories.
+2. Copy the results to the host with `limactl copy -r surma-test:e6 <directory>`,
+   then run `rm -r ~/e6` in the machine.
+3. On the host: `limactl stop surma-test`, and delete the directory in `FIX`.
 
 ## Continuous integration
 
